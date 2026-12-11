@@ -16,6 +16,7 @@
 // - Shared LDS: KV[64 * 33] H8 (33,792 B, 0-way conflict for 128-bit K/V loads & stores)
 //   + Ps[16][2][64] f16vec4 (16,384 B, 0-way conflict write / broadcast read) = 50,176 B (49.0 KiB).
 #include "common.glsl"
+#extension GL_KHR_shader_subgroup_vote : require
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 512) in;
 layout(constant_id = 0) const uint OUT_FP16 = 0;
@@ -75,17 +76,16 @@ void main() {
 
   uint qg = lane >> 4;
   uint sub = lane & 15u;
-  uint q0 = waveQHalf * 8u + qg * 4u;
 
   uint qStride8 = p.nh * 32u;
   F16V8 Q8 = F16V8(p.qh + (uint64_t(tok0) * p.nh + hSafe) * 512u);
   F16V8 K8 = F16V8(p.kcache + uint64_t(kvh) * p.capacity * 512u);
   F16V8 V8 = F16V8(p.vcache + uint64_t(kvh) * p.capacity * 512u);
 
-  uint qOff0 = min(q0 + 0u, rows - 1u) * qStride8;
-  uint qOff1 = min(q0 + 1u, rows - 1u) * qStride8;
-  uint qOff2 = min(q0 + 2u, rows - 1u) * qStride8;
-  uint qOff3 = min(q0 + 3u, rows - 1u) * qStride8;
+  uint qOff0 = min(waveQHalf * 8u + qg * 4u + 0u, rows - 1u) * qStride8;
+  uint qOff1 = min(waveQHalf * 8u + qg * 4u + 1u, rows - 1u) * qStride8;
+  uint qOff2 = min(waveQHalf * 8u + qg * 4u + 2u, rows - 1u) * qStride8;
+  uint qOff3 = min(waveQHalf * 8u + qg * 4u + 3u, rows - 1u) * qStride8;
 
   const float scale = (1.0 / 16.0) * 1.4426950408889634;
 
@@ -139,79 +139,89 @@ void main() {
     H8 vr2 = V8.v[min(kbBase + 32u + sg, maxRow) * 32u + lane];
     H8 vr3 = V8.v[min(kbBase + 48u + sg, maxRow) * 32u + lane];
 
-    // 2. Online log2-domain softmax (16-lane half-wave reductions, in-place s -> p).
-    float alpha[4];
-    if (kb < nFull) {
-      [[unroll]] for (uint qi = 0u; qi < 4u; ++qi) {
-        float v0 = s[qi][0] * scale, v1 = s[qi][1] * scale;
-        float v2 = s[qi][2] * scale, v3 = s[qi][3] * scale;
-        float mx = max(max(v0, v1), max(v2, v3));
-        mx = max(mx, subgroupShuffleXor(mx, 8));
-        mx = max(mx, subgroupShuffleXor(mx, 4));
-        mx = max(mx, subgroupShuffleXor(mx, 2));
-        mx = max(mx, subgroupShuffleXor(mx, 1));
-        float mn = max(m[qi], mx);
-        float a = (m[qi] <= -1e29) ? 0.0 : exp2(m[qi] - mn);
-        alpha[qi] = a;
-        float p0 = exp2(v0 - mn), p1 = exp2(v1 - mn);
-        float p2 = exp2(v2 - mn), p3 = exp2(v3 - mn);
-        s[qi][0] = p0; s[qi][1] = p1; s[qi][2] = p2; s[qi][3] = p3;
-        float rs = (p0 + p1) + (p2 + p3);
-        rs += subgroupShuffleXor(rs, 8);
-        rs += subgroupShuffleXor(rs, 4);
-        rs += subgroupShuffleXor(rs, 2);
-        rs += subgroupShuffleXor(rs, 1);
-        l[qi] = l[qi] * a + rs;
-        m[qi] = mn;
-      }
-    } else {
-      [[unroll]] for (uint qi = 0u; qi < 4u; ++qi) {
-        uint qRow = q0 + qi;
-        bool ok = qRow < rows;
-        uint qpos = firstPos + min(qRow, rows - 1u);
-        uint k0 = kbBase + sub;
-        float v0 = (ok && k0 +  0u <= qpos) ? s[qi][0] * scale : -1e30;
-        float v1 = (ok && k0 + 16u <= qpos) ? s[qi][1] * scale : -1e30;
-        float v2 = (ok && k0 + 32u <= qpos) ? s[qi][2] * scale : -1e30;
-        float v3 = (ok && k0 + 48u <= qpos) ? s[qi][3] * scale : -1e30;
-        float mx = max(max(v0, v1), max(v2, v3));
-        mx = max(mx, subgroupShuffleXor(mx, 8));
-        mx = max(mx, subgroupShuffleXor(mx, 4));
-        mx = max(mx, subgroupShuffleXor(mx, 2));
-        mx = max(mx, subgroupShuffleXor(mx, 1));
-        float mn = max(m[qi], mx);
-        float a = (m[qi] <= -1e29 || mn <= -1e29) ? 0.0 : exp2(m[qi] - mn);
-        alpha[qi] = a;
-        float p0 = (v0 <= -1e29) ? 0.0 : exp2(v0 - mn);
-        float p1 = (v1 <= -1e29) ? 0.0 : exp2(v1 - mn);
-        float p2 = (v2 <= -1e29) ? 0.0 : exp2(v2 - mn);
-        float p3 = (v3 <= -1e29) ? 0.0 : exp2(v3 - mn);
-        s[qi][0] = p0; s[qi][1] = p1; s[qi][2] = p2; s[qi][3] = p3;
-        float rs = (p0 + p1) + (p2 + p3);
-        rs += subgroupShuffleXor(rs, 8);
-        rs += subgroupShuffleXor(rs, 4);
-        rs += subgroupShuffleXor(rs, 2);
-        rs += subgroupShuffleXor(rs, 1);
-        l[qi] = l[qi] * a + rs;
-        m[qi] = mn;
-      }
+    // 2. Online log2-domain softmax (16-lane half-wave reductions).
+    // Manually unrolled per query row (QI = 0..3) with inline wave-uniform O
+    // rescale and immediate FP16 packing (ph0..3) so neither o[4][16] nor alpha
+    // stays Function-scoped and peak VGPR demand stays well below 128 (0 spills).
+#define SOFTMAX_FULL(QI, PH) { \
+      float v0 = s[QI][0] * scale, v1 = s[QI][1] * scale; \
+      float v2 = s[QI][2] * scale, v3 = s[QI][3] * scale; \
+      float mx = max(max(v0, v1), max(v2, v3)); \
+      mx = max(mx, subgroupShuffleXor(mx, 8)); \
+      mx = max(mx, subgroupShuffleXor(mx, 4)); \
+      mx = max(mx, subgroupShuffleXor(mx, 2)); \
+      mx = max(mx, subgroupShuffleXor(mx, 1)); \
+      float mn = max(m[QI], mx); \
+      float a = (m[QI] <= -1e29) ? 0.0 : exp2(m[QI] - mn); \
+      v0 = exp2(v0 - mn); v1 = exp2(v1 - mn); \
+      v2 = exp2(v2 - mn); v3 = exp2(v3 - mn); \
+      PH = f16vec4(float16_t(v0), float16_t(v1), float16_t(v2), float16_t(v3)); \
+      float rs = (v0 + v1) + (v2 + v3); \
+      rs += subgroupShuffleXor(rs, 8); \
+      rs += subgroupShuffleXor(rs, 4); \
+      rs += subgroupShuffleXor(rs, 2); \
+      rs += subgroupShuffleXor(rs, 1); \
+      l[QI] = l[QI] * a + rs; \
+      m[QI] = mn; \
+      if (kb > kbStart && subgroupAny(a < 1.0)) { \
+        [[unroll]] for (uint d = 0u; d < 16u; ++d) o[QI][d] *= a; \
+      } \
     }
+
+#define SOFTMAX_MASK(QI, PH) { \
+      uint qRow = q0_s + uint(QI); \
+      bool ok = qRow < rows; \
+      uint qpos = firstPos + min(qRow, rows - 1u); \
+      float v0 = (ok && k0 +  0u <= qpos) ? s[QI][0] * scale : -1e30; \
+      float v1 = (ok && k0 + 16u <= qpos) ? s[QI][1] * scale : -1e30; \
+      float v2 = (ok && k0 + 32u <= qpos) ? s[QI][2] * scale : -1e30; \
+      float v3 = (ok && k0 + 48u <= qpos) ? s[QI][3] * scale : -1e30; \
+      float mx = max(max(v0, v1), max(v2, v3)); \
+      mx = max(mx, subgroupShuffleXor(mx, 8)); \
+      mx = max(mx, subgroupShuffleXor(mx, 4)); \
+      mx = max(mx, subgroupShuffleXor(mx, 2)); \
+      mx = max(mx, subgroupShuffleXor(mx, 1)); \
+      float mn = max(m[QI], mx); \
+      float a = (m[QI] <= -1e29 || mn <= -1e29) ? 0.0 : exp2(m[QI] - mn); \
+      v0 = (v0 <= -1e29) ? 0.0 : exp2(v0 - mn); \
+      v1 = (v1 <= -1e29) ? 0.0 : exp2(v1 - mn); \
+      v2 = (v2 <= -1e29) ? 0.0 : exp2(v2 - mn); \
+      v3 = (v3 <= -1e29) ? 0.0 : exp2(v3 - mn); \
+      PH = f16vec4(float16_t(v0), float16_t(v1), float16_t(v2), float16_t(v3)); \
+      float rs = (v0 + v1) + (v2 + v3); \
+      rs += subgroupShuffleXor(rs, 8); \
+      rs += subgroupShuffleXor(rs, 4); \
+      rs += subgroupShuffleXor(rs, 2); \
+      rs += subgroupShuffleXor(rs, 1); \
+      l[QI] = l[QI] * a + rs; \
+      m[QI] = mn; \
+      if (kb > kbStart && subgroupAny(a < 1.0)) { \
+        [[unroll]] for (uint d = 0u; d < 16u; ++d) o[QI][d] *= a; \
+      } \
+    }
+
+    f16vec4 ph0, ph1, ph2, ph3;
+    if (kb < nFull) {
+      SOFTMAX_FULL(0, ph0)
+      SOFTMAX_FULL(1, ph1)
+      SOFTMAX_FULL(2, ph2)
+      SOFTMAX_FULL(3, ph3)
+    } else {
+      uint q0_s = waveQHalf * 8u + qg * 4u;
+      uint k0 = kbBase + sub;
+      SOFTMAX_MASK(0, ph0)
+      SOFTMAX_MASK(1, ph1)
+      SOFTMAX_MASK(2, ph2)
+      SOFTMAX_MASK(3, ph3)
+    }
+#undef SOFTMAX_FULL
+#undef SOFTMAX_MASK
 
     // Store P[4 queries][64 keys] in FP16 to bank-conflict-free Ps LDS.
-    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-      Ps[sg][qg][j * 16u + sub] = f16vec4(
-          float16_t(s[0][j]), float16_t(s[1][j]),
-          float16_t(s[2][j]), float16_t(s[3][j]));
-    }
-
-    if (kb > kbStart) {
-      [[unroll]] for (uint qi = 0u; qi < 4u; ++qi) {
-        float a = alpha[qi];
-        if (a < 1.0) {
-          [[unroll]] for (uint d = 0u; d < 16u; ++d) o[qi][d] *= a;
-        }
-      }
-    }
+    Ps[sg][qg][0u * 16u + sub] = f16vec4(ph0.x, ph1.x, ph2.x, ph3.x);
+    Ps[sg][qg][1u * 16u + sub] = f16vec4(ph0.y, ph1.y, ph2.y, ph3.y);
+    Ps[sg][qg][2u * 16u + sub] = f16vec4(ph0.z, ph1.z, ph2.z, ph3.z);
+    Ps[sg][qg][3u * 16u + sub] = f16vec4(ph0.w, ph1.w, ph2.w, ph3.w);
 
     // Wait for all waves to finish reading K from KV, then stage V into KV.
     barrier();
@@ -276,6 +286,7 @@ void main() {
 
   // Epilogue: direct coalesced register-to-global writes (no LDS staging).
   if (headLocal >= G) return;
+  uint q0 = waveQHalf * 8u + qg * 4u;
   uint dim0 = sub * 8u;
   uint dim1 = 128u + sub * 8u;
 

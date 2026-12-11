@@ -289,6 +289,8 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   pipe_["q4_qsa_union"] = mk("qwen4_qsa_union", sizeof(QsaUnionPush));
   if (hasCoop)
     pipe_["q4_qsa_fa_h"] = mk("qwen4_qsa_fa", sizeof(QsaFaPush), {1u});
+  else
+    pipe_["q4_qsa_fa_h"] = mk("qwen4_qsa_fa_rdna2", sizeof(QsaFaPush), {1u});
   pipe_["q4_qsa_merge"] = mk("qwen4_qsa_merge", sizeof(QsaMergePush));
   pipe_["q4_qsa_attn_dec"] = mk("qwen4_qsa_attn", sizeof(QsaAttnPush), {1u, 0u});
   pipe_["q4_qsa_attn_pf"] = mk("qwen4_qsa_attn", sizeof(QsaAttnPush), {0u, 0u});
@@ -1176,20 +1178,6 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
       gpu_.dispatch(pipe_["q4_qsa_topk"], tk, bt);
       gpu_.barrier();
       const uint32_t numTiles = (bt + 15u) / 16u;
-      if (!gpu_.info().cooperativeMatrix) {
-        // RDNA2: skip q4_qsa_union; attend the per-token top-512 pools directly
-        // (qwen4_qsa_attn prefill mode, FP16 out). sel/out use in-sub-batch
-        // token indices, so only q/gate need the t0 offsets.
-        const uint32_t chunks = QsaTopPools / 32u;
-        QsaAttnPush sa{R("q") + uint64_t(t0) * c.heads * 256u * 4u, kc, vc,
-                       R("qsa_sel"),
-                       R("attn_o") + uint64_t(t0) * c.heads * 256u * 2u,
-                       gateBase + uint64_t(t0) * QW * 4u,
-                       c.heads, c.kvHeads, bPos0, opt_.capacity, chunks, QsaTopPools, QW};
-        gpu_.dispatch(pipe_["q4_qsa_attn_pf_h"], sa, c.kvHeads, bt);
-        gpu_.barrier();
-        continue;
-      }
       QsaUnionPush un{R("qsa_sel"), R("qsa_union"), R("qsa_union_cnt"), bPos0, bt, QsaTopPools, QsaMaxUnion};
       gpu_.dispatch(pipe_["q4_qsa_union"], un, numTiles);
       gpu_.barrier();
