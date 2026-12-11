@@ -358,7 +358,12 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
     vision_ = std::make_unique<VisionModel>(gpu_, opt_.mmproj, spv, opt_.verbose);
   }
 
-  qwen4_upload_weights();
+  // RDNA2: defer the weight upload until after the working set (scratch, state,
+  // pre-committed KV/QSA slabs, spec buffers, batch) has claimed VRAM. Otherwise
+  // the 13-14 GiB of weight arenas fill the carve first and everything else is
+  // evicted into GTT (verified 3.48x attn.core slowdown + 2 s ring timeouts).
+  if (hasCoop)
+    qwen4_upload_weights();
 
   // Decode scratch buffer
   uint64_t at = 0;
@@ -480,6 +485,13 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   // [chunk..3*chunk) = double-buffered async PLE staging slots.
   io_ = gpu_.alloc_host(ioEmbedOff_ + 3ull * opt_.chunk * H * 4, "qwen4 io");
   qwen4_alloc_batch();
+
+  if (!hasCoop) {
+    // Pre-commit the initial sparse KV/QSA slabs while VRAM is still free, then
+    // upload weights (hot tensors first) so batch_/kv_/state_ stay resident.
+    ensure_kv(std::min<uint32_t>(opt_.capacity, 4096u));
+    qwen4_upload_weights();
+  }
 
   if (!ck_.is_exl3()) {
     auto emb = ck_.weight("text.token_embedding");
@@ -647,6 +659,15 @@ void Model::qwen4_upload_weights() {
   std::vector<std::string> order = names;
   std::stable_sort(order.begin(), order.end(),
                    [&](const std::string &a, const std::string &b) { return sizes[a] > sizes[b]; });
+  if (!gpu_.info().cooperativeMatrix) {
+    // RDNA2: Tier 1 = hot always-read tensors (dense/HC/GDN/QSA/shared/head),
+    // Tier 2 = cold routed 256-expert cores. Both stay largest-first inside
+    // their tier, so Tier 1 claims the first arenas (VRAM) and only cold
+    // routed experts spill into GTT.
+    std::stable_partition(order.begin(), order.end(), [](const std::string &n) {
+      return n.find("moe.experts.") == std::string::npos;
+    });
+  }
   std::vector<uint64_t> used, capOf;
   for (auto &n : order) {
     uint64_t sz = (sizes[n] + 64 + 255) & ~uint64_t(255);
@@ -2451,6 +2472,15 @@ void Model::qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<Im
         // Better: pass hidAddr = batch_["res"], wait - qwen4_mtp_kv writes to batch_["res"] AFTER reading hidAddr
         // in q4_mtp_prep into mtp_cat! Because q4_mtp_prep completes before mtp.input_projection writes res,
         // passing batch_["res"] as hidAddr is 100% race-free!
+        if (!gpu_.info().cooperativeMatrix && Tn > 2048) {
+          // RDNA2 tail-IB insurance: drain the last layer submission before the
+          // MTP KV pass so it never shares an IB with a near-timeout QSA submit.
+          gpu_.submit_wait();
+          collect_timing();
+          gpu_.begin();
+          stamps_.clear();
+          stamp("start");
+        }
         qwen4_mtp_kv(BA + boff_["mtp_emb"] + uint64_t(H) * 4, BA + boff_["res"],
                      Tn - 1, pos0, true, false);
         stamp("mtp.kv");
