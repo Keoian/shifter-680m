@@ -275,8 +275,9 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
     pipe_["attn_fa_h"] = mk("attn_fa", 80, {1u, 0u});
     pipe_["attn_fa_s"] = mk("attn_fa", 80, {1u, 1u});
   } else {
-    // RDNA2 dense prefill attention: coalesced GQA-shared attn_dec + FP16 attn_merge.
-    pipe_["attn_merge_h"] = mk("attn_merge", sizeof(MergePush), {1u});
+    // RDNA2 dense prefill attention: Wave32 FP32-FMA FlashAttention (no WMMA).
+    pipe_["attn_fa_h"] = mk("attn_fa_rdna2", 80, {1u, 0u});
+    pipe_["attn_fa_s"] = mk("attn_fa_rdna2", 80, {1u, 1u});
   }
   pipe_["attn_fa_merge_h"] = mk("attn_fa_merge", 40, {1u});
   pipe_["q4_qsa_prep"] = mk("qwen4_qsa_prep", sizeof(QsaPrepPush));
@@ -1110,34 +1111,24 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
   const uint32_t denseT = (pos0 < QsaDenseLimit) ? std::min(T, QsaDenseLimit - pos0) : 0u;
   if (denseT > 0) {
     if (!gpu_.info().cooperativeMatrix) {
-      // RDNA2: coalesced GQA-shared attn_dec (8x fewer KV reads, 128-bit bursts)
-      // in part-bounded slices + FP16 merge. Avoids attn.comp's uncoalesced
-      // stride-512B loads which exceed amdgpu compute ring timeout at denseT>=2046.
-      const uint64_t partSlots = std::max(
-          uint64_t(MaxVerify) * ((opt_.capacity + AttnChunk - 1u) / AttnChunk),
-          uint64_t(32u) * ((opt_.capacity + 255u) / 256u));
-      for (uint32_t t0 = 0; t0 < denseT; ) {
-        const uint32_t maxEnd = std::min(pos0 + denseT, pos0 + t0 + AttnGroup);
-        const uint32_t chunksMax = (maxEnd + AttnChunk - 1u) / AttnChunk;
-        const uint32_t sliceT = std::min<uint32_t>(AttnGroup, uint32_t(partSlots / chunksMax));
-        const uint32_t nt = std::min(sliceT, denseT - t0);
-        const uint32_t chunks = (pos0 + t0 + nt + AttnChunk - 1u) / AttnChunk;
-        for (uint32_t t = 0; t < nt; ++t) {
-          const uint32_t ntPos = pos0 + t0 + t + 1u;
-          const uint32_t chunksT = (ntPos + AttnChunk - 1u) / AttnChunk;
-          AttnPush at{R("q") + uint64_t(t0 + t) * c.heads * 256u * 4u, kc, vc,
-                      R("part") + uint64_t(t) * c.heads * chunks * 258u * 4u,
-                      c.heads, c.kvHeads, ntPos, opt_.capacity, chunks};
-          gpu_.dispatch(pipe_["attn_dec"], at, c.kvHeads, chunksT);
-        }
+      // RDNA2: Wave32 FP32-FMA FlashAttention (attn_fa_rdna2, BM=16, BN=64).
+      // fa_splits splits short chunks over 64-key blocks; full denseT=2051 runs
+      // in ~30-40 ms/layer (well below amdgpu's 2,000 ms compute ring timeout).
+      uint32_t kbPer = 0;
+      uint32_t splits = fa_splits(denseT, pos0, kbPer);
+      if (splits > 1) {
+        FaPush fa{R("qh"), kc, vc, gateBase, R("attn_o"),
+                  c.heads, c.kvHeads, pos0, opt_.capacity, denseT, QW, R("part"), kbPer, 0};
+        gpu_.dispatch(pipe_["attn_fa_s"], fa, (denseT + 15u) / 16u, c.kvHeads, splits);
         gpu_.barrier();
-        MergePush mg{R("part"), gateBase + uint64_t(t0) * QW * 4u,
-                     R("attn_o") + uint64_t(t0) * c.heads * 256u * 2u,
-                     chunks, pos0 + t0 + 1u, QW, c.heads, AttnChunk};
-        gpu_.dispatch(pipe_["attn_merge_h"], mg, c.heads, nt);
-        gpu_.barrier();
-        t0 += nt;
+        FaMergePush mg{R("part"), gateBase, R("attn_o"), splits, denseT, c.heads, QW};
+        gpu_.dispatch(pipe_["attn_fa_merge_h"], mg, denseT, c.heads);
+      } else {
+        FaPush fa{R("qh"), kc, vc, gateBase, R("attn_o"),
+                  c.heads, c.kvHeads, pos0, opt_.capacity, denseT, QW};
+        gpu_.dispatch(pipe_["attn_fa_h"], fa, (denseT + 15u) / 16u, c.kvHeads);
       }
+      gpu_.barrier();
     } else {
       uint32_t kbPer = 0;
       uint32_t splits = fa_splits(denseT, pos0, kbPer);
