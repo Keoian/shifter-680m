@@ -1,0 +1,111 @@
+# Shifter-680M User Guide (AMD Radeon 680M / RDNA2 Linux PCs)
+
+A hardware-generic guide to building, installing, configuring, and running `shifter-680m` on Linux PCs and mini PCs equipped with an **AMD Radeon 680M (RDNA2, `gfx1033`, 12 CUs, no `VK_KHR_cooperative_matrix` / WMMA)** and Mesa RADV.
+
+---
+
+## 1. Prerequisites & Build
+
+### System Requirements
+- **GPU & Driver:** AMD Radeon 680M (or compatible RDNA2 APU/GPU) on Linux with **Mesa RADV** (`Vulkan ≥ 1.3`, tested with Mesa `26.0.8` / Vulkan `1.4.335`).
+- **Compiler:** `g++` (C++20) and `make`.
+- **Shader Compiler (`glslc`):** Requires `glslc` supporting `GL_EXT_integer_dot_product` (Vulkan SDK `≥ 1.4.x`, e.g. `1.4.363.1`). Older distro packages such as `glslc 2023.8` will fail to compile the integer dot-product shaders.
+- **Python (for `serve.py`):** Python 3.10+ with a virtual environment containing `numpy`, `tokenizers`, `jinja2`, `pillow`, and `huggingface_hub`.
+- **Do NOT enable `WITH_HSA=1`:** The optional HIP/HSA build path hardcodes `gfx1103` (RDNA3). Always use the default pure-Vulkan `make` build on RDNA2.
+
+### Build from Source
+```bash
+git clone https://github.com/milkboyinchina/shifter-680m.git
+cd shifter-680m
+git checkout 680m-vision-rdna2   # or 680m-prefill-perf for text-only
+
+export PATH="$HOME/.local/opt/vulkan-sdk/1.4.363.1/x86_64/bin:$PATH"
+make -j$(nproc)
+```
+This produces `build/engine` and compiles all SPIR-V shaders into `build/spv/` (including the RDNA2 `*_rdna2.spv` fallbacks). RDNA3 (`780M`) execution paths remain 100% untouched; RDNA3 users can also test the RDNA2 fallback path via `ENGINE_NO_WMMA=1`.
+
+### Python Environment (for OpenAI-Compatible Server)
+```bash
+python3 -m venv .venv
+.venv/bin/pip install numpy tokenizers jinja2 pillow huggingface_hub
+```
+
+---
+
+## 2. Supported & Compatible Models
+
+`shifter-680m` uses shifter-native quantized checkpoints (`EXL3`, `SHI4`, `SQ6`), not standard `llama.cpp` GGUFs (except for the SSD-backed engram `.gguf_file` and optional vision `mmproj` GGUF).
+
+| Model | Format | Resident Size | Radeon 680M Status |
+|---|---|---:|---|
+| **Qwen4-35B-A3B** + IQ4_NL engram | EXL3 `3.17bpw` + `.gguf_file` engram | **~16.6 GiB** | **Verified (Recommended)** — 4K–131K text + MTP `K=4` |
+| **Qwen4 Vision (`--mmproj`)** | `mmproj-F16.gguf` | **+~889 MiB** | **Verified** on `680m-vision-rdna2` (UI/OCR, charts, photos) |
+| Qwen4-35B-A3B | EXL3 `4.17bpw` / `SHI4` | ~20.9–22.9 GiB | Tight on 32 GB systems; untested on 680M |
+| Qwen3.6-35B-A3B | `SQ4` | ~21.8 GiB | Gated; untested on 680M |
+| Inkling-2-Mini | `SHI4` + DSpark | ~16.7 GiB | Untested on 680M |
+
+---
+
+## 3. Starting, Loading & Running on Demand
+
+### Always Force the RADV Vulkan ICD
+If `llvmpipe` (CPU software Vulkan) is installed, Vulkan may select the CPU renderer by default. Always export the AMD RADV ICD before launching:
+```bash
+export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json
+```
+Confirm `AMD Radeon 680M (RADV REMBRANDT)` appears in the startup log.
+
+### Start the OpenAI-Compatible Server (`serve.py`)
+```bash
+cd shifter-680m
+VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json \
+  .venv/bin/python serve.py \
+    --model models/qwen4-exl3-3.17bpw \
+    --engram /path/to/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file \
+    --capacity 131072 \
+    --spec-k 4 \
+    --mtp-vocab 65536 \
+    --host 127.0.0.1 \
+    --port 8001
+```
+To enable **vision**, add `--mmproj /path/to/mmproj-F16.gguf` (recommended `--capacity 32768` or `65536` on 32 GB / 8 GB UMA machines; see §5).
+
+- **Startup time:** ~45–52 s cold / ~15–20 s warm (OS page cache).
+- **Endpoints:** `GET /v1/models`, `POST /v1/chat/completions` (streaming SSE, non-streaming, tool calling, base64 `image_url` data URIs when `--mmproj` is loaded).
+- **On-demand load/unload:** `serve.py` loads eagerly at startup and has no built-in idle-unload. For on-demand use, start `serve.py` (or a `systemd --user` unit) only when needed; `SIGTERM` / `Ctrl-C` exits in `<0.1 s` and immediately releases all GPU and system RAM.
+- **Network security:** `serve.py` has **no built-in `--api-key` authentication**. Keep `--host 127.0.0.1` and use an SSH tunnel (`ssh -L 8001:127.0.0.1:8001 <host>`) or an authenticated reverse proxy for LAN access.
+
+---
+
+## 4. Recommended Configuration
+
+| Flag | Recommended (32 GB / 680M) | Notes |
+|---|---|---|
+| `--capacity` | `131072` (text) / `32768`–`65536` (vision) | Sparse-paged KV (`~22 MiB` per 1K tokens); zero speed penalty vs `4096` at short context. |
+| `--spec-k` | **`4`** (`3` for very short `<100`-tok prompts) | MTP speculative decoding; `--spec-k 5` silently clamps to `K=4` on Qwen4 (`max_verify == 5`). |
+| `--mtp-vocab` | **`65536`** | Short-list vocab cuts MTP draft latency ~2.7×. |
+| `ENGINE_SPEC_CONF` | Default (`0.40,0.15,0.25`) | Keep default; setting `0` disables early-exit and slows `K=4` down. |
+| `--compaction` | `bg_mask` (long multi-turn) or `off` | Automatically masks older tool outputs past 24K tokens. |
+| `--no-thinking` | Optional | Disables Qwen4 `<think>` reasoning block for direct coding/JSON tasks. |
+
+*Note:* `serve.py` does not expose `--chunk` or `--layers-per-submit`; `engine --serve` uses safe built-in defaults (`chunk=4096`, `layersPerSubmit=2`).
+
+---
+
+## 5. RAM, VRAM & UMA Requirements
+
+| System RAM | BIOS UMA Carve | Recommended Max Context (Qwen4 EXL3 3.17bpw) | Notes |
+|---|---|---|---|
+| **24 GB** | 4–8 GB | `4K`–`16K` (tight) | Expect swap pressure above 16K. |
+| **32 GB** | **8 GB** | **Up to `131K` text** (~20.5 GiB GPU total, ~8 GiB OS free) / **`32K`–`64K` with `--mmproj`** | Verified on 32 GB LPDDR5 with 8 GB UMA; VRAM-first ordering keeps KV & hot weights in VRAM. |
+| **64 GB** | 8–16 GB | **`131K`+ text & vision** | Ample headroom for 4.17bpw / SHI4 checkpoints as well. |
+
+- **Storage:** Reserve ~22 GB on fast NVMe SSD for the streamed `IQ4_NL` engram file plus ~17 GB for the EXL3 weights (and ~900 MB for `mmproj-F16.gguf` if using vision).
+
+---
+
+## 6. Troubleshooting
+
+1. **Very slow / CPU execution:** Ensure `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json` is set so Vulkan selects RADV instead of `llvmpipe`.
+2. **Sudden ~7× slowdown after a GPU timeout (`MODE2 reset`):** Check `journalctl -k -b | grep 'MODE2 reset'`. On Linux `amdgpu`, a `MODE2` GPU reset can leave GTT running ~7× slower until a **full reboot**.
+3. **OpenAI API notes:** `response_format: json_object` is accepted but not grammar-enforced; MTP speculative decoding is **numerically lossless** (`maxKL ≤ 1.85e-05`), not guaranteed bit-exact over long horizons.
