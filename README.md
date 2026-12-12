@@ -1,5 +1,11 @@
 # shifter-780m
 
+## Radeon 680M (RDNA2) in this fork
+
+This fork (`milkboyinchina/shifter-680m`) ports Shifter to the AMD Radeon 680M (`gfx1033`). That chip has no WMMA cooperative matrix support, so I added Wave32 fallback shaders for the prefill path, attention, EXL3 GEMM, and the ViT vision path, gated so the RDNA3 execution paths stay untouched. Qwen4-35B-A3B (EXL3 3.17bpw) is verified on the 680M with MTP speculative decoding and vision, up to 131K context on a 32GB machine. Roughly 520 tok/s prefill on a 3.5K prompt and 34 tok/s decode with MTP K=4 on my machine. For comparison llama.cpp Vulkan manages 142 tok/s prefill on the same box. Setup, limits, and troubleshooting are in [`docs/shifter-680m-user-guide.md`](docs/shifter-680m-user-guide.md). The upstream 780M guide follows below.
+
+---
+
 A fast, self-contained **pure-Vulkan** LLM + vision engine and OpenAI-compatible server built specifically for **Linux on AMD Zen 4 APUs (Radeon 780M / `gfx1103`, Mesa RADV)** — zero ROCm, HIP, or CUDA dependencies to build or run.
 
 Headlined by **[Qwen4-35B-A3B](https://huggingface.co/chrisjaustin/Qwen4-35B-A3B-SHI4-GGUF)** (text + vision + SSD n-gram engram + built-in speculative decoding), alongside **[Inkling-2-Mini](https://huggingface.co/chrisjaustin/Inkling-2-Mini-SHI4-GGUF)** and **[Qwen3.6-35B-A3B](https://huggingface.co/hif1000/Qwen3.6-35B-A3B-SQ4-GGUF)**. Ready-to-run GGUF weights are on Hugging Face:
