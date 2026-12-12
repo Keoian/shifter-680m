@@ -354,7 +354,7 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
     }
   }
 
-  if (!opt_.mmproj.empty())
+  if (hasCoop && !opt_.mmproj.empty())
     vision_ = std::make_unique<VisionModel>(gpu_, opt_.mmproj, spv, opt_.verbose);
 
   // RDNA2: defer the weight upload until after the working set (scratch, state,
@@ -490,6 +490,8 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
     // upload weights (hot tensors first) so batch_/kv_/state_ stay resident.
     ensure_kv(std::min<uint32_t>(opt_.capacity, 4096u));
     qwen4_upload_weights();
+    if (!opt_.mmproj.empty())
+      vision_ = std::make_unique<VisionModel>(gpu_, opt_.mmproj, spv, opt_.verbose);
   }
 
   if (!ck_.is_exl3()) {

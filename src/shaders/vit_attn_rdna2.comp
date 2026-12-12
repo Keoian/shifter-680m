@@ -8,7 +8,6 @@
 // each 16-lane half-wave. Q/K/V and probabilities are staged as FP16; scores,
 // m/l, and PV accumulators are FP32. LDS = 29,696 B.
 #include "common.glsl"
-#extension GL_KHR_shader_subgroup_vote : require
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 256) in;
 

@@ -532,7 +532,8 @@ void VisionModel::encode_rgb_u8(const uint8_t *rgb, uint32_t width, uint32_t hei
 
   const uint64_t SA = scratch_.address;
   auto R = [&](const char *name) { return SA + soff_[name]; };
-  const uint32_t gemmTm = gpu_.info().cooperativeMatrix ? 128u : 64u;
+  const bool hasCoop = gpu_.info().cooperativeMatrix;
+  const uint32_t gemmTm = hasCoop ? 128u : 64u;
   auto gemm = [&](const std::string &wname, uint64_t x, uint64_t y, uint32_t T,
                   const std::string &bname, uint64_t residual) {
     const Weight &wt = w_.at(wname);
@@ -567,6 +568,12 @@ void VisionModel::encode_rgb_u8(const uint8_t *rgb, uint32_t width, uint32_t hei
     VitAttnPush at{R("q"), R("k"), R("v"), R("attn_o"), nPatches, heads_, headDim_, attnScale};
     gpu_.dispatch(pipe_["attn"], at, (nPatches + 63u) / 64u, heads_);
     gpu_.barrier();
+    if (!hasCoop && nPatches >= 8192u) {
+      // Keep large bidirectional attention in its own submission, below the
+      // amdgpu 2 s ring-timeout envelope on RDNA2.
+      gpu_.submit_wait();
+      gpu_.begin();
+    }
 
     gemm(pfx + "attn_out.weight", R("attn_o"), R("x"), nPatches, pfx + "attn_out.bias", R("x"));
     gpu_.barrier();
@@ -585,6 +592,12 @@ void VisionModel::encode_rgb_u8(const uint8_t *rgb, uint32_t width, uint32_t hei
 
     gemm(pfx + "ffn_down.weight", R("ffn"), R("x"), nPatches, pfx + "ffn_down.bias", R("x"));
     gpu_.barrier();
+    if (!hasCoop) {
+      // Bound each RDNA2 ViT layer to one queue submission; RDNA3 retains the
+      // original single-submit encoding for the entire vision pipeline.
+      gpu_.submit_wait();
+      gpu_.begin();
+    }
   }
 
   // Post-LN per patch -> x holds [nUnits, 4 * hidden_] already contiguous in 2x2 merge order.
