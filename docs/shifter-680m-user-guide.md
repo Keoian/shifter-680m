@@ -17,7 +17,6 @@ A hardware-generic guide to building, installing, configuring, and running `shif
 ```bash
 git clone https://github.com/milkboyinchina/shifter-680m.git
 cd shifter-680m
-git checkout dev   # or 680m-prefill-perf for text-only
 
 export PATH="$HOME/.local/opt/vulkan-sdk/1.4.363.1/x86_64/bin:$PATH"
 make -j$(nproc)
@@ -39,7 +38,7 @@ python3 -m venv .venv
 | Model | Format | Resident Size | Radeon 680M Status |
 |---|---|---:|---|
 | **Qwen4-35B-A3B** + IQ4_NL engram | EXL3 `3.17bpw` + `.gguf_file` engram | **~16.6 GiB** | **Verified (Recommended)** — 4K–131K text + MTP `K=4` |
-| **Qwen4 Vision (`--mmproj`)** | `mmproj-F16.gguf` | **+~889 MiB** | **Verified** on `dev` (UI/OCR, charts, photos) |
+| **Qwen4 Vision (`--mmproj`)** | `mmproj-F16.gguf` | **+~889 MiB** | **Verified** (UI/OCR, charts, photos; prompts up to ~2K tokens) |
 | Qwen4-35B-A3B | EXL3 `4.17bpw` / `SHI4` | ~20.9–22.9 GiB | Tight on 32 GB systems; untested on 680M |
 | Qwen3.6-35B-A3B | `SQ4` | ~21.8 GiB | Gated; untested on 680M |
 | Inkling-2-Mini | `SHI4` + DSpark | ~16.7 GiB | Untested on 680M |
@@ -73,7 +72,7 @@ To enable **vision**, add `--mmproj /path/to/mmproj-F16.gguf` (recommended `--ca
 - **Startup time:** ~45–52 s cold / ~15–20 s warm (OS page cache).
 - **Endpoints:** `GET /v1/models`, `POST /v1/chat/completions` (streaming SSE, non-streaming, tool calling, base64 `image_url` data URIs when `--mmproj` is loaded).
 - **On-demand load/unload:** `serve.py` loads eagerly at startup and has no built-in idle-unload. For on-demand use, start `serve.py` (or a `systemd --user` unit) only when needed; `SIGTERM` / `Ctrl-C` exits in `<0.1 s` and immediately releases all GPU and system RAM.
-- **Network security:** `serve.py` has **no built-in `--api-key` authentication**. Keep `--host 127.0.0.1` and use an SSH tunnel (`ssh -L 8001:127.0.0.1:8001 <host>`) or an authenticated reverse proxy for LAN access.
+- **Network security:** `serve.py` has **no built-in authentication** (no key-based auth option). Keep `--host 127.0.0.1` and use an SSH tunnel (`ssh -L 8001:127.0.0.1:8001 <host>`) or an authenticated reverse proxy for LAN access.
 
 ---
 
