@@ -354,12 +354,8 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
     }
   }
 
-  if (!opt_.mmproj.empty()) {
-    if (!hasCoop)
-      throw sq::Error("vision (--mmproj) requires VK_KHR_cooperative_matrix; "
-                      "pass --mmproj none on RDNA2");
+  if (!opt_.mmproj.empty())
     vision_ = std::make_unique<VisionModel>(gpu_, opt_.mmproj, spv, opt_.verbose);
-  }
 
   // RDNA2: defer the weight upload until after the working set (scratch, state,
   // pre-committed KV/QSA slabs, spec buffers, batch) has claimed VRAM. Otherwise
