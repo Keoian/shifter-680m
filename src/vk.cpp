@@ -1,5 +1,6 @@
 #include "vk.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -409,6 +410,10 @@ Buffer Gpu::make(std::size_t bytes, VkMemoryPropertyFlags props, uint32_t type, 
   allocated_ += bytes;
   if (b.deviceLocal)
     allocatedLocal_ += bytes;
+  if (std::getenv("ENGINE_ALLOC_LOG"))
+    std::fprintf(stderr, "alloc %-22s %12zu B (%8.1f MiB, req %llu, align %llu) %s type %u addr 0x%llx\n", what, bytes,
+                 bytes / 1048576.0, (unsigned long long)req.size, (unsigned long long)req.alignment,
+                 b.deviceLocal ? "vram" : "host", type, (unsigned long long)b.address);
   return b;
 }
 
@@ -526,6 +531,9 @@ Buffer Gpu::alloc_sparse(std::size_t virtualBytes, const char *what) {
   }
   b.sparseMemType = t;
   b.sparseAlign = req.alignment;
+  if (std::getenv("ENGINE_ALLOC_LOG"))
+    std::fprintf(stderr, "sparse %-21s %12zu B virtual (%8.1f MiB, align %llu)\n", what, virtualBytes,
+                 virtualBytes / 1048576.0, (unsigned long long)req.alignment);
   VkBufferDeviceAddressInfo ai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
   ai.buffer = b.buffer;
   b.address = vkGetBufferDeviceAddress(device_, &ai);
@@ -555,6 +563,10 @@ void Gpu::bind_sparse_slices(Buffer &b, uint32_t nSlices, uint64_t sliceStride,
 #endif
   VkDeviceMemory slab = VK_NULL_HANDLE;
   check(vkAllocateMemory(device_, &mai, nullptr, &slab), what);
+  if (std::getenv("ENGINE_ALLOC_LOG"))
+    std::fprintf(stderr, "slab  %-22s %12llu B (%8.1f MiB) %u slices of %llu at +%llu\n", what,
+                 (unsigned long long)slabBytes, slabBytes / 1048576.0, nSlices, (unsigned long long)perSlice,
+                 (unsigned long long)oldOff);
 
   std::vector<VkSparseMemoryBind> binds(nSlices);
   for (uint32_t s = 0; s < nSlices; ++s) {
@@ -649,17 +661,39 @@ void Gpu::begin_cont() {
   barrier();
 }
 
+// ENGINE_SUBMIT_LOG=1: number every submit and report the ones the GPU takes
+// more than half a second over (a hung submit is the one before a device
+// loss); =2 also lists every buffer copy.
+static bool submit_log() {
+  static const bool on = std::getenv("ENGINE_SUBMIT_LOG") != nullptr;
+  return on;
+}
+static unsigned long long g_submitNo = 0;
+static std::chrono::steady_clock::time_point g_submitAt;
+
 void Gpu::submit() {
   check(vkEndCommandBuffer(cmd_), "vkEndCommandBuffer");
   recording_ = false;
   VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
   si.commandBufferCount = 1;
   si.pCommandBuffers = &cmd_;
-  check(vkQueueSubmit(queue_, 1, &si, fence_), "vkQueueSubmit");
+  ++g_submitNo;
+  if (submit_log())
+    g_submitAt = std::chrono::steady_clock::now();
+  VkResult r = vkQueueSubmit(queue_, 1, &si, fence_);
+  if (r != VK_SUCCESS && submit_log())
+    std::fprintf(stderr, "submit #%llu refused: VkResult %d\n", g_submitNo, int(r));
+  check(r, "vkQueueSubmit");
 }
 
 void Gpu::wait() {
-  check(vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+  VkResult r = vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX);
+  if (submit_log()) {
+    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - g_submitAt).count();
+    if (ms > 500.0 || r != VK_SUCCESS)
+      std::fprintf(stderr, "submit #%llu took %.0f ms (VkResult %d)\n", g_submitNo, ms, int(r));
+  }
+  check(r, "vkWaitForFences");
   check(vkResetFences(device_, 1, &fence_), "vkResetFences");
 }
 
@@ -696,6 +730,10 @@ void Gpu::host_barrier() {
 }
 
 void Gpu::copy(const Buffer &src, std::size_t so, const Buffer &dst, std::size_t dof, std::size_t n) {
+  if (submit_log() && std::getenv("ENGINE_SUBMIT_LOG")[0] == '2')
+    std::fprintf(stderr, "  copy for submit #%llu: %zu B, %s+%zu (of %zu) -> %s+%zu (of %zu)\n",
+                 g_submitNo + 1, n, src.deviceLocal ? "vram" : "host", so, src.size,
+                 dst.deviceLocal ? "vram" : "host", dof, dst.size);
   VkBufferCopy c{so, dof, n};
   vkCmdCopyBuffer(cmd_, src.buffer, dst.buffer, 1, &c);
 }

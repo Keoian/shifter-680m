@@ -13,6 +13,7 @@
 #include <fstream>
 #include <future>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace eng {
@@ -708,6 +709,20 @@ void Model::qwen4_upload_weights() {
       if (n.find("layers.0.") != std::string::npos || n.find("layers.39.") != std::string::npos)
         std::fprintf(stderr, "  %-44s %8.2f MiB arena %u\n", n.c_str(), sizes[n] / 1048576.0, weights_[n].arena);
   }
+  if (gpu_.info().discrete && !std::getenv("ENGINE_NO_ARENA_TOUCH")) {
+    // AMD's Windows driver (23.9.3, Radeon Pro 5500M) times out when the first
+    // write into a fresh 1 GiB allocation comes straight after a run of large
+    // staging copies into another one: the 4 KiB copy of the output head's
+    // scale into the second arena hung for 3.8 s on every run (LiveKernelEvent
+    // 141, then VK_ERROR_DEVICE_LOST). A small write into every arena right
+    // after it is allocated avoids it.
+    const std::vector<uint8_t> zeros(4096, 0);
+    for (auto &a : arenas_)
+      if (!a.map)
+        gpu_.upload(a, 0, zeros.data(), zeros.size());
+  }
+  if (std::getenv("ENGINE_STOP_BEFORE_UPLOAD"))
+    throw sq::Error("stopping before the weight upload (ENGINE_STOP_BEFORE_UPLOAD)");
   for (auto &n : names) {
     const Placed &pl = weights_[n];
     if (std::getenv("ENGINE_UPLOAD_LOG"))
@@ -757,6 +772,8 @@ void Model::qwen4_place_experts() {
     const std::vector<sq::Bytes> *chunks;
   };
   std::vector<Tensor> tensors; // three a layer: gate, up, down
+  if (std::getenv("ENGINE_PLACEMENT_LOG"))
+    std::fprintf(stderr, "  dense weights uploaded; placing experts\n");
   auto add_layer = [&](const std::string &p) {
     for (const char *s : {"moe.experts.0.gate", "moe.experts.0.up", "moe.experts.0.down"}) {
       const sq::Weight &w = m.weight(p + s);
@@ -861,6 +878,9 @@ void Model::qwen4_place_experts() {
     if (!v.buffer)
       break;
     vk::Buffer stage = gpu_.alloc_shared(bytes, "expert staging");
+    if (std::getenv("ENGINE_PLACEMENT_LOG"))
+      std::fprintf(stderr, "  vram expert arena %zu: %.0f MiB, units %zu..%zu, VRAM free %.0f MiB\n",
+                   expertVram_.size(), bytes / 1048576.0, next, end, gpu_.device_local_free() / 1048576.0);
     expertVramRows_.emplace_back();
     fill(next, end, v, static_cast<uint8_t *>(stage.map), &expertVramRows_.back());
     gpu_.begin();
