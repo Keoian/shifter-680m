@@ -60,16 +60,19 @@ void main() {
                 dotPacked4x8EXT(int(w.z), int(x.z)) + dotPacked4x8EXT(int(w.w), int(x.w));
       acc = subgroupClusteredAdd(acc, 16u);
 
+      // Up to A8_MAX_OUT = 32 outliers, two a lane. Written without a loop and
+      // with the reduction outside any branch: AMD's Windows compiler (23.9.3,
+      // gfx1012) kept only lane 0's term of
+      //   if (no > 0) { for (k = l; k < no; k += 16) sparse += ...; sparse = subgroupClusteredAdd(sparse, 16); }
+      // so every outlier but the first was dropped.
       float sparse = 0.0;
       uint no = sNo[t];
-      if (no > 0u) {
-        uint64_t a8 = p.a8 + uint64_t(t) * A8_REC_STRIDE;
-        for (uint k = l; k < no; k += 16u) {
-          uint col = U32(a8).v[2u + k];
-          sparse += float(I8(wAddr).v[col]) * F32(a8).v[34u + k];
-        }
-        sparse = subgroupClusteredAdd(sparse, 16u);
-      }
+      uint64_t a8 = p.a8 + uint64_t(t) * A8_REC_STRIDE;
+      if (l < no)
+        sparse = float(I8(wAddr).v[U32(a8).v[2u + l]]) * F32(a8).v[34u + l];
+      if (l + 16u < no)
+        sparse += float(I8(wAddr).v[U32(a8).v[18u + l]]) * F32(a8).v[50u + l];
+      sparse = subgroupClusteredAdd(sparse, 16u);
 
       if (l == 0u) {
         float g = (float(acc) * sScale[t] + sparse) * so;

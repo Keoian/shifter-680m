@@ -41,6 +41,7 @@ int main(int argc, char **argv) try {
   std::string pplFile;
   uint32_t pplCtx = 512;
   int pplChunks = 0;
+  uint32_t pplVerify = 0; // --ppl-verify T: score through the speculative verify path, T tokens a step
   std::string layersIn, layersOut, probeA4;
   std::string probeVisIn, probeVisOut;
   uint32_t probeVisW = 0, probeVisH = 0;
@@ -66,6 +67,7 @@ int main(int argc, char **argv) try {
     else if (a == "--ppl") pplFile = next();
     else if (a == "--ppl-ctx") pplCtx = uint32_t(std::stoul(next()));
     else if (a == "--ppl-chunks") pplChunks = std::stoi(next());
+    else if (a == "--ppl-verify") { pplVerify = uint32_t(std::stoul(next())); o.mtp = true; }
     else if (a == "--a4") o.a4 = true;
     else if (a == "--probe-a4") { probeA4 = next(); probeIn = next(); probeOut = next(); }
     else if (a == "--a4-hsa") o.a4 = o.a4hsa = true;
@@ -134,7 +136,33 @@ int main(int argc, char **argv) try {
       std::vector<uint32_t> ids(toks.begin() + ch * pplCtx, toks.begin() + (ch + 1) * pplCtx - 1);
       std::vector<uint32_t> tg(toks.begin() + ch * pplCtx + 1, toks.begin() + (ch + 1) * pplCtx);
       pm.reset();
-      auto lp = pm.prefill_logprobs(ids, tg);
+      std::vector<float> lp;
+      if (pplVerify >= 2) {
+        // Teacher-forced through verify_forward/verify_commit: what speculative
+        // decoding leaves in the KV cache and the recurrent state.
+        lp.resize(ids.size());
+        for (size_t i = 0; i < ids.size(); i += pplVerify) {
+          std::vector<uint32_t> batch(ids.begin() + long(i), ids.begin() + long(std::min(ids.size(), i + pplVerify)));
+          if (batch.size() < 2) {
+            auto lg = pm.step(batch[0]);
+            double mx = *std::max_element(lg.begin(), lg.end()), sum = 0;
+            for (float v : lg) sum += std::exp(double(v) - mx);
+            lp[i] = float(double(lg[tg[i]]) - mx - std::log(sum));
+            break;
+          }
+          std::vector<std::vector<float>> tl;
+          pm.verify_forward(batch, tl);
+          for (size_t j = 0; j < batch.size(); ++j) {
+            const auto &lg = tl[j];
+            double mx = *std::max_element(lg.begin(), lg.end()), sum = 0;
+            for (float v : lg) sum += std::exp(double(v) - mx);
+            lp[i + j] = float(double(lg[tg[i + j]]) - mx - std::log(sum));
+          }
+          pm.verify_commit(batch, uint32_t(batch.size()), tl.back(), false);
+        }
+      } else {
+        lp = pm.prefill_logprobs(ids, tg);
+      }
       for (size_t i = pplCtx / 2 - 1; i < lp.size(); ++i) nll -= lp[i], ++count;
       std::fprintf(stderr, "[%zu/%zu] ppl %.4f  (%.0f s)\n", ch + 1, chunks, std::exp(nll / double(count)),
                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
@@ -235,14 +263,44 @@ int main(int argc, char **argv) try {
     // token through the decode path (attn_dec) and through the batched path
     // (flash attention), from the same prefix state.
     // (Two tokens: a one-token prefill would itself take the decode path.)
-    std::vector<uint32_t> head(ids.begin(), ids.end() - 2);
-    m.prefill(head);
-    m.snapshot(0);
-    m.step(ids[ids.size() - 2]);
-    std::vector<float> a = m.step(ids.back());
-    m.restore(0);
-    m.prefill({ids[ids.size() - 2], ids.back()});
+    // ENGINE_CHECK_DECODE_K: how many trailing tokens go through the decode
+    // path (default 2); more shows how the two paths drift apart.
+    size_t tailN = 2;
+    if (const char *ck = std::getenv("ENGINE_CHECK_DECODE_K"); ck && ck[0])
+      tailN = std::min<size_t>(ids.size() - 1, std::max<size_t>(2, std::strtoull(ck, nullptr, 10)));
+    std::vector<uint32_t> head(ids.begin(), ids.end() - long(tailN));
+    std::vector<uint32_t> tail(ids.end() - long(tailN), ids.end());
+    // ENGINE_CHECK_FRESH=1: no shared prefix and no snapshot: every token
+    // through the decode path from a reset, against one batch from a reset.
+    const bool fresh = std::getenv("ENGINE_CHECK_FRESH") != nullptr;
+    if (fresh) {
+      head.clear();
+      tail = ids;
+    } else {
+      m.prefill(head);
+      m.snapshot(0, true);
+    }
+    std::vector<float> a;
+    for (uint32_t t : tail) a = m.step(t);
+    std::vector<float> traceD = o.trace ? m.last_trace() : std::vector<float>();
+    if (fresh) m.reset();
+    else m.restore(0);
+    m.prefill(tail);
     std::vector<float> b = m.current_logits();
+    if (o.trace) { // --trace FILE --check-decode: where the two paths part, layer by layer
+      std::vector<float> traceB = m.batch_trace();
+      const size_t H = m.config().hidden;
+      for (size_t L = 0; L * H < traceD.size() && L * H < traceB.size(); ++L) {
+        double num = 0, den = 0;
+        for (size_t d = 0; d < H; ++d) {
+          double x = traceD[L * H + d], y = traceB[L * H + d];
+          num += (x - y) * (x - y);
+          den += y * y;
+        }
+        std::printf("layer %2zu%s  rel diff %.3e  |batch| %.3f\n", L, m.config().fullAttention[L] ? " attn" : " gdn ",
+                    std::sqrt(num / std::max(den, 1e-30)), std::sqrt(den));
+      }
+    }
     auto lsm = [](const std::vector<float> &x) {
       double mx = *std::max_element(x.begin(), x.end()), s = 0;
       for (float v : x) s += std::exp(v - mx);

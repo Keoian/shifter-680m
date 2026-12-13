@@ -11,6 +11,7 @@
 #include "vk.hpp"
 
 #include <array>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <memory>
@@ -258,6 +259,7 @@ private:
   // Discrete-GPU expert placement (EXL3): each routed expert's trellis lives
   // in VRAM or in host memory on its own and is reached through a table of
   // addresses, one row per (tensor, expert). See qwen4_place_experts().
+  bool qsaExactPrefill_ = false; // per-token sparse attention in prefill (see qwen4_init)
   bool expertTable_ = false;
   vk::Buffer expertTbl_;
   std::map<std::string, uint32_t> expertTblRow_; // trellis tensor -> first table row
@@ -334,6 +336,19 @@ private:
   std::vector<std::string> stamps_;
   std::map<std::string, double> timing_;
   std::vector<float> trace_;
+  bool batchTraced_ = false;
+ public:
+  // After a prefill with Options::trace: the last token's residual after every layer.
+  std::vector<float> batch_trace() {
+    const auto &c = ck_.config();
+    std::vector<float> t;
+    if (!batchTraced_) return t;
+    const uint64_t traceOff = ioLogitsOff_ + uint64_t(mtpEnabled_ ? MaxVerify : 1u) * c.vocab * 4;
+    t.resize(uint64_t(c.layers) * c.hidden);
+    std::memcpy(t.data(), static_cast<const char *>(io_.map) + traceOff, t.size() * 4);
+    return t;
+  }
+ private:
   std::vector<float> lastLogits_;
   void emit_prefill_progress(uint32_t chunkStart, uint32_t chunkLen, uint32_t total,
                              uint32_t stepDone, uint32_t stepTotal) const {

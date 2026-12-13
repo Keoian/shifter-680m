@@ -140,14 +140,20 @@ void main() {
 
   uint n = U32(a8).v[1];
   float sparse = 0;
-  if (n != 0) {
-    for (uint j = l; j < n; j += LANES) {
-      uint c = U32(a8).v[2 + j];
-      uint a[7];
-      load_block(rowBase + (c / 32) * BB, a);
-      uint e = c % 32, s = (a[BITS] >> (2 * (e / 8))) & 3u;
-      int P = (2 * code_at(a, e) + int(s & 1u)) << (s >> 1);
-      sparse += float(P) * F32(a8).v[34 + j];
+  {
+    // No loop, reduction outside any branch: AMD's Windows compiler (23.9.3, gfx1012)
+    // kept only lane 0's term of "for (k = l; k < n; k += LANES) sparse += ...;" followed by
+    // the subgroup reduction. A8_MAX_OUT = 32, so a lane has at most 32 / LANES terms.
+    [[unroll]] for (uint rep = 0u; rep < 32u / LANES; ++rep) {
+      uint j = l + rep * LANES;
+      if (j < n) {
+        uint c = U32(a8).v[2 + j];
+        uint a[7];
+        load_block(rowBase + (c / 32) * BB, a);
+        uint e = c % 32, s = (a[BITS] >> (2 * (e / 8))) & 3u;
+        int P = (2 * code_at(a, e) + int(s & 1u)) << (s >> 1);
+        sparse += float(P) * F32(a8).v[34 + j];
+      }
     }
     sparse = LANES == 16 ? subgroupClusteredAdd(sparse, 16) : subgroupAdd(sparse);
   }

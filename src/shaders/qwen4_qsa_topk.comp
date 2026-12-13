@@ -42,6 +42,10 @@ void hist_add(uint key, bool act, uint shift, uint lane) {
 
 // Parallel descending 256-bin scan across threads 0..255 (8 waves of 32).
 void select_bucket(uint tid, uint sg, uint lane, uint pref, uint mask, uint shift) {
+  // Taken before the barrier: the one thread that finds the bucket rewrites
+  // sRem below, and a wave reading it after that write could find a second
+  // bucket (seen as run-to-run different selections on a Radeon Pro 5500M).
+  uint rem = sRem;
   uint c = (tid < 256u) ? hist[255u - tid] : 0u;
   uint sgInc = subgroupInclusiveAdd(c);
   uint sgSum = subgroupBroadcast(sgInc, 31u);
@@ -54,7 +58,6 @@ void select_bucket(uint tid, uint sg, uint lane, uint pref, uint mask, uint shif
     }
     uint inc = wOff + sgInc;
     uint exc = inc - c;
-    uint rem = sRem;
     if (exc < rem && inc >= rem) {
       uint chosen = 255u - tid;
       sPrefix = pref | (chosen << shift);

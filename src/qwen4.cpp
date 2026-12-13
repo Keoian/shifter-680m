@@ -300,6 +300,21 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
     pipe_["q4_qsa_fa_h"] = mk("qwen4_qsa_fa_rdna2", sizeof(QsaFaPush), {1u});
   pipe_["q4_qsa_merge"] = mk("qwen4_qsa_merge", sizeof(QsaMergePush));
   pipe_["q4_qsa_attn_dec"] = mk("qwen4_qsa_attn", sizeof(QsaAttnPush), {1u, 0u});
+  // One workgroup per (KV head, token): the exact sparse attention the decode
+  // path uses, for prefill batches. See qsaExactPrefill_.
+  pipe_["q4_qsa_attn_pre_h"] = mk("qwen4_qsa_attn", sizeof(QsaAttnPush), {0u, 1u});
+  {
+    // The grouped sparse prefill (qwen4_qsa_union + qwen4_qsa_fa_rdna2) gives
+    // wrong and run-to-run different results on the Radeon Pro 5500M with AMD's
+    // Windows driver: against token-by-token prefill, KL 1.3 at 2,300 tokens.
+    // The per-token kernel is exact there; it is the default on Windows
+    // (ENGINE_QSA_PREFILL=grouped or =exact overrides).
+#ifdef _WIN32
+    qsaExactPrefill_ = !hasCoop;
+#endif
+    if (const char *qp = std::getenv("ENGINE_QSA_PREFILL"); qp && qp[0])
+      qsaExactPrefill_ = std::strcmp(qp, "exact") == 0;
+  }
   pipe_["q4_qsa_attn_pf"] = mk("qwen4_qsa_attn", sizeof(QsaAttnPush), {0u, 0u});
   pipe_["q4_qsa_attn_pf_h"] = mk("qwen4_qsa_attn", sizeof(QsaAttnPush), {0u, 1u});
 
@@ -904,11 +919,15 @@ void Model::qwen4_place_experts() {
   gpu_.upload(expertTbl_, 0, tbl.data(), tbl.size() * 8);
   // The run-time cache (ENGINE_EXPERT_CACHE=0 keeps the placement fixed).
   // Starting heat: what a unit used at the profile's rate would have settled at.
+  // ENGINE_EXPERT_PRIOR: how many tokens of use the profile counts for (default 300).
+  double priorTokens = 300.0;
+  if (const char *pt = std::getenv("ENGINE_EXPERT_PRIOR"); pt && pt[0])
+    priorTokens = std::atof(pt);
   expertHeat_.assign(expertUnit_.size(), 0.0);
   if (usesTotal)
     for (const Unit &u : units)
       expertHeat_[size_t(u.layer) * X + u.expert] =
-          1000.0 * double(u.uses) * double(nLayers) * double(c.topK) / double(usesTotal);
+          priorTokens * double(u.uses) * double(nLayers) * double(c.topK) / double(usesTotal);
   const char *ec = std::getenv("ENGINE_EXPERT_CACHE");
   if (inVram > 0 && inVram < units.size() && !(ec && ec[0] == '0')) {
     uint64_t unitMax = 0;
@@ -1017,17 +1036,26 @@ void Model::qwen4_expert_cache_tick() {
   if (!tokens)
     return;
   ++expertTicks_;
-  // Older uses fade: half as heavy after about 1,400 tokens.
-  expertHeatInc_ *= std::pow(1.0005, double(tokens));
+  // Older uses fade: half as heavy after ENGINE_EXPERT_HALFLIFE tokens (default 1,000).
+  static const double halfLife = [] {
+    const char *hl = std::getenv("ENGINE_EXPERT_HALFLIFE");
+    return (hl && hl[0]) ? std::max(1.0, std::atof(hl)) : 1000.0;
+  }();
+  expertHeatInc_ *= std::pow(2.0, double(tokens) / halfLife);
   if (expertHeatInc_ > 1e9) {
     for (double &h : expertHeat_)
       h /= expertHeatInc_;
     expertHeatInc_ = 1.0;
   }
-  if (std::getenv("ENGINE_PLACEMENT_LOG") && (expertTicks_ & 63u) == 0)
-    std::fprintf(stderr, "experts: %.1f%% of reads from VRAM so far, %llu swaps\n",
+  if (std::getenv("ENGINE_PLACEMENT_LOG") && (expertTicks_ & 63u) == 0) {
+    static uint64_t h0 = 0, m0 = 0;
+    std::fprintf(stderr, "experts: %.1f%% of reads from VRAM in the last 64 steps (%.1f%% overall), %llu swaps\n",
+                 100.0 * double(expertHits_ - h0) / double(std::max<uint64_t>(1, expertHits_ - h0 + expertMisses_ - m0)),
                  100.0 * double(expertHits_) / double(std::max<uint64_t>(1, expertHits_ + expertMisses_)),
                  (unsigned long long)expertSwaps_);
+    h0 = expertHits_;
+    m0 = expertMisses_;
+  }
   if (wanted.empty() || expertVram_.empty())
     return;
   std::sort(wanted.begin(), wanted.end());
@@ -1052,7 +1080,11 @@ void Model::qwen4_expert_cache_tick() {
   for (size_t i = 0; i < maxSwaps; ++i) {
     const uint32_t hu = wanted[i], vu = victims[i];
     // Worth the two copies only when clearly more used than what it evicts.
-    if (expertHeat_[hu] < expertHeat_[vu] * 1.25 + expertHeatInc_)
+    static const double margin = [] {
+      const char *mg = std::getenv("ENGINE_EXPERT_MARGIN");
+      return (mg && mg[0]) ? std::atof(mg) : 1.25;
+    }();
+    if (expertHeat_[hu] < expertHeat_[vu] * margin + expertHeatInc_)
       break;
     ExpertUnit &h = expertUnit_[hu], &v = expertUnit_[vu];
     if (h.bytes[0] != v.bytes[0] || h.bytes[1] != v.bytes[1] || h.bytes[2] != v.bytes[2])
@@ -1571,6 +1603,14 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
       QsaTopkPush tk{R("qsa_scores"), R("qsa_sel"), bPos0, scoreStride, QsaTopPools};
       gpu_.dispatch(pipe_["q4_qsa_topk"], tk, bt);
       gpu_.barrier();
+      if (qsaExactPrefill_) {
+        QsaAttnPush sa{R("q") + uint64_t(t0) * c.heads * 256u * 4u, kc, vc, R("qsa_sel"),
+                       R("attn_o") + uint64_t(t0) * c.heads * 256u * 2u, gateBase + uint64_t(t0) * QW * 4u,
+                       c.heads, c.kvHeads, bPos0, opt_.capacity, 0u, QsaTopPools, QW};
+        gpu_.dispatch(pipe_["q4_qsa_attn_pre_h"], sa, c.kvHeads, bt);
+        gpu_.barrier();
+        continue;
+      }
       const uint32_t numTiles = (bt + 15u) / 16u;
       QsaUnionPush un{R("qsa_sel"), R("qsa_union"), R("qsa_union_cnt"), bPos0, bt, QsaTopPools, QsaMaxUnion};
       gpu_.dispatch(pipe_["q4_qsa_union"], un, numTiles);
@@ -2840,6 +2880,11 @@ void Model::qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<Im
       normDone = (nextNormW != 0);
       if (c.fullAttention[i]) ++attnIdx;
       else ++gdnIdx;
+      if (opt_.trace && lastChunk) { // the last token's residual after each layer, as step() keeps it
+        const uint64_t traceOff = ioLogitsOff_ + uint64_t(mtpEnabled_ ? MaxVerify : 1u) * c.vocab * 4;
+        gpu_.copy(batch_, boff_["res"] + uint64_t(Tn - 1) * HCD * 4, io_, traceOff + uint64_t(i) * H * 4, H * 4);
+        batchTraced_ = true;
+      }
     }
 
     // 4. Save final res_hc[Tn-1] for MTP, and refresh MTP KV for tokens 1..Tn-1

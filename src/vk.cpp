@@ -421,6 +421,21 @@ Buffer Gpu::make(std::size_t bytes, VkMemoryPropertyFlags props, uint32_t type, 
   allocated_ += bytes;
   if (b.deviceLocal)
     allocatedLocal_ += bytes;
+#ifdef _WIN32
+  // Windows hands out VRAM and host memory with whatever was in it; Linux
+  // zeroes new pages, and the engine's scratch buffers count on that.
+  // ENGINE_NO_ZERO_ALLOC=1 skips it.
+  if (!std::getenv("ENGINE_NO_ZERO_ALLOC")) {
+    if (b.map) {
+      if (!(avoid & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) // alloc_shared callers write every byte
+        std::memset(b.map, 0, bytes);
+    } else if (!recording_ && staging_.buffer) {
+      begin();
+      vkCmdFillBuffer(cmd_, b.buffer, 0, VK_WHOLE_SIZE, 0);
+      submit_wait();
+    }
+  }
+#endif
   if (std::getenv("ENGINE_ALLOC_LOG"))
     std::fprintf(stderr, "alloc %-22s %12zu B (%8.1f MiB, req %llu, align %llu) %s type %u addr 0x%llx\n", what, bytes,
                  bytes / 1048576.0, (unsigned long long)req.size, (unsigned long long)req.alignment,
@@ -974,6 +989,11 @@ void Gpu::dispatch(const Pipeline &p, const void *push, uint32_t gx, uint32_t gy
   vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
   vkCmdPushConstants(cmd_, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, p.push, push);
   vkCmdDispatch(cmd_, gx, gy, gz);
+  // ENGINE_SERIALIZE=1: a barrier after every dispatch, to tell a missing
+  // barrier (a race between two dispatches) from a wrong kernel.
+  static const bool serialize = std::getenv("ENGINE_SERIALIZE") != nullptr;
+  if (serialize)
+    barrier();
 }
 
 void Gpu::dispatch_indirect(const Pipeline &p, const void *push, const Buffer &buf,
