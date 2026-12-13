@@ -1,130 +1,186 @@
-# shifter on a Radeon Pro 5500M (Windows) — working report
-
-> [!WARNING]
-> **Not finished.** This is the state on 2026-12-13 at 01:50. The speed table, shifter's
-> perplexity, the quant choice and the start command are still open, because the Radeon has
-> been unusable since 01:04 (section 4) and needs a driver restart or a reboot. Everything
-> marked *not run* below was written and built but has not executed on the card.
+# shifter on a Radeon Pro 5500M (Windows): final report
 
 Machine: MacBook Pro 16 (2019) under Windows 11, Radeon Pro 5500M (`gfx1012`, RDNA1, 8 GB,
-AMD driver 23.9.3), i9-9980HK, 32 GB. Model: Qwen4-35B-A3B, EXL3 3.17 bpw
-(`turboderp/Qwen4-35B-A3B-exl3`, revision `3.17bpw_h4_ng8`) with the IQ4_NL n-gram table.
+AMD driver 23.9.3, hybrid mode with the Intel iGPU driving the display), i9-9980HK, 32 GB.
+Model: Qwen4-35B-A3B. Measured 2026-12-13 on branch `radeon-pro-5500m`.
 
-## 1. What this branch adds to shifter-680m
+**Result in one paragraph.** shifter now runs correctly on this card and reads prompts
+1.3–1.75 times as fast as PolyStrata, answers sooner, and uses a fraction of the CPU and less
+RAM. It does **not** write faster than PolyStrata: on prose it is 8–13% slower at 1K, 6K and
+64K, 5% faster at 27K, and 9% faster per whole request on the coding test. Every request
+measured took 16–33% less wall time on shifter. It serves at most about 80K tokens of context
+here; PolyStrata serves 262K.
 
-| Change | Files | State |
-|---|---|---|
-| Windows build with clang (MSVC ABI) and the Vulkan SDK | `build-win.bat`, `compat/win/*` | works |
-| Pick the GPU by name (`ENGINE_GPU_DEVICE=Radeon`; the Intel iGPU is listed first) | `src/vk.cpp` | works |
-| Pipeline cache under `%LOCALAPPDATA%` when `HOME` is not set | `src/vk.cpp` | works |
-| `--ids @FILE` for long prompts | `src/main.cpp` | built |
-| Per-expert placement for discrete GPUs (section 3) | `src/qwen4.cpp`, `src/model.*`, `src/vk.*`, three shaders | *not run* |
-| VRAM given back from the least used experts when the KV cache grows | same | *not run* |
-| Parallel n-gram row reads (overlapped handles) | `compat/win/win_compat.cpp` | measured without the GPU (section 2) |
-| Refusal to allocate when Windows commit is short (section 4) | `src/vk.cpp` | built |
-| `serve.py` on Windows (memory query, `engine.exe`, `--expert-profile`) | `serve.py` | *not run* |
-| GPU temperature reader and a benchmark client for any OpenAI-compatible server | `tools/win/*` | client *not run* |
+## 1. Numbers
 
-The 780M and 680M paths are unchanged: the placement is on only for a discrete GPU without
-cooperative matrix (or `ENGINE_EXPERT_TABLE=1`), and the three expert kernels take the old
-contiguous layout unless the stride they are given is the marker `0xFFFFFFFF`.
+Same client for all three (`tools/win/bench_serve.py`): one document of the given size plus a
+"summarize" instruction, 300 output tokens, temperature 0, thinking off, a fresh nonce so no
+prefix cache helps, each request started at 74 °C GPU or cooler. Medians of 3 requests at 1K
+and 6K (2 for llama.cpp), one request at 27K and 64K. Reading = prompt tokens / time to first
+token.
 
-### Build
+| | shifter (EXL3 3.17bpw) | PolyStrata (UD-Q3_K_XL) | llama.cpp b12974 Vulkan (UD-Q3_K_XL) |
+|---|---:|---:|---:|
+| reading, 1K | **248 tok/s** | 141 | 87 |
+| reading, 6K | **286** | 206 | 58 |
+| reading, 27K | **279** | 179 | not run |
+| reading, 64K | **267** | 209 | not run |
+| writing, 1K | 25.8 tok/s (21.1–29.2) | **28.9** (26.9–29.8) | 13.3 |
+| writing, 6K | 22.4 (21.0–24.8) | **24.4** (23.2–25.5) | 11.6 |
+| writing, 27K | **19.9** | 18.9 | not run |
+| writing, 64K | 18.5 | **21.3** | not run |
+| time to first token, 1K / 6K | **4.4 s / 22.0 s** | 7.6 s / 29.3 s | 13.5 s / 115 s |
+| time to first token, 27K / 64K | **93 s / 230 s** | 145 s / 294 s | not run |
+| RAM free while serving | **15.9–17.2 GB** | 8.5–12.6 GB | 8.5–11.1 GB |
+| CPU while answering | **2–3%** | 9–27% | 14–36% |
+| coding test (24 tasks) | 23 passed, 32.6 tok/s per whole request | 23 passed, 29.9 tok/s | not run |
+| perplexity (24 chunks of 512) | 3.610 batched, 3.609 through the speculative path | not measured on this text | 3.535 ± 0.100 (CPU) |
+| largest context | about 80K | 262K | 16K as configured |
+
+Notes on the table:
+
+- shifter: `--capacity 81920 --chunk 1024 --spec-k 4`. With `--capacity 65536` the same
+  requests wrote 27.9 (1K) and 23.3 (6K) tok/s; with the default chunk of 2048 it read 270 (1K)
+  and 326 (6K) tok/s and wrote 27.1 and 21.6.
+- PolyStrata's 64K row is its second attempt; the first returned
+  `the engine reported an error: save rows: invalid argument`.
+- llama.cpp was left to choose its own offload (`--device Vulkan1 -fa on -c 16384`); `-ngl 99`
+  fails to allocate on 8 GB. Long prompts were not run on it: the context was 16K and an
+  earlier project on this machine saw driver timeouts past 11.5K tokens.
+- VRAM: shifter fills the card to the driver's budget less 256 MiB (6.8–6.9 of 7.2 GiB).
+  PolyStrata's and llama.cpp's use was not measured.
+- Writing speed depends on what is written: the speculative drafts are accepted more often in
+  code. On the coding test shifter wrote 39.0 tok/s (5,573 tokens in 143 s of pure writing).
+- The 27K and 64K rows are single requests, so differences of a few percent there mean little.
+
+## 2. Quant
+
+`turboderp/Qwen4-35B-A3B-exl3`, revision **`3.17bpw_h4_ng8`** (3-bit experts, 4-bit head).
+
+| revision | loads | perplexity | coding test | writing (6K prompt, code, CLI) | RAM free |
+|---|---|---:|---:|---:|---:|
+| 2.65bpw (2-bit experts) | no: no 2-bit expert kernel | – | – | – | – |
+| **3.17bpw** | yes | 3.610 | 23 of 24 | 41.4 tok/s, 93 ms a round | about 17 GB |
+| 3.65bpw (3.5-bit experts) | no: read as 3-bit, perplexity 373 | – | – | – | – |
+| 4.17bpw (4-bit experts) | yes | 3.602 | 20 of 24 | 30.8 tok/s, 141 ms a round | 13.6 GB |
+
+4.17bpw is not measurably better and costs a third of the speed, 3–4 GB of RAM and almost all
+of Windows' commit headroom (26.9 of 33.9 GB committed). The loader now refuses expert bit
+widths it cannot read. The three losing quants were deleted.
+
+## 3. Start
+
+```bat
+C:\git\ai\shifter-680m\run-qwen4-8081.bat
+```
+
+It serves `http://127.0.0.1:8081/v1` (OpenAI-compatible, streaming, tool calls). Without an
+API key it listens on loopback only; put a key on one line in `api-key.txt` beside the script
+to serve the LAN. The script runs:
+
+```
+.venv\Scripts\python.exe serve.py --model C:\git\ai\shifter-data\models\qwen4-exl3-3.17bpw ^
+  --engram C:\git\ai\PolyStrata-data\models\qwen4-35b-a3b-UD-Q3_K_XL\Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf ^
+  --expert-profile C:\git\ai\PolyStrata-data\packs\qwen4-35b-a3b-ud-q3_k_xl\expert-profile.txt ^
+  --capacity 81920 --chunk 1024 --spec-k 4 --mtp-vocab 65536 --mmproj none --host 127.0.0.1 --port 8081
+```
+
+with `ENGINE_GPU_DEVICE=Radeon`. To go back to PolyStrata, stop this server and run
+`C:\git\ai\PolyStrata\run-qwen4-35b-a3b-ud-q3_k_xl.bat`; nothing of PolyStrata was changed.
+
+Build (clang with the MSVC ABI, Vulkan SDK; `all` after any header change):
 
 ```bat
 set CLANGXX=C:\git\ai\PolyStrata\.rocm-win\Lib\site-packages\_rocm_sdk_devel\lib\llvm\bin\clang++.exe
 build-win.bat all
-rem shaders (Git Bash, glslc from the Vulkan SDK on PATH):
 sh src/shaders/build.sh build/spv
 ```
 
-`build-win.bat` has no dependency tracking: pass `all` after changing a header.
+## 4. What was wrong, and what changed
 
-## 2. What was measured before the card hung
+Three faults, each found after the model already "ran". llama.cpp on the same tokens was the
+referee for which of the engine's paths was right.
 
-All on the upstream (680M) code path, one run each, not temperature-gated.
+1. **A fence left signaled** (`src/vk.cpp`, `bind_sparse_slices`). After a sparse bind the
+   fence stayed signaled; AMD's Windows driver then lets the next submit's wait return at once
+   (Mesa clears it at submit). The engine reset a command buffer that was still running and
+   refilled the staging buffer under a pending copy. Seen as a 3.8 s driver timeout at load on
+   the compute-only queue (`LiveKernelEvent 141`, `VK_ERROR_DEVICE_LOST`, AMD's bug-report
+   pop-up), silently lost uploads on the graphics queue (garbage logits, drafts never
+   accepted), and a lost device whenever the KV cache grew past 4,096 tokens.
+2. **A data race in the pool top-k** (`qwen4_qsa_topk.comp`). `select_bucket` read the shared
+   `sRem` in the phase where the winning thread rewrites it, so two buckets could win. Past
+   2,051 tokens two identical runs differed (KL up to 5e-2). Not specific to this driver.
+3. **A reduction AMD's compiler drops** (`qwen4_hc_up_mix_dec.comp`, `gemv_i8_b_tile.comp`,
+   `gemv_sq.comp`, `gemv_sq_b.comp`). Of
+   `for (k = l; k < n; k += LANES) sparse += ...; sparse = subgroupAdd(sparse);` only lane 0's
+   term survived, so every activation outlier but the first was lost in each decode and verify
+   step. Recomputing the kernel in NumPy from dumped inputs matched "first outlier only" to
+   4e-8. Perplexity over two chunks through the speculative path went from 7.21 / 6.76 to
+   5.62 / 5.45 (batched 5.66 / 5.46). `gemv_shi4*`, `dspark_fold_argmax` and the Inkling
+   shaders still have the loop form; Qwen4 EXL3 does not use them.
 
-| Test | Result |
+Other changes:
+
+| Change | Where |
 |---|---|
-| Shaders | all 113 compile; every pipeline the Qwen4 path needs is created by the AMD driver |
-| `bench_gemm_vk gemm_i8_rdna2` | 4.32–4.44 TOPS, exact |
-| `bench_fa attn_fa_rdna2` | 8K prefill, one layer: 324.9 ms (1.69 TFLOPS useful; the 680M: 2.20) |
-| Load | 166 s (about 30,000 small uploads, one GPU submit each) |
-| Writing, no speculation, 3-token prompt | **11.0 tok/s**, 86–90 ms a token |
+| Windows build, POSIX shim (mmap, pread, open with 64-bit sizes) | `build-win.bat`, `compat/win/*` |
+| GPU by name (`ENGINE_GPU_DEVICE`), pipeline cache under `%LOCALAPPDATA%` | `src/vk.cpp` |
+| Per-expert placement: each (layer, expert) in VRAM or host memory, found through a table of addresses (stride marker `0xFFFFFFFF`) | `src/qwen4.cpp`, `exl3_common.glsl`, `exl3_gemv.comp`, `exl3_gemv_b.comp`, `exl3_gemm_rdna2.comp` |
+| Run-time expert cache: the router's picks are logged each step, and a unit read from host memory that is used more than the least used VRAM unit trades places with it (up to 24 swaps a step, 256 after a prefill chunk) | `src/qwen4.cpp` |
+| VRAM given back from the least used experts when the KV cache grows | `src/qwen4.cpp`, `src/vk.cpp` |
+| Parallel n-gram table reads (overlapped handles) | `compat/win/win_compat.cpp` |
+| Mapped model files dropped from the working set after load | `compat/win/win_compat.cpp` |
+| Small per-expert pieces uploaded once per tensor | `src/qwen4.cpp` |
+| Buffers and sparse buffers above the driver's 2 GiB limit refused; new allocations zeroed on Windows; commit check before large allocations | `src/vk.cpp` |
+| Default prefill chunk 2048 on discrete GPUs (4096 needs a 2.5 GiB buffer) | `src/qwen4.cpp` |
+| Per-token sparse attention in long-prompt prefill on Windows (`ENGINE_QSA_PREFILL`) | `src/qwen4.cpp` |
+| `--ids @FILE`, `--expert-profile`, `--ppl-verify T`, per-round timing | `src/main.cpp` |
+| `serve.py`: Windows memory query, `--api-key`, `--chunk`, `--expert-profile` | `serve.py` |
 
-Where a written token's 86 ms went: routed experts 48 ms (`moe.gateup` 32, `moe.down` 16),
-n-gram rows 14 ms, dense layers and head 24 ms.
+Effect of the main ones, measured:
 
-Why the experts are slow: the model is 13.4 GiB of weights and the card has 7.2 GiB of VRAM
-budget. Upstream fills VRAM with the dense weights (1.96 GiB) and the working buffers, then
-with whole expert tensors in layer order: 2.0 of 11.4 GiB of experts landed in VRAM. A token
-reads about 356 MB of expert weights, 82% of it from system RAM across PCIe, in about 40 ms:
-**about 7 GB/s**, against roughly 160 GB/s for VRAM.
-
-Reference perplexity (llama.cpp b12974, CPU, UD-Q3_K_XL, 24 chunks of 512 tokens of
-`shifter-data/bench/ppl-text.txt`): **3.5354 ± 0.100**. shifter's own number is not measured yet.
-
-### n-gram table reads (measured without the GPU)
-
-The table is read row by row from the 11.5 GB file (16 rows of 72 bytes a token) by a pool
-of 15 threads. Through a plain C runtime handle Windows runs those reads one after another;
-`compat/win` now opens read-only files overlapped, so they run side by side. Same rows, same
-values (checksums equal); rows not in the file cache, two runs each:
-
-| | serial handle | overlapped handle |
+| | before | after |
 |---|---:|---:|
-| one token (the writing path) | 7.9–11.4 ms | 1.2–1.5 ms |
-| 4,096 tokens (one reading chunk) | 33–37 s (110–123 tok/s) | 2.3–3.0 s (1,380–1,810 tok/s) |
+| load | 166 s | 22 s |
+| n-gram rows, one token, not in the file cache | 7.9–11.4 ms | 1.2–1.5 ms |
+| n-gram rows, 4,096 tokens, not in the file cache | 33–37 s | 2.3–3.0 s |
+| expert reads served from VRAM | 18% (whole tensors, in layer order) | 66–69% at load, about 80–90% once the cache has followed the conversation |
+| writing after a 6K prompt, code, CLI | 20.8 tok/s (cache off) | 30.6–41.4 tok/s |
+| RAM free while serving | 1.7 GB | about 17 GB |
 
-With the serial handle a first read of new text could not have passed about 120 tok/s
-whatever the GPU did. Rows already in the file cache: 0.14 ms a token and 14,000 tok/s.
-`SHIFTER_SYNC_IO=1` restores the serial handle for comparison.
+The 780M and 680M paths are unchanged in behaviour: the placement and cache are on only for a
+discrete GPU without cooperative matrix (`ENGINE_EXPERT_TABLE`), the kernels keep the
+contiguous layout unless given the marker stride, and the shader fixes are the same arithmetic.
 
-## 3. Placement for a discrete card (written, not run)
+## 5. Where the time goes now
 
-- The dense weights, the KV cache and the working buffers stay in VRAM.
-- Each routed expert (gate, up, down of one layer: 1.15 MiB at 3 bpw) is placed on its own.
-  `--expert-profile FILE` ("layer expert count" lines; PolyStrata's `expert-profile.txt` has
-  this format) ranks them; the most used fill the VRAM that is left, less a reserve
-  (`ENGINE_VRAM_RESERVE_MIB`, default 256), in arenas of 128 MiB. The rest goes to host memory.
-- The kernels find an expert through a table of addresses, one row per (tensor, expert).
-- When a longer context commits more KV slabs, the least used VRAM arena is copied to host
-  memory and freed.
+A speculative round on code after a 6K prompt (CLI, chunk 1024): 93 ms for 3.9 tokens =
+verify 74 ms + drafts, cache swaps and the rest 17 ms + commit 2 ms. Inside the verify, the
+routed experts take about 36 ms and everything else about 35 ms. Host memory is read over
+PCIe at about 7 GB/s against roughly 160 GB/s for VRAM, and only 3.0–3.5 of the 11.5 GiB of
+experts fit in VRAM, so the expert share is set by how many reads miss. Through the server on
+prose a round is 120–127 ms: verify 86–100, drafts 14–19, sampling and commit 7–9.
 
-Expected from PolyStrata's profile (13.5 M recorded picks): the hottest 25% of experts
-(2.9 GiB) take 66% of the reads, 30% take 73%, 40% take 82%.
+## 6. What failed or is limited
 
-## 4. The Windows commit hang
-
-Windows charges GPU memory to the commit limit: VRAM as well as shared memory. The limit
-here was 37.7 GB (32 GB RAM and a 5.9 GB page file) and the engine takes about 16.5 GB.
-
-- 00:47, second model run, Chrome open (commit before the run about 21 GB): the System log
-  records "Virtual Memory Minimum Too Low". The run itself finished.
-- From 01:04 every GPU submit on the Radeon ends in a timeout (`LiveKernelEvent 141` in the
-  Application log, one per attempt): Vulkan returns `VK_ERROR_DEVICE_LOST`, at times
-  `vkQueueBindSparse` returns `VK_ERROR_INITIALIZATION_FAILED`, and ROCm reports "unspecified
-  launch failure". A 1 MiB buffer copy fails the same way, in every process, on either queue
-  family. The card idles at 70 °C; no engine process is left; its VRAM is free.
-- Closing Chrome (commit down to 15.4 GB) did not bring it back. It needs a driver restart or a reboot.
-
-That the commit shortage caused the hang is an inference from the order of events; it was
-not reproduced.
-
-`Gpu::make` now refuses an allocation of 64 MiB or more when less than that plus 1.5 GiB of
-commit is left, and says so, instead of handing the request to the driver.
-
-For daily use the engine needs about 16.5 GB of commit beside everything else. With Chrome
-and an Android emulator open this machine sat at about 21 GB, so the page file has to be
-able to hold the difference at once: a fixed page file of 16 GB or more (it needs an admin
-shell and the disk space) is the dependable fix.
-
-## 5. Still to do
-
-1. Restart the Radeon's driver, then run the placement and compare with section 2.
-2. `--check-decode`, `--check-verify`, perplexity against section 2's reference.
-3. Speculative decoding (`--spec-k`), prefill speed, `serve.py`, the table against PolyStrata
-   (chat 24–26 tok/s, reading 262–278 tok/s at 6K) and llama.cpp at 1K, 6K, 27K and 64K.
-4. Kernel work on the dense path (24 ms a token) and the expert kernels.
-5. Quants: 2.65, 3.17, 3.65 and 4.17 bpw of `turboderp/Qwen4-35B-A3B-exl3`.
-6. The start script on port 8081.
+- **Writing speed is not ahead of PolyStrata** (section 1).
+- **Context is limited to about 80K tokens.** The KV cache is one sparse buffer and the driver
+  allows 2 GiB; at 81,920 positions it is 2,035 MiB. A sparse buffer above the limit is created
+  without an error, and the first write into it hung the card until a cold boot
+  (Win+Ctrl+Shift+B did not help; `pnputil /restart-device` left the device in
+  `CM_PROB_FAILED_POST_START`). The engine now refuses it.
+- **A long prefill empties the cache's advantage for a while.** After the 64K prompt only
+  39–62% of expert reads came from VRAM during the answer.
+- **The kernels themselves were not retuned for RDNA1.** The profile pointed at memory
+  placement, not at shader arithmetic: the INT8 GEMM already runs at 4.2–4.6 TOPS, exact, and
+  the dense FlashAttention at 1.69 TFLOPS (the 680M: 2.20). No wave64 or tile-size work was done.
+- **Vision was not tested** (`--mmproj none`).
+- **Not tried:** importing the cold experts straight from the file mapping
+  (`VK_EXT_external_memory_host`), which would remove 8 GiB of commit and the copy at load;
+  freeing the prefill scratch for experts while writing; more than 5 tokens per verify.
+- **Diagnostics kept:** `ENGINE_SUBMIT_LOG`, `ENGINE_ALLOC_LOG`, `ENGINE_VERIFY_UPLOADS`,
+  `ENGINE_SERIALIZE`, `ENGINE_PLACEMENT_LOG`, `ENGINE_SERVE_TIMES`, `ENGINE_CHECK_DECODE_K`,
+  `ENGINE_CHECK_FRESH`, `--check-decode --trace FILE` (difference per layer),
+  `tools/win/vkreplay.cpp`, `vramwalk.cpp`, `memwatch.ps1`, `gputemp.ps1`, `bench_serve.py`,
+  `code_eval.py`.

@@ -8,7 +8,10 @@ cd /d "%~dp0"
 if "%SHIFTER_MODEL%"=="" set "SHIFTER_MODEL=C:\git\ai\shifter-data\models\qwen4-exl3-3.17bpw"
 if "%SHIFTER_ENGRAM%"=="" set "SHIFTER_ENGRAM=C:\git\ai\PolyStrata-data\models\qwen4-35b-a3b-UD-Q3_K_XL\Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf"
 if "%SHIFTER_PROFILE%"=="" set "SHIFTER_PROFILE=C:\git\ai\PolyStrata-data\packs\qwen4-35b-a3b-ud-q3_k_xl\expert-profile.txt"
-if "%SHIFTER_CAPACITY%"=="" set "SHIFTER_CAPACITY=65536"
+rem 81920 positions is the most this card allows: the KV cache is one buffer and the driver stops at 2 GiB.
+if "%SHIFTER_CAPACITY%"=="" set "SHIFTER_CAPACITY=81920"
+rem Prefill chunk: 1024 writes faster after a long prompt, 2048 reads about 10% faster.
+if "%SHIFTER_CHUNK%"=="" set "SHIFTER_CHUNK=1024"
 if "%SHIFTER_PORT%"=="" set "SHIFTER_PORT=8081"
 set "ENGINE_GPU_DEVICE=Radeon"
 if exist api-key.txt set /p SHIFTER_API_KEY=<api-key.txt
@@ -19,5 +22,5 @@ netstat -ano | findstr /R /C:":%SHIFTER_PORT% .*LISTENING" >nul && (
   exit /b 1
 )
 .venv\Scripts\python.exe serve.py --model "%SHIFTER_MODEL%" --engram "%SHIFTER_ENGRAM%" ^
-  --expert-profile "%SHIFTER_PROFILE%" --capacity %SHIFTER_CAPACITY% --spec-k 4 --mtp-vocab 65536 ^
+  --expert-profile "%SHIFTER_PROFILE%" --capacity %SHIFTER_CAPACITY% --chunk %SHIFTER_CHUNK% --spec-k 4 --mtp-vocab 65536 ^
   --mmproj none --host %SHIFTER_HOST% --port %SHIFTER_PORT% --name qwen4-35b-a3b %*

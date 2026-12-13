@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <optional>
 #include <string>
@@ -237,6 +238,14 @@ int serve_stdio(Model &m) {
           continue;
         }
 
+        // ENGINE_SERVE_TIMES=1: where a speculative round's wall time goes, every 64 rounds.
+        static const bool roundTimes = std::getenv("ENGINE_SERVE_TIMES") != nullptr;
+        static double tDraft = 0, tVerify = 0, tSample = 0, tAll = 0;
+        static uint64_t nRounds = 0, nTok = 0;
+        static auto lastRoundEnd = std::chrono::steady_clock::now();
+        auto now = [] { return std::chrono::steady_clock::now(); };
+        auto secs = [](auto a, auto b) { return std::chrono::duration<double>(b - a).count(); };
+        const auto r0 = now();
         // Draft up to K tokens with MTP (lossless cumulative-confidence early-exit).
         std::vector<uint32_t> batch{tok0};
         batch.reserve(1 + K);
@@ -311,7 +320,9 @@ int serve_stdio(Model &m) {
 
         // Verify all tokens in one GPU submission.
         std::vector<std::vector<float>> tlogits;
+        const auto r1 = now();
         m.verify_forward(batch, tlogits);
+        const auto r2 = now();
 
         std::vector<uint32_t> outToks{tok0};
         std::vector<bool> outConsumed{true};
@@ -354,8 +365,24 @@ int serve_stdio(Model &m) {
             pendingTok = bonus;
           }
         }
+        if (roundTimes) {
+          const auto r3 = now();
+          tDraft += secs(r0, r1);
+          tVerify += secs(r1, r2);
+          tSample += secs(r2, r3); // sampling and the commit together
+          tAll += secs(lastRoundEnd, r3);
+          nTok += outToks.size();
+          if ((++nRounds & 63u) == 0) {
+            std::fprintf(stderr, "rounds: %.1f ms each (%.2f tokens): draft %.1f, verify %.1f, sample+commit %.1f, outside the engine loop %.1f\n",
+                         1e3 * tAll / 64, double(nTok) / 64, 1e3 * tDraft / 64, 1e3 * tVerify / 64, 1e3 * tSample / 64,
+                         1e3 * (tAll - tDraft - tVerify - tSample) / 64);
+            tDraft = tVerify = tSample = tAll = 0;
+            nTok = 0;
+          }
+        }
         reply({{"toks", outToks}, {"consumed", outConsumed},
                {"pos", m.position()}, {"drafted", drafted}, {"accepted", accepted}});
+        lastRoundEnd = now();
       } else {
         reply({{"error", "unknown op " + op}});
       }
