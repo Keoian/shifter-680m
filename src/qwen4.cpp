@@ -714,6 +714,19 @@ void Model::qwen4_upload_weights() {
       std::fprintf(stderr, "upload %s arena %u off %llu size %llu\n", n.c_str(), pl.arena,
                    (unsigned long long)pl.off, (unsigned long long)pl.size);
     if (const auto *sc = m.scatter(n)) {
+      if (pl.size <= (32ull << 20)) {
+        // Small per-expert pieces (the scale vectors: 256 of 1-4 KiB a tensor):
+        // gather them and upload once. One GPU submit a piece made the load
+        // take minutes on Windows.
+        std::vector<uint8_t> whole(pl.size);
+        uint64_t cur = 0;
+        for (const auto &chunk : *sc) {
+          std::memcpy(whole.data() + cur, chunk.data, chunk.size);
+          cur += chunk.size;
+        }
+        gpu_.upload(arenas_[pl.arena], pl.off, whole.data(), whole.size());
+        continue;
+      }
       uint64_t cur = pl.off;
       for (const auto &chunk : *sc) {
         gpu_.upload(arenas_[pl.arena], cur, chunk.data, chunk.size);
