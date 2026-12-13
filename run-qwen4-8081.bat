@@ -1,0 +1,23 @@
+@echo off
+rem Qwen4-35B-A3B on the Radeon Pro 5500M, OpenAI-compatible, port 8081.
+rem Without an API key the server listens on 127.0.0.1 only. To serve the LAN,
+rem put a key on one line in api-key.txt beside this file (it is not in git),
+rem or set SHIFTER_API_KEY.
+setlocal
+cd /d "%~dp0"
+if "%SHIFTER_MODEL%"=="" set "SHIFTER_MODEL=C:\git\ai\shifter-data\models\qwen4-exl3-3.17bpw"
+if "%SHIFTER_ENGRAM%"=="" set "SHIFTER_ENGRAM=C:\git\ai\PolyStrata-data\models\qwen4-35b-a3b-UD-Q3_K_XL\Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf"
+if "%SHIFTER_PROFILE%"=="" set "SHIFTER_PROFILE=C:\git\ai\PolyStrata-data\packs\qwen4-35b-a3b-ud-q3_k_xl\expert-profile.txt"
+if "%SHIFTER_CAPACITY%"=="" set "SHIFTER_CAPACITY=65536"
+if "%SHIFTER_PORT%"=="" set "SHIFTER_PORT=8081"
+set "ENGINE_GPU_DEVICE=Radeon"
+if exist api-key.txt set /p SHIFTER_API_KEY=<api-key.txt
+set "SHIFTER_HOST=127.0.0.1"
+if not "%SHIFTER_API_KEY%"=="" set "SHIFTER_HOST=0.0.0.0"
+netstat -ano | findstr /R /C:":%SHIFTER_PORT% .*LISTENING" >nul && (
+  echo port %SHIFTER_PORT% already has a listener: not starting a second server
+  exit /b 1
+)
+.venv\Scripts\python.exe serve.py --model "%SHIFTER_MODEL%" --engram "%SHIFTER_ENGRAM%" ^
+  --expert-profile "%SHIFTER_PROFILE%" --capacity %SHIFTER_CAPACITY% --spec-k 4 --mtp-vocab 65536 ^
+  --mmproj none --host %SHIFTER_HOST% --port %SHIFTER_PORT% --name qwen4-35b-a3b %*
