@@ -39,15 +39,29 @@ Gpu::Gpu(bool verbose) {
   std::vector<VkPhysicalDevice> devs(n);
   vkEnumeratePhysicalDevices(instance_, &n, devs.data());
   phys_ = devs[0];
+  // ENGINE_GPU_DEVICE=<part of the device name> picks a GPU on machines with
+  // several (a laptop with an Intel iGPU and a Radeon); default: the first GPU.
+  const char *wantDev = std::getenv("ENGINE_GPU_DEVICE");
+  bool foundDev = false;
   for (auto d : devs) {
     VkPhysicalDeviceProperties p;
     vkGetPhysicalDeviceProperties(d, &p);
+    if (wantDev && wantDev[0]) {
+      if (std::strstr(p.deviceName, wantDev)) {
+        phys_ = d;
+        foundDev = true;
+        break;
+      }
+      continue;
+    }
     if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ||
         p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
       phys_ = d;
       break;
     }
   }
+  if (wantDev && wantDev[0] && !foundDev)
+    throw Error(std::string("no Vulkan device named like ENGINE_GPU_DEVICE=") + wantDev);
 
   VkPhysicalDeviceShaderIntegerDotProductProperties dotp{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_PROPERTIES};
@@ -260,6 +274,8 @@ Gpu::Gpu(bool verbose) {
       pipeCachePath_ = std::filesystem::path(xdg) / "shifter-780m" / "pipeline.cache";
     else if (home && home[0])
       pipeCachePath_ = std::filesystem::path(home) / ".cache" / "shifter-780m" / "pipeline.cache";
+    else if (const char *lad = std::getenv("LOCALAPPDATA"); lad && lad[0])
+      pipeCachePath_ = std::filesystem::path(lad) / "shifter-780m" / "pipeline.cache";
     std::vector<char> cacheBytes;
     if (!pipeCachePath_.empty()) {
       std::ifstream cin(pipeCachePath_, std::ios::binary);
@@ -677,7 +693,7 @@ Pipeline Gpu::pipeline(const std::filesystem::path &spv, uint32_t pushBytes,
   sci.codeSize = code.size();
   sci.pCode = reinterpret_cast<const uint32_t *>(code.data());
   VkShaderModule module;
-  check(vkCreateShaderModule(device_, &sci, nullptr, &module), spv.c_str());
+  check(vkCreateShaderModule(device_, &sci, nullptr, &module), spv.string().c_str());
   modules_.push_back(module);
 
   int bucket = 0;
@@ -714,7 +730,7 @@ Pipeline Gpu::pipeline(const std::filesystem::path &spv, uint32_t pushBytes,
   Pipeline p;
   VkPipelineCache cache = (hasExecProps_ && (dumpStats_ || wantIsa)) ? VK_NULL_HANDLE : pipeCache_;
   check(vkCreateComputePipelines(device_, cache, 1, &cpi, nullptr, &p.pipeline),
-        spv.c_str());
+        spv.string().c_str());
   pipelines_.push_back(p.pipeline);
   p.push = pushBytes;
   p.name = spv.filename().string();
