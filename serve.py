@@ -131,8 +131,10 @@ class Engine:
     """The C++ worker process and the token sequence its state holds."""
 
     def __init__(self, model, capacity, engine, cache_dir=None, draft="", engram="", mmproj="", spec_k=3, mtp_vocab=65536, eos=QWEN_EOS,
-                 expert_profile=""):
+                 expert_profile="", chunk=0):
         cmd = [engine, "--model", model, "--serve", "--capacity", str(capacity)]
+        if chunk:
+            cmd += ["--chunk", str(chunk)]
         if expert_profile:
             cmd += ["--expert-profile", expert_profile]
         if draft:
@@ -1063,7 +1065,8 @@ class Model:
         self.engine = Engine(args.model, args.capacity, args.engine, cache_dir=args.cache_dir,
                              draft=args.draft, engram=args.engram, mmproj=mmproj,
                              spec_k=spec_k, mtp_vocab=mtp_vocab, eos=self.eos,
-                             expert_profile=getattr(args, "expert_profile", ""))
+                             expert_profile=getattr(args, "expert_profile", ""),
+                             chunk=getattr(args, "chunk", 0))
         self._bg_state_lock = threading.Lock()
         self._bg_event = threading.Event()
         self._bg_stop = False
@@ -2055,6 +2058,8 @@ def main():
     ap.add_argument("--image-max-tokens", type=int, default=DEFAULT_IMAGE_MAX_TOKENS,
                     help="Max visual tokens per image before resizing (default: 4096)")
     ap.add_argument("--engine", default=os.path.join(HERE, "build", "engine.exe" if os.name == "nt" else "engine"))
+    ap.add_argument("--chunk", type=int, default=0,
+                    help="Prefill tokens per batch (engine default: 4096, or 2048 on a discrete GPU)")
     ap.add_argument("--expert-profile", default="",
                     help="Routed-expert use counts for discrete GPUs: the most used experts go to VRAM")
     ap.add_argument("--name", default=None,

@@ -29,6 +29,7 @@ struct Options {
   bool a4hsa = false;  // ... on native INT4 WMMA through HSA (experimental, see README)
   std::filesystem::path hipDir; // a4.hsaco, gemm.hsaco (default: spv/../hip)
   uint32_t chunk = 4096; // prefill tokens per batch
+  bool chunkSet = false; // --chunk given (else a discrete GPU gets 2048: see qwen4.cpp)
   uint32_t layersPerSubmit = 2; // prefill layers per GPU submission
   bool mtp = false;             // load MTP/DSpark weights and maintain draft KV cache
   uint32_t specK = 0;           // speculative draft tokens per step (0 = off; >0 enables mtp)

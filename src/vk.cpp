@@ -1,5 +1,6 @@
 #include "vk.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -66,8 +67,14 @@ Gpu::Gpu(bool verbose) {
 
   VkPhysicalDeviceShaderIntegerDotProductProperties dotp{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_PROPERTIES};
-  VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &dotp};
+  VkPhysicalDeviceMaintenance4Properties m4{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES, &dotp};
+  VkPhysicalDeviceMaintenance3Properties m3{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES, &m4};
+  VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &m3};
   vkGetPhysicalDeviceProperties2(phys_, &props);
+  if (m4.maxBufferSize)
+    info_.maxBufferBytes = m4.maxBufferSize;
+  if (m3.maxMemoryAllocationSize)
+    info_.maxBufferBytes = std::min<uint64_t>(info_.maxBufferBytes, m3.maxMemoryAllocationSize);
   info_.name = props.properties.deviceName;
   info_.discrete = props.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
   info_.maxPush = props.properties.limits.maxPushConstantsSize;
@@ -137,7 +144,18 @@ Gpu::Gpu(bool verbose) {
   vkGetPhysicalDeviceQueueFamilyProperties2(phys_, &nq, qf2.data());
 
   const char *queueEnv = std::getenv("ENGINE_GPU_QUEUE");
-  const bool preferGfx = queueEnv && std::strcmp(queueEnv, "gfx") == 0;
+  bool preferGfx = queueEnv && std::strcmp(queueEnv, "gfx") == 0;
+#ifdef _WIN32
+  // AMD's Windows driver (23.9.3, Radeon Pro 5500M): on the compute-only queue
+  // family, the first write into a buffer that was allocated before a larger
+  // staging copy into another buffer times out (LiveKernelEvent 141, then
+  // VK_ERROR_DEVICE_LOST): 4 KiB into the second weight arena after the output
+  // head's 254 MiB, 64 KiB into the MTP head's scale after its 34 MiB core.
+  // The same sequences run on the graphics queue family, so that is the
+  // default on Windows; ENGINE_GPU_QUEUE=compute asks for the other one.
+  if (!queueEnv || std::strcmp(queueEnv, "compute") != 0)
+    preferGfx = true;
+#endif
   uint32_t asyncFam = UINT32_MAX, gfxFam = UINT32_MAX, anyFam = UINT32_MAX;
   for (uint32_t i = 0; i < nq; ++i) {
     const auto &p = qf2[i].queueFamilyProperties;
@@ -371,6 +389,10 @@ Buffer Gpu::make(std::size_t bytes, VkMemoryPropertyFlags props, uint32_t type, 
                   " MiB left. Close programs or enlarge the page file.");
   }
 #endif
+  if (bytes > info_.maxBufferBytes)
+    throw Error(std::string(what) + " needs one buffer of " + std::to_string(bytes >> 20) +
+                " MiB; this driver allows " + std::to_string(info_.maxBufferBytes >> 20) +
+                " MiB (use a smaller --chunk or --capacity)");
   Buffer b;
   b.size = bytes;
   VkExternalMemoryBufferCreateInfo ext{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};

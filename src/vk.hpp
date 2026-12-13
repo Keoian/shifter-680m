@@ -49,6 +49,7 @@ struct Info {
   bool integerDot4x8Accelerated = false;
   bool cooperativeMatrix = false;
   bool sparseBuffer = false;
+  uint64_t maxBufferBytes = ~0ull; // the smaller of maxBufferSize and maxMemoryAllocationSize
   bool discrete = false; // a card with its own VRAM: host memory is across the bus
   uint32_t maxPush = 0;
 };

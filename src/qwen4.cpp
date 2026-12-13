@@ -149,6 +149,11 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
 
   // Pipelines built from cooperative-matrix/WMMA shaders (RDNA3 only).
   const bool hasCoop = gpu_.info().cooperativeMatrix;
+  // Discrete GPU: the prefill scratch scales with the chunk (2.5 GiB at 4,096
+  // tokens, past the 2 GiB a buffer may have on AMD's Windows driver), and
+  // VRAM it takes is VRAM the routed experts do not get.
+  if (!hasCoop && gpu_.info().discrete && !opt_.chunkSet)
+    opt_.chunk = std::min<uint32_t>(opt_.chunk, 2048u);
 
   // Quantization pipelines: K = 256 (H128 C=2), 512, 2048, 4096, 8192
   pipe_["quant_256"] = mk("quant", sizeof(QuantPush), {32u, 0u, 0u, 128u, 2u});
@@ -708,18 +713,6 @@ void Model::qwen4_upload_weights() {
     for (auto &n : order)
       if (n.find("layers.0.") != std::string::npos || n.find("layers.39.") != std::string::npos)
         std::fprintf(stderr, "  %-44s %8.2f MiB arena %u\n", n.c_str(), sizes[n] / 1048576.0, weights_[n].arena);
-  }
-  if (gpu_.info().discrete && !std::getenv("ENGINE_NO_ARENA_TOUCH")) {
-    // AMD's Windows driver (23.9.3, Radeon Pro 5500M) times out when the first
-    // write into a fresh 1 GiB allocation comes straight after a run of large
-    // staging copies into another one: the 4 KiB copy of the output head's
-    // scale into the second arena hung for 3.8 s on every run (LiveKernelEvent
-    // 141, then VK_ERROR_DEVICE_LOST). A small write into every arena right
-    // after it is allocated avoids it.
-    const std::vector<uint8_t> zeros(4096, 0);
-    for (auto &a : arenas_)
-      if (!a.map)
-        gpu_.upload(a, 0, zeros.data(), zeros.size());
   }
   if (std::getenv("ENGINE_STOP_BEFORE_UPLOAD"))
     throw sq::Error("stopping before the weight upload (ENGINE_STOP_BEFORE_UPLOAD)");

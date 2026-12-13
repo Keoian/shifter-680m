@@ -72,7 +72,7 @@ int main(int argc, char **argv) try {
     else if (a == "--timing") o.timing = true;
     else if (a == "--trace") { o.trace = true; traceFile = next(); }
     else if (a == "--capacity") o.capacity = uint32_t(std::stoul(next()));
-    else if (a == "--chunk") o.chunk = uint32_t(std::stoul(next()));
+    else if (a == "--chunk") { o.chunk = uint32_t(std::stoul(next())); o.chunkSet = true; }
     else if (a == "--layers-per-submit") o.layersPerSubmit = uint32_t(std::stoul(next()));
     else if (a == "--prefill") prefillMode = true;
     else if (a == "--check-decode") checkDecode = true;
