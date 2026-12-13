@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <sstream>
 #include <string>
 
@@ -527,6 +528,9 @@ int main(int argc, char **argv) try {
     const auto &sl = m.mtp_shortlist();
     const bool useShort = !sl.empty();
     uint32_t totalDrafted = 0, totalAccepted = 0, rounds = 0;
+    double verifySec = 0, commitSec = 0;
+    uint64_t verifyTokens = 0;
+    std::map<std::string, double> verifyAcc;
     auto gt0 = std::chrono::steady_clock::now();
     uint32_t nextTok = tok;
     while (int(out.size()) < gen && m.position() < m.capacity()) {
@@ -577,7 +581,12 @@ int main(int argc, char **argv) try {
         continue;
       }
       std::vector<std::vector<float>> tlogits;
+      auto vt0 = std::chrono::steady_clock::now();
       m.verify_forward(batch, tlogits);
+      verifySec += std::chrono::duration<double>(std::chrono::steady_clock::now() - vt0).count();
+      verifyTokens += batch.size();
+      if (o.timing)
+        for (auto &[k, v] : m.last_timing()) verifyAcc[k] += v;
       uint32_t keep = 1, acc = 0;
       uint32_t corr = 0;
       bool rejected = false;
@@ -594,7 +603,9 @@ int main(int argc, char **argv) try {
           break;
         }
       }
+      auto ct0 = std::chrono::steady_clock::now();
       m.verify_commit(batch, keep, tlogits[keep - 1], true);
+      commitSec += std::chrono::duration<double>(std::chrono::steady_clock::now() - ct0).count();
       totalDrafted += drafted;
       totalAccepted += acc;
       ++rounds;
@@ -609,6 +620,12 @@ int main(int argc, char **argv) try {
                  rounds, double(out.size() - 1) / std::max(1u, rounds),
                  totalAccepted, totalDrafted,
                  totalDrafted ? 100.0 * totalAccepted / totalDrafted : 0.0);
+    if (rounds)
+      std::fprintf(stderr, "  per round: %.1f ms = verify %.1f (%.2f tokens) + commit %.1f + drafts and the rest %.1f\n",
+                   1e3 * gsec / rounds, 1e3 * verifySec / rounds, double(verifyTokens) / rounds,
+                   1e3 * commitSec / rounds, 1e3 * (gsec - verifySec - commitSec) / rounds);
+    if (o.timing)
+      for (auto &[k, v] : verifyAcc) std::fprintf(stderr, "   verify %-12s %8.3f ms/round\n", k.c_str(), v / std::max(1u, rounds));
   } else {
     auto gt0 = std::chrono::steady_clock::now();
     for (int g = 1; g < gen; ++g) {

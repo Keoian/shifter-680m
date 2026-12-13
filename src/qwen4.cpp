@@ -1061,9 +1061,16 @@ void Model::qwen4_expert_cache_tick() {
   std::sort(wanted.begin(), wanted.end());
   wanted.erase(std::unique(wanted.begin(), wanted.end()), wanted.end());
   std::sort(wanted.begin(), wanted.end(), [&](uint32_t a, uint32_t b) { return expertHeat_[a] > expertHeat_[b]; });
-  size_t maxSwaps = bulk ? 96 : 8;
+  // A swap is two 1.15 MiB copies over the bus (about 0.35 ms): up to 24 a
+  // step, and more after a prefill chunk, which shows what the prompt uses.
+  size_t maxSwaps = 24;
   if (const char *ms = std::getenv("ENGINE_EXPERT_SWAPS"); ms && ms[0])
     maxSwaps = size_t(std::strtoull(ms, nullptr, 10));
+  if (bulk) {
+    maxSwaps = maxSwaps ? 256 : 0;
+    if (const char *ms = std::getenv("ENGINE_EXPERT_BULK_SWAPS"); ms && ms[0])
+      maxSwaps = size_t(std::strtoull(ms, nullptr, 10));
+  }
   maxSwaps = std::min(maxSwaps, wanted.size());
   if (!maxSwaps)
     return;
