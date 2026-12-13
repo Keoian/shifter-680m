@@ -454,7 +454,9 @@ Buffer Gpu::alloc_shared(std::size_t bytes, const char *what) {
 
 Buffer Gpu::alloc(std::size_t bytes, const char *what) {
   bytes = (bytes + 255) & ~std::size_t(255);
-  Buffer b = make(bytes, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, UINT32_MAX, what);
+  Buffer b;
+  if (!localReserve_ || device_local_free() >= bytes + localReserve_)
+    b = make(bytes, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, UINT32_MAX, what);
   if (!b.buffer) {
     // Device-local heap is full: GTT (host-visible) memory is the same DRAM on an APU.
     b = make(bytes, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
@@ -544,6 +546,9 @@ void Gpu::bind_sparse_slices(Buffer &b, uint32_t nSlices, uint64_t sliceStride,
   VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &mafi};
   mai.allocationSize = slabBytes;
   mai.memoryTypeIndex = b.sparseMemType;
+  while (makeRoom_ && device_local_free() < slabBytes + localReserve_)
+    if (!makeRoom_(slabBytes + localReserve_ - device_local_free()))
+      break;
 #ifdef _WIN32
   if (shifter_commit_available() < slabBytes + (1536ull << 20))
     throw Error(std::string("not enough Windows commit (page file) for ") + what);

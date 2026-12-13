@@ -807,13 +807,20 @@ void Model::qwen4_place_experts() {
   if (const char *r = std::getenv("ENGINE_EXPERT_VRAM_MIB"); r && r[0])
     budget = std::min<uint64_t>(budget, uint64_t(std::strtoull(r, nullptr, 10)) << 20);
 
-  // Pack units into arenas of up to 1 GiB: the hot ones into VRAM arenas, in
-  // order, until the budget is spent or an allocation fails; the rest into host arenas.
+  // Pack units into arenas: the hot ones into small VRAM arenas, in order,
+  // until the budget is spent or an allocation fails (small, so that the least
+  // used can be given back one at a time when the KV cache grows); the rest
+  // into host arenas of up to 1 GiB.
   const uint64_t cap = 1ull << 30;
-  std::vector<uint64_t> tbl(tensors.size() * X, 0);
+  uint64_t vramCap = 128ull << 20;
+  if (const char *r = std::getenv("ENGINE_EXPERT_ARENA_MIB"); r && r[0])
+    vramCap = std::min<uint64_t>(cap, std::max<uint64_t>(8, std::strtoull(r, nullptr, 10)) << 20);
+  std::vector<uint64_t> &tbl = expertTblHost_;
+  tbl.assign(tensors.size() * X, 0);
   size_t next = 0;
   uint64_t vramBytes = 0, vramUses = 0;
-  auto fill = [&](size_t first, size_t last, const vk::Buffer &dst, uint8_t *map) {
+  auto fill = [&](size_t first, size_t last, const vk::Buffer &dst, uint8_t *map,
+                  std::vector<std::pair<uint32_t, uint64_t>> *rows) {
     uint64_t at = 0;
     for (size_t u = first; u < last; ++u)
       for (uint32_t t = 0; t < 3; ++t) {
@@ -821,6 +828,8 @@ void Model::qwen4_place_experts() {
         const sq::Bytes &b = (*tensors[ti].chunks)[units[u].expert];
         std::memcpy(map + at, b.data, b.size);
         tbl[ti * X + units[u].expert] = dst.address + at;
+        if (rows)
+          rows->push_back({uint32_t(ti * X + units[u].expert), at});
         at += padded(b.size);
       }
   };
@@ -832,22 +841,18 @@ void Model::qwen4_place_experts() {
     return std::pair<size_t, uint64_t>(end, bytes);
   };
   while (next < units.size() && vramBytes < budget) {
-    auto [end, bytes] = take(std::min(cap, budget - vramBytes));
+    auto [end, bytes] = take(std::min(vramCap, budget - vramBytes));
     if (end == next)
       break;
     vk::Buffer v = gpu_.alloc_local(bytes, "expert arena (VRAM)", reserve);
     if (!v.buffer)
       break;
     vk::Buffer stage = gpu_.alloc_shared(bytes, "expert staging");
-    if (std::getenv("ENGINE_PLACEMENT_LOG"))
-      std::fprintf(stderr, "  vram arena %zu: %.0f MiB, units %zu..%zu, free %.0f MiB\n", expertVram_.size(),
-                   bytes / 1048576.0, next, end, gpu_.device_local_free() / 1048576.0);
-    fill(next, end, v, static_cast<uint8_t *>(stage.map));
-    if (std::getenv("ENGINE_PLACEMENT_LOG")) std::fprintf(stderr, "  filled\n");
+    expertVramRows_.emplace_back();
+    fill(next, end, v, static_cast<uint8_t *>(stage.map), &expertVramRows_.back());
     gpu_.begin();
     gpu_.copy(stage, 0, v, 0, bytes);
     gpu_.submit_wait();
-    if (std::getenv("ENGINE_PLACEMENT_LOG")) std::fprintf(stderr, "  copied\n");
     gpu_.free(stage);
     for (size_t u = next; u < end; ++u)
       vramUses += units[u].uses;
@@ -859,12 +864,15 @@ void Model::qwen4_place_experts() {
   while (next < units.size()) {
     auto [end, bytes] = take(cap);
     vk::Buffer h = gpu_.alloc_shared(bytes, "expert arena (host)");
-    fill(next, end, h, static_cast<uint8_t *>(h.map));
+    fill(next, end, h, static_cast<uint8_t *>(h.map), nullptr);
     expertHost_.push_back(h);
     next = end;
   }
   expertTbl_ = gpu_.alloc(tbl.size() * 8, "expert table");
   gpu_.upload(expertTbl_, 0, tbl.data(), tbl.size() * 8);
+  // From here on VRAM keeps `reserve` free: other buffers go to host memory,
+  // and a KV commit that needs VRAM takes it back from the least used experts.
+  gpu_.set_local_reserve(reserve, [this](uint64_t) { return qwen4_demote_experts(); });
   if (opt_.verbose) {
     std::fprintf(stderr, "experts: %zu of %zu in VRAM (%.2f of %.2f GiB), the rest in host memory",
                  inVram, units.size(), vramBytes / 1073741824.0, allBytes / 1073741824.0);
@@ -873,6 +881,28 @@ void Model::qwen4_place_experts() {
                    100.0 * double(vramUses) / double(usesTotal));
     std::fprintf(stderr, "\n");
   }
+}
+
+bool Model::qwen4_demote_experts() {
+  if (expertVram_.empty())
+    return false;
+  vk::Buffer v = expertVram_.back();
+  vk::Buffer h = gpu_.alloc_shared(v.size, "expert arena (host)");
+  gpu_.begin();
+  gpu_.copy(v, 0, h, 0, v.size);
+  gpu_.submit_wait();
+  for (auto &[row, off] : expertVramRows_.back())
+    expertTblHost_[row] = h.address + off;
+  gpu_.upload(expertTbl_, 0, expertTblHost_.data(), expertTblHost_.size() * 8);
+  expertsDemoted_ += uint32_t(expertVramRows_.back().size() / 3);
+  expertHost_.push_back(h);
+  expertVram_.pop_back();
+  expertVramRows_.pop_back();
+  gpu_.free(v);
+  if (opt_.verbose)
+    std::fprintf(stderr, "experts: moved %u to host memory to make room in VRAM (%zu arenas left)\n",
+                 expertsDemoted_, expertVram_.size());
+  return true;
 }
 
 void Model::qwen4_alloc_batch() {

@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -78,6 +79,13 @@ public:
   // Budget minus usage of the largest device-local heap (VK_EXT_memory_budget;
   // heap size minus this process's allocations without it).
   uint64_t device_local_free() const;
+  // Discrete cards: keep `reserve` bytes of VRAM free. alloc() then goes to
+  // host memory instead of filling VRAM, and a sparse commit that needs VRAM
+  // first calls `makeRoom(bytes)` (true = it freed some; call again if short).
+  void set_local_reserve(uint64_t reserve, std::function<bool(uint64_t)> makeRoom) {
+    localReserve_ = reserve;
+    makeRoom_ = std::move(makeRoom);
+  }
   // Host-visible, host-coherent, persistently mapped (staging and readback).
   Buffer alloc_host(std::size_t bytes, const char *what);
   // Sparse virtual device-local buffer (commits physical pages on demand).
@@ -141,6 +149,8 @@ private:
               bool exportable = false, VkMemoryPropertyFlags avoid = 0);
   bool hasBudget_ = false;
   uint64_t allocatedLocal_ = 0;
+  uint64_t localReserve_ = 0;
+  std::function<bool(uint64_t)> makeRoom_;
   bool canExport_ = false;
   PFN_vkGetMemoryFdKHR getMemoryFd_ = nullptr;
   bool hasExecProps_ = false;

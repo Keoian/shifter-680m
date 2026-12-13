@@ -1,6 +1,6 @@
 # GPU temperature of the adapter named like -Name (default Radeon), in degrees C,
 # from D3DKMT adapter performance data (no vendor tool needed).
-#   gputemp.ps1                 print temperature and power
+#   gputemp.ps1                 print the temperature
 #   gputemp.ps1 -WaitBelow 74   wait (up to -TimeoutSec) until it is at or below 74 C
 param([string]$Name = "Radeon", [double]$WaitBelow = 0, [int]$TimeoutSec = 180)
 Add-Type @"
@@ -45,14 +45,19 @@ public static class GpuPerf {
   }
 }
 "@
+# Adapter names are not always readable this way; without a match the hottest
+# adapter that reports a temperature is taken (the Intel iGPU reports 0).
 function Get-Temp {
-  foreach ($r in [GpuPerf]::Read()) { $p = $r.Split('|'); if ($p[0] -match $Name) { return [double]$p[1] } }
-  return $null
+  $best = $null
+  foreach ($r in [GpuPerf]::Read()) {
+    $p = $r.Split('|'); $t = [double]$p[1]
+    if ($p[0] -match $Name -and $t -gt 0) { return $t }
+    if ($t -gt 0 -and ($null -eq $best -or $t -gt $best)) { $best = $t }
+  }
+  return $best
 }
 if ($WaitBelow -gt 0) {
   $end = (Get-Date).AddSeconds($TimeoutSec)
   do { $t = Get-Temp; if ($null -eq $t -or $t -le $WaitBelow) { break }; Start-Sleep -Milliseconds 1500 } while ((Get-Date) -lt $end)
-  "{0:N1}" -f $t
-} else {
-  foreach ($r in [GpuPerf]::Read()) { $p = $r.Split('|'); "{0}: {1} C, power {2}%" -f $p[0], $p[1], $p[2] }
 }
+"{0:N1}" -f (Get-Temp)

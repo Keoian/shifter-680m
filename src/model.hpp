@@ -261,7 +261,13 @@ private:
   vk::Buffer expertTbl_;
   std::map<std::string, uint32_t> expertTblRow_; // trellis tensor -> first table row
   std::vector<vk::Buffer> expertVram_, expertHost_;
+  std::vector<uint64_t> expertTblHost_;                          // the table's values
+  std::vector<std::vector<std::pair<uint32_t, uint64_t>>> expertVramRows_; // per VRAM arena: (table row, offset)
+  uint32_t expertsDemoted_ = 0;
   void qwen4_place_experts();
+  // Moves the least used VRAM expert arena to host memory (the KV cache grew
+  // and needs the VRAM). False when no expert is left in VRAM.
+  bool qwen4_demote_experts();
   // Stride to pass to the EXL3 expert kernels (the table marker when placed per expert).
   uint32_t expert_stride(uint64_t bytes) const { return expertTable_ ? 0xFFFFFFFFu : uint32_t(bytes); }
   std::vector<const sq::Weight *> shi4Weights_; // A4: weights with qs planes
