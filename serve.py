@@ -1758,6 +1758,22 @@ class Model:
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     model: Model = None
+    api_key = ""  # --api-key / SHIFTER_API_KEY: required as "Authorization: Bearer KEY" when set
+
+    def authorized(self):
+        """True when no key is set or the request carries it; otherwise answers 401."""
+        if not self.api_key:
+            return True
+        import hmac
+        got = self.headers.get("Authorization", "")
+        got = got[7:].strip() if got[:7].lower() == "bearer " else self.headers.get("x-api-key", "")
+        if hmac.compare_digest(got.encode(), self.api_key.encode()):
+            return True
+        n = int(self.headers.get("Content-Length", 0) or 0)
+        if n:
+            self.rfile.read(n)
+        self.send_json(401, {"error": {"message": "invalid or missing API key", "type": "authentication_error"}})
+        return False
 
     def log_message(self, fmt, *a):
         sys.stderr.write("%s %s\n" % (self.address_string(), fmt % a))
@@ -1771,6 +1787,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
+        if self.path.rstrip("/") not in ("/health", "") and not self.authorized():
+            return
         if self.path.rstrip("/") == "/v1/models":
             # max_model_len (as vLLM gives it): the longest conversation the
             # server takes, its --capacity, so a client can size its own limit.
@@ -1783,6 +1801,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(404, {"error": {"message": "not found"}})
 
     def do_POST(self):
+        if not self.authorized():
+            return
         try:
             n = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(n) or b"{}")
@@ -2041,6 +2061,9 @@ def main():
                     help="Model id reported by /v1/models (default: inferred from checkpoint)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--api-key", default=os.environ.get("SHIFTER_API_KEY", ""),
+                    help="Require this key as 'Authorization: Bearer KEY' (default: SHIFTER_API_KEY; "
+                         "without one, keep --host on loopback)")
     ap.add_argument("--capacity", type=int, default=204800)
     ap.add_argument("--cache-dir", default=DEFAULT_CACHE_DIR,
                     help="Directory for persisted system-prompt KV caches (empty to disable)")
@@ -2081,6 +2104,9 @@ def main():
         pass
     sys.stderr.write(f"starting server on {_http_url(args.host, args.port)} (loading model)\n")
     sys.stderr.flush()
+    Handler.api_key = args.api_key
+    if not args.api_key and args.host not in ("127.0.0.1", "localhost", "::1"):
+        sys.stderr.write("warning: listening on %s without --api-key: anyone who reaches the port can use the model\n" % args.host)
     Handler.model = Model(args)
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     url = _http_url(args.host, srv.server_address[1])
