@@ -65,7 +65,7 @@ void main() {
 
   uint KT = p.K >> 4u;
   uint NT = p.N >> 4u;
-  uint64_t tBase = p.trellis + uint64_t(expert) * uint64_t(p.expertStrideBytes);
+  uint64_t tBase = exl3_expert_base(p.trellis, expert, p.expertStrideBytes);
   uint64_t aBase = p.a_rec + uint64_t(slot) * uint64_t(p.aStrideB);
 
   uint m = lane & 3u;

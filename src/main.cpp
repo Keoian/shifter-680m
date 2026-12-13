@@ -17,6 +17,14 @@
 
 static std::vector<uint32_t> parse_ids(const std::string &s) {
   std::vector<uint32_t> ids;
+  if (!s.empty() && s[0] == '@') { // --ids @FILE: IDs separated by commas or white space
+    std::ifstream in(s.substr(1));
+    if (!in) throw std::runtime_error("cannot open " + s.substr(1));
+    std::string text((std::istreambuf_iterator<char>(in)), {});
+    for (char &ch : text)
+      if (ch == '\n' || ch == '\r' || ch == ' ' || ch == '\t') ch = ',';
+    return parse_ids(text);
+  }
   std::stringstream ss(s);
   std::string item;
   while (std::getline(ss, item, ','))
@@ -71,6 +79,7 @@ int main(int argc, char **argv) try {
     else if (a == "--mtp") o.mtp = true;
     else if (a == "--draft") { o.draft = next(); o.mtp = true; }
     else if (a == "--engram") o.engram = next();
+    else if (a == "--expert-profile") o.expertProfile = next();
     else if (a == "--mmproj") o.mmproj = next();
     else if (a == "--probe-vision") {
       probeVisIn = next();

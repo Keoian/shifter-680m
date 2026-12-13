@@ -73,6 +73,21 @@ def _http_url(host, port):
 
 
 def _mem_available_mib():
+    if os.name == "nt":
+        import ctypes
+
+        class _MemStatus(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.c_uint32), ("dwMemoryLoad", ctypes.c_uint32)] + [
+                (n, ctypes.c_uint64) for n in ("ullTotalPhys", "ullAvailPhys", "ullTotalPageFile",
+                                               "ullAvailPageFile", "ullTotalVirtual", "ullAvailVirtual",
+                                               "ullAvailExtendedVirtual")]
+
+        st = _MemStatus()
+        st.dwLength = ctypes.sizeof(st)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+            return None
+        # GPU memory is charged to commit on Windows, so the page file can be the limit.
+        return min(st.ullAvailPhys, st.ullAvailPageFile) / 1048576.0
     try:
         with open("/proc/meminfo", "r") as f:
             for line in f:
@@ -115,8 +130,11 @@ def prefix_key(model_fp, tokens):
 class Engine:
     """The C++ worker process and the token sequence its state holds."""
 
-    def __init__(self, model, capacity, engine, cache_dir=None, draft="", engram="", mmproj="", spec_k=3, mtp_vocab=65536, eos=QWEN_EOS):
+    def __init__(self, model, capacity, engine, cache_dir=None, draft="", engram="", mmproj="", spec_k=3, mtp_vocab=65536, eos=QWEN_EOS,
+                 expert_profile=""):
         cmd = [engine, "--model", model, "--serve", "--capacity", str(capacity)]
+        if expert_profile:
+            cmd += ["--expert-profile", expert_profile]
         if draft:
             cmd += ["--draft", draft]
         if engram:
@@ -1044,7 +1062,8 @@ class Model:
         self._compaction_lock = threading.Lock()
         self.engine = Engine(args.model, args.capacity, args.engine, cache_dir=args.cache_dir,
                              draft=args.draft, engram=args.engram, mmproj=mmproj,
-                             spec_k=spec_k, mtp_vocab=mtp_vocab, eos=self.eos)
+                             spec_k=spec_k, mtp_vocab=mtp_vocab, eos=self.eos,
+                             expert_profile=getattr(args, "expert_profile", ""))
         self._bg_state_lock = threading.Lock()
         self._bg_event = threading.Event()
         self._bg_stop = False
@@ -2015,7 +2034,9 @@ def main():
                     help="Optional vision mmproj GGUF for Qwen4 (auto-detected next to --model; pass 'none' to disable)")
     ap.add_argument("--image-max-tokens", type=int, default=DEFAULT_IMAGE_MAX_TOKENS,
                     help="Max visual tokens per image before resizing (default: 4096)")
-    ap.add_argument("--engine", default=os.path.join(HERE, "build/engine"))
+    ap.add_argument("--engine", default=os.path.join(HERE, "build", "engine.exe" if os.name == "nt" else "engine"))
+    ap.add_argument("--expert-profile", default="",
+                    help="Routed-expert use counts for discrete GPUs: the most used experts go to VRAM")
     ap.add_argument("--name", default=None,
                     help="Model id reported by /v1/models (default: inferred from checkpoint)")
     ap.add_argument("--host", default="127.0.0.1")
@@ -2056,7 +2077,7 @@ def main():
     args = ap.parse_args()
     try:
         os.nice(10)
-    except OSError:
+    except (OSError, AttributeError):  # no os.nice on Windows
         pass
     sys.stderr.write(f"starting server on {_http_url(args.host, args.port)} (loading model)\n")
     sys.stderr.flush()

@@ -431,8 +431,11 @@ void Model::upload_weights() {
 
 uint64_t Model::addr(const std::string &tensor) {
   auto it = weights_.find(tensor);
-  if (it == weights_.end())
+  if (it == weights_.end()) {
+    if (auto e = expertTblRow_.find(tensor); e != expertTblRow_.end())
+      return expertTbl_.address + uint64_t(e->second) * 8u;
     throw sq::Error("weight not resident: " + tensor);
+  }
   return arenas_[it->second.arena].address + it->second.off;
 }
 

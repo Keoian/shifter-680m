@@ -99,7 +99,7 @@ void main() {
 
   uint KT = p.K >> 4u;
   uint NT = p.N >> 4u;
-  uint64_t tBase = p.trellis + uint64_t(expert) * uint64_t(p.expertStrideBytes);
+  uint64_t tBase = exl3_expert_base(p.trellis, expert, p.expertStrideBytes);
   uint64_t kTileStepBytes = uint64_t(NT * TILE_U32) * 4u;
   uint64_t wTileBase = tBase + uint64_t((nb0 + sg) * TILE_U32) * 4u;
 

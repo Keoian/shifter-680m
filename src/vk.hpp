@@ -26,6 +26,7 @@ struct Buffer {
   VkDeviceAddress address = 0;
   std::size_t size = 0;
   void *map = nullptr; // host-visible buffers only
+  bool deviceLocal = false; // allocated from a device-local heap
   bool sparse = false;
   uint32_t sparseMemType = 0;
   VkDeviceSize sparseAlign = 0;
@@ -47,6 +48,7 @@ struct Info {
   bool integerDot4x8Accelerated = false;
   bool cooperativeMatrix = false;
   bool sparseBuffer = false;
+  bool discrete = false; // a card with its own VRAM: host memory is across the bus
   uint32_t maxPush = 0;
 };
 
@@ -67,6 +69,15 @@ public:
   Buffer alloc_exportable(std::size_t bytes, const char *what);
   int export_fd(const Buffer &b); // new dma-buf fd; caller closes
   bool can_export() const { return canExport_; }
+  // Device-local only: an empty Buffer when the heap (less `keepFree` bytes of
+  // its budget) cannot hold it. For discrete cards, where the fallback of
+  // alloc() is system RAM across the bus.
+  Buffer alloc_local(std::size_t bytes, const char *what, uint64_t keepFree = 0);
+  // System RAM the GPU can read (not device-local), persistently mapped.
+  Buffer alloc_shared(std::size_t bytes, const char *what);
+  // Budget minus usage of the largest device-local heap (VK_EXT_memory_budget;
+  // heap size minus this process's allocations without it).
+  uint64_t device_local_free() const;
   // Host-visible, host-coherent, persistently mapped (staging and readback).
   Buffer alloc_host(std::size_t bytes, const char *what);
   // Sparse virtual device-local buffer (commits physical pages on demand).
@@ -127,7 +138,9 @@ public:
 private:
   uint32_t find_memory(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoid);
   Buffer make(std::size_t bytes, VkMemoryPropertyFlags props, uint32_t type, const char *what,
-              bool exportable = false);
+              bool exportable = false, VkMemoryPropertyFlags avoid = 0);
+  bool hasBudget_ = false;
+  uint64_t allocatedLocal_ = 0;
   bool canExport_ = false;
   PFN_vkGetMemoryFdKHR getMemoryFd_ = nullptr;
   bool hasExecProps_ = false;

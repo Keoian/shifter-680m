@@ -13,6 +13,15 @@ const float MUL1_I8_SCALE = 4.0 * 0.00676727294921875;
 //   4 * q        = byte_sum - 510.5 (average over 4 bins) -> residual +0.231689453125 * K_INV
 const float MUL1_I8_BIAS = 0.231689453125 * 0.00676727294921875;
 
+// Routed-expert trellis base. A stride of 0xFFFFFFFF means `base` is a table of
+// per-expert addresses: on a discrete GPU each expert lives in VRAM or in host
+// memory on its own, so the experts of one tensor are not contiguous.
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer ExpertTbl { uint64_t v[]; };
+uint64_t exl3_expert_base(uint64_t base, uint expert, uint strideBytes) {
+  if (strideBytes == 0xFFFFFFFFu) return ExpertTbl(base).v[expert];
+  return base + uint64_t(expert) * uint64_t(strideBytes);
+}
+
 uint mul1_hash(uint w) {
   return (w & 0xFFFFu) * 0x83DCD12Du;
 }

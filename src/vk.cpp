@@ -68,6 +68,7 @@ Gpu::Gpu(bool verbose) {
   VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &dotp};
   vkGetPhysicalDeviceProperties2(phys_, &props);
   info_.name = props.properties.deviceName;
+  info_.discrete = props.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
   info_.maxPush = props.properties.limits.maxPushConstantsSize;
   info_.integerDot4x8Accelerated = dotp.integerDotProduct4x8BitPackedSignedAccelerated;
   tsPeriod_ = props.properties.limits.timestampPeriod;
@@ -85,8 +86,10 @@ Gpu::Gpu(bool verbose) {
     want.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
     info_.cooperativeMatrix = true;
   }
-  if (has_ext(exts, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME))
+  if (has_ext(exts, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) {
     want.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+    hasBudget_ = true;
+  }
   if (has_ext(exts, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) &&
       has_ext(exts, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME)) {
     want.push_back(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
@@ -353,7 +356,20 @@ uint32_t Gpu::find_memory(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPro
 }
 
 Buffer Gpu::make(std::size_t bytes, VkMemoryPropertyFlags props, uint32_t type, const char *what,
-                 bool exportable) {
+                 bool exportable, VkMemoryPropertyFlags avoid) {
+#ifdef _WIN32
+  // Windows charges GPU memory (VRAM and shared) to the commit limit. When a
+  // large allocation meets a full page file the driver's memory manager
+  // stalls, and on the Radeon Pro 5500M the card then times out on every
+  // submit until the driver is restarted. Refuse first, with the reason.
+  if (bytes >= (64ull << 20)) {
+    const unsigned long long avail = shifter_commit_available();
+    if (avail < bytes + (1536ull << 20))
+      throw Error(std::string("not enough Windows commit (page file) for ") + what + ": " +
+                  std::to_string(bytes >> 20) + " MiB wanted, " + std::to_string(avail >> 20) +
+                  " MiB left. Close programs or enlarge the page file.");
+  }
+#endif
   Buffer b;
   b.size = bytes;
   VkExternalMemoryBufferCreateInfo ext{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
@@ -367,7 +383,7 @@ Buffer Gpu::make(std::size_t bytes, VkMemoryPropertyFlags props, uint32_t type, 
   VkMemoryRequirements req;
   vkGetBufferMemoryRequirements(device_, b.buffer, &req);
   if (type == UINT32_MAX)
-    type = find_memory(req.memoryTypeBits, props, 0);
+    type = find_memory(req.memoryTypeBits, props, avoid);
   if (type == UINT32_MAX)
     throw Error(std::string("no memory type for ") + what);
   VkExportMemoryAllocateInfo exp{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO};
@@ -384,12 +400,55 @@ Buffer Gpu::make(std::size_t bytes, VkMemoryPropertyFlags props, uint32_t type, 
     return b;
   }
   check(vkBindBufferMemory(device_, b.buffer, b.memory, 0), what);
+  b.deviceLocal = mem_.memoryHeaps[mem_.memoryTypes[type].heapIndex].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
   VkBufferDeviceAddressInfo ai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
   ai.buffer = b.buffer;
   b.address = vkGetBufferDeviceAddress(device_, &ai);
   if (mem_.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
     check(vkMapMemory(device_, b.memory, 0, VK_WHOLE_SIZE, 0, &b.map), "vkMapMemory");
   allocated_ += bytes;
+  if (b.deviceLocal)
+    allocatedLocal_ += bytes;
+  return b;
+}
+
+uint64_t Gpu::device_local_free() const {
+  uint32_t heap = UINT32_MAX;
+  for (uint32_t i = 0; i < mem_.memoryHeapCount; ++i)
+    if ((mem_.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) &&
+        (heap == UINT32_MAX || mem_.memoryHeaps[i].size > mem_.memoryHeaps[heap].size))
+      heap = i;
+  if (heap == UINT32_MAX)
+    return 0;
+  if (hasBudget_) {
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 mp2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
+                                          &budget};
+    vkGetPhysicalDeviceMemoryProperties2(phys_, &mp2);
+    return budget.heapBudget[heap] > budget.heapUsage[heap]
+               ? budget.heapBudget[heap] - budget.heapUsage[heap]
+               : 0;
+  }
+  const uint64_t size = mem_.memoryHeaps[heap].size;
+  return size > allocatedLocal_ ? size - allocatedLocal_ : 0;
+}
+
+Buffer Gpu::alloc_local(std::size_t bytes, const char *what, uint64_t keepFree) {
+  bytes = (bytes + 255) & ~std::size_t(255);
+  if (device_local_free() < bytes + keepFree)
+    return Buffer{};
+  return make(bytes, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, UINT32_MAX, what, false,
+              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+}
+
+Buffer Gpu::alloc_shared(std::size_t bytes, const char *what) {
+  bytes = (bytes + 255) & ~std::size_t(255);
+  Buffer b = make(bytes, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                  UINT32_MAX, what, false, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+  if (!b.buffer)
+    throw Error(std::string("out of host memory allocating ") + what + " (" +
+                std::to_string(bytes >> 20) + " MiB)");
   return b;
 }
 
@@ -485,6 +544,10 @@ void Gpu::bind_sparse_slices(Buffer &b, uint32_t nSlices, uint64_t sliceStride,
   VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &mafi};
   mai.allocationSize = slabBytes;
   mai.memoryTypeIndex = b.sparseMemType;
+#ifdef _WIN32
+  if (shifter_commit_available() < slabBytes + (1536ull << 20))
+    throw Error(std::string("not enough Windows commit (page file) for ") + what);
+#endif
   VkDeviceMemory slab = VK_NULL_HANDLE;
   check(vkAllocateMemory(device_, &mai, nullptr, &slab), what);
 
@@ -530,6 +593,8 @@ void Gpu::free(Buffer &b) {
   } else {
     vkFreeMemory(device_, b.memory, nullptr);
     allocated_ -= b.size;
+    if (b.deviceLocal)
+      allocatedLocal_ -= b.size;
   }
   b = Buffer{};
 }

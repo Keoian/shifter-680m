@@ -26,6 +26,9 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, long long off);
 int munmap(void *addr, size_t len);
 ssize_t pread(int fd, void *buf, size_t n, long long off);
 inline int posix_fadvise(int, long long, long long, int) { return 0; }
+// Bytes of commit charge (RAM + page file) still available to this process.
+// GPU memory is charged against it; running out hangs the AMD driver.
+unsigned long long shifter_commit_available();
 // std::filesystem::path::c_str() is wide on Windows.
 int open(const wchar_t *path, int flags);
 #endif

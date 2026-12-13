@@ -37,6 +37,9 @@ struct Options {
   std::filesystem::path draft;  // optional DSpark draft GGUF for Inkling-2-Mini
   std::filesystem::path engram; // optional PLE engram GGUF for Qwen4-35B-A3B
   std::filesystem::path mmproj; // optional vision mmproj GGUF for Qwen4-35B-A3B
+  // Routed-expert use counts ("layer expert count" lines): on a discrete GPU
+  // the most used experts go to VRAM, the rest to host memory.
+  std::filesystem::path expertProfile;
 };
 
 struct ImageSpan {
@@ -251,6 +254,16 @@ private:
   };
   std::map<std::string, Placed> weights_; // tensor -> arena placement
   std::vector<vk::Buffer> arenas_;
+  // Discrete-GPU expert placement (EXL3): each routed expert's trellis lives
+  // in VRAM or in host memory on its own and is reached through a table of
+  // addresses, one row per (tensor, expert). See qwen4_place_experts().
+  bool expertTable_ = false;
+  vk::Buffer expertTbl_;
+  std::map<std::string, uint32_t> expertTblRow_; // trellis tensor -> first table row
+  std::vector<vk::Buffer> expertVram_, expertHost_;
+  void qwen4_place_experts();
+  // Stride to pass to the EXL3 expert kernels (the table marker when placed per expert).
+  uint32_t expert_stride(uint64_t bytes) const { return expertTable_ ? 0xFFFFFFFFu : uint32_t(bytes); }
   std::vector<const sq::Weight *> shi4Weights_; // A4: weights with qs planes
 #ifdef WITH_HSA
   std::unique_ptr<hrt::Runtime> hsa_;

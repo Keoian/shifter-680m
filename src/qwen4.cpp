@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <string>
 #include <vector>
@@ -515,7 +516,18 @@ void Model::qwen4_upload_weights() {
   std::vector<std::string> names;
   std::map<std::string, uint64_t> sizes;
   const auto &m = ck_;
+  // Discrete GPU, no cooperative matrix (RDNA1/RDNA2 cards): place the routed
+  // experts one by one (ENGINE_EXPERT_TABLE=0/1 overrides the default).
+  expertTable_ = m.is_exl3() && !gpu_.info().cooperativeMatrix && gpu_.info().discrete;
+  if (const char *et = std::getenv("ENGINE_EXPERT_TABLE"); et && et[0])
+    expertTable_ = m.is_exl3() && !gpu_.info().cooperativeMatrix && et[0] != '0';
+  auto routed_trellis = [](const std::string &t) {
+    return t.find("moe.experts.") != std::string::npos && t.size() > 8 &&
+           t.compare(t.size() - 8, 8, ".trellis") == 0;
+  };
   auto add = [&](const std::string &t) {
+    if (expertTable_ && routed_trellis(t))
+      return; // placed by qwen4_place_experts()
     if (!t.empty() && !sizes.count(t))
       names.push_back(t), sizes[t] = m.tensor_size(t);
   };
@@ -683,8 +695,24 @@ void Model::qwen4_upload_weights() {
   }
   for (std::size_t a = 0; a < used.size(); ++a)
     arenas_.push_back(gpu_.alloc(used[a], "weight arena"));
+  if (opt_.verbose && std::getenv("ENGINE_PLACEMENT_LOG")) {
+    uint64_t hotBytes = 0, coldBytes = 0;
+    for (auto &n : names)
+      (n.find("moe.experts.") == std::string::npos ? hotBytes : coldBytes) += sizes[n];
+    std::fprintf(stderr, "placement: dense %.2f GiB, routed experts %.2f GiB, %zu arenas:",
+                 hotBytes / 1073741824.0, coldBytes / 1073741824.0, arenas_.size());
+    for (auto &a : arenas_)
+      std::fprintf(stderr, " %s%.0fM", a.deviceLocal ? "V" : "s", a.size / 1048576.0);
+    std::fprintf(stderr, "\n");
+    for (auto &n : order)
+      if (n.find("layers.0.") != std::string::npos || n.find("layers.39.") != std::string::npos)
+        std::fprintf(stderr, "  %-44s %8.2f MiB arena %u\n", n.c_str(), sizes[n] / 1048576.0, weights_[n].arena);
+  }
   for (auto &n : names) {
     const Placed &pl = weights_[n];
+    if (std::getenv("ENGINE_UPLOAD_LOG"))
+      std::fprintf(stderr, "upload %s arena %u off %llu size %llu\n", n.c_str(), pl.arena,
+                   (unsigned long long)pl.off, (unsigned long long)pl.size);
     if (const auto *sc = m.scatter(n)) {
       uint64_t cur = pl.off;
       for (const auto &chunk : *sc) {
@@ -696,7 +724,155 @@ void Model::qwen4_upload_weights() {
       gpu_.upload(arenas_[pl.arena], pl.off, b.data, b.size);
     }
   }
+  if (expertTable_)
+    qwen4_place_experts();
   ck_.release_exl3_page_cache();
+}
+
+// Discrete GPU: system RAM is across the bus (a Radeon Pro 5500M reads it at
+// about 7 GB/s against 160 GB/s for VRAM), and the routed experts (11 GiB at
+// 3 bpw) do not fit in VRAM beside the dense weights and the working set. So
+// the experts are placed one (layer, expert) unit at a time: the most used
+// units, by --expert-profile, fill what VRAM is left, the rest goes to host
+// memory, and the kernels find each expert through a table of addresses.
+void Model::qwen4_place_experts() {
+  const auto &m = ck_;
+  const auto &c = m.config();
+  const uint32_t X = c.experts;
+  struct Tensor {
+    std::string core;
+    const std::vector<sq::Bytes> *chunks;
+  };
+  std::vector<Tensor> tensors; // three a layer: gate, up, down
+  auto add_layer = [&](const std::string &p) {
+    for (const char *s : {"moe.experts.0.gate", "moe.experts.0.up", "moe.experts.0.down"}) {
+      const sq::Weight &w = m.weight(p + s);
+      const auto *sc = m.scatter(w.core);
+      if (!sc || sc->size() != X)
+        throw sq::Error("expert table needs one EXL3 tensor per expert: " + w.core);
+      expertTblRow_[w.core] = uint32_t(tensors.size()) * X;
+      tensors.push_back({w.core, sc});
+    }
+  };
+  for (uint32_t i = 0; i < c.layers; ++i)
+    add_layer(T4(i));
+  if (mtpEnabled_)
+    add_layer("mtp.layers.0.");
+  const uint32_t nLayers = uint32_t(tensors.size() / 3);
+
+  // Use counts: "layer expert count" lines (the MTP block is layer `layers`).
+  std::vector<uint64_t> uses(size_t(nLayers) * X, 0);
+  uint64_t usesTotal = 0;
+  std::filesystem::path prof = opt_.expertProfile;
+  if (prof.empty())
+    if (const char *e = std::getenv("ENGINE_EXPERT_PROFILE"); e && e[0])
+      prof = e;
+  if (!prof.empty()) {
+    std::ifstream in(prof);
+    if (!in)
+      throw sq::Error("cannot open expert profile " + prof.string());
+    uint64_t l, e, n;
+    while (in >> l >> e >> n)
+      if (l < nLayers && e < X)
+        uses[l * X + e] += n, usesTotal += n;
+  }
+  struct Unit {
+    uint32_t layer, expert;
+    uint64_t bytes, uses;
+  };
+  std::vector<Unit> units;
+  units.reserve(uses.size());
+  auto padded = [](uint64_t b) { return (b + 63) & ~uint64_t(63); };
+  uint64_t allBytes = 0;
+  for (uint32_t l = 0; l < nLayers; ++l)
+    for (uint32_t e = 0; e < X; ++e) {
+      uint64_t b = 0;
+      for (uint32_t t = 0; t < 3; ++t)
+        b += padded((*tensors[l * 3 + t].chunks)[e].size);
+      units.push_back({l, e, b, uses[size_t(l) * X + e]});
+      allBytes += b;
+    }
+  // Most used first; without a profile, experts in turn so every layer gets a share.
+  std::stable_sort(units.begin(), units.end(), [](const Unit &a, const Unit &b) {
+    if (a.uses != b.uses) return a.uses > b.uses;
+    if (a.expert != b.expert) return a.expert < b.expert;
+    return a.layer < b.layer;
+  });
+
+  uint64_t reserve = 256ull << 20;
+  if (const char *r = std::getenv("ENGINE_VRAM_RESERVE_MIB"); r && r[0])
+    reserve = uint64_t(std::strtoull(r, nullptr, 10)) << 20;
+  uint64_t budget = gpu_.device_local_free();
+  budget = budget > reserve ? budget - reserve : 0;
+  if (const char *r = std::getenv("ENGINE_EXPERT_VRAM_MIB"); r && r[0])
+    budget = std::min<uint64_t>(budget, uint64_t(std::strtoull(r, nullptr, 10)) << 20);
+
+  // Pack units into arenas of up to 1 GiB: the hot ones into VRAM arenas, in
+  // order, until the budget is spent or an allocation fails; the rest into host arenas.
+  const uint64_t cap = 1ull << 30;
+  std::vector<uint64_t> tbl(tensors.size() * X, 0);
+  size_t next = 0;
+  uint64_t vramBytes = 0, vramUses = 0;
+  auto fill = [&](size_t first, size_t last, const vk::Buffer &dst, uint8_t *map) {
+    uint64_t at = 0;
+    for (size_t u = first; u < last; ++u)
+      for (uint32_t t = 0; t < 3; ++t) {
+        const size_t ti = size_t(units[u].layer) * 3 + t;
+        const sq::Bytes &b = (*tensors[ti].chunks)[units[u].expert];
+        std::memcpy(map + at, b.data, b.size);
+        tbl[ti * X + units[u].expert] = dst.address + at;
+        at += padded(b.size);
+      }
+  };
+  auto take = [&](uint64_t limit) { // units [next, end) that fit in `limit` bytes
+    uint64_t bytes = 0;
+    size_t end = next;
+    while (end < units.size() && bytes + units[end].bytes <= limit)
+      bytes += units[end++].bytes;
+    return std::pair<size_t, uint64_t>(end, bytes);
+  };
+  while (next < units.size() && vramBytes < budget) {
+    auto [end, bytes] = take(std::min(cap, budget - vramBytes));
+    if (end == next)
+      break;
+    vk::Buffer v = gpu_.alloc_local(bytes, "expert arena (VRAM)", reserve);
+    if (!v.buffer)
+      break;
+    vk::Buffer stage = gpu_.alloc_shared(bytes, "expert staging");
+    if (std::getenv("ENGINE_PLACEMENT_LOG"))
+      std::fprintf(stderr, "  vram arena %zu: %.0f MiB, units %zu..%zu, free %.0f MiB\n", expertVram_.size(),
+                   bytes / 1048576.0, next, end, gpu_.device_local_free() / 1048576.0);
+    fill(next, end, v, static_cast<uint8_t *>(stage.map));
+    if (std::getenv("ENGINE_PLACEMENT_LOG")) std::fprintf(stderr, "  filled\n");
+    gpu_.begin();
+    gpu_.copy(stage, 0, v, 0, bytes);
+    gpu_.submit_wait();
+    if (std::getenv("ENGINE_PLACEMENT_LOG")) std::fprintf(stderr, "  copied\n");
+    gpu_.free(stage);
+    for (size_t u = next; u < end; ++u)
+      vramUses += units[u].uses;
+    expertVram_.push_back(v);
+    vramBytes += bytes;
+    next = end;
+  }
+  const size_t inVram = next;
+  while (next < units.size()) {
+    auto [end, bytes] = take(cap);
+    vk::Buffer h = gpu_.alloc_shared(bytes, "expert arena (host)");
+    fill(next, end, h, static_cast<uint8_t *>(h.map));
+    expertHost_.push_back(h);
+    next = end;
+  }
+  expertTbl_ = gpu_.alloc(tbl.size() * 8, "expert table");
+  gpu_.upload(expertTbl_, 0, tbl.data(), tbl.size() * 8);
+  if (opt_.verbose) {
+    std::fprintf(stderr, "experts: %zu of %zu in VRAM (%.2f of %.2f GiB), the rest in host memory",
+                 inVram, units.size(), vramBytes / 1073741824.0, allBytes / 1073741824.0);
+    if (usesTotal)
+      std::fprintf(stderr, "; the profile puts %.1f%% of expert reads in VRAM",
+                   100.0 * double(vramUses) / double(usesTotal));
+    std::fprintf(stderr, "\n");
+  }
 }
 
 void Model::qwen4_alloc_batch() {
@@ -1288,8 +1464,8 @@ void Model::qwen4_layer_decode(uint32_t i, uint32_t pos0, uint32_t gdnIdx, uint3
     const std::string q512 = mr ? "exl3_q512_sw_r1" : "exl3_q512_sw_r0";
     const std::string gPipe = "exl3_gemv_" + std::to_string(gw.exl3Bits) + (mr ? "_r1" : "_r0");
     const std::string dPipe = "exl3_gemv_" + std::to_string(dw.exl3Bits) + (mr ? "_r1" : "_r0");
-    const uint32_t gStrideB = uint32_t(uint64_t(H) * F * gw.exl3Bits / 8u);
-    const uint32_t dStrideB = uint32_t(uint64_t(F) * H * dw.exl3Bits / 8u);
+    const uint32_t gStrideB = expert_stride(uint64_t(H) * F * gw.exl3Bits / 8u);
+    const uint32_t dStrideB = expert_stride(uint64_t(F) * H * dw.exl3Bits / 8u);
     const uint64_t a8G = R("a8");
     const uint64_t a8U = R("a8") + uint64_t(E) * Rec4k;
 
@@ -1491,8 +1667,8 @@ void Model::qwen4_layer_batch(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t g
     const sq::Weight &uw = ck_.weight(p + "moe.experts.0.up");
     const std::string gmG = "exl3_gemm_" + std::to_string(gw.exl3Bits) + (use128 ? "_128_h" : "_64_h");
     const std::string gmD = "exl3_gemm_" + std::to_string(dw.exl3Bits) + (use128 ? "_128_h" : "_64_h");
-    const uint32_t gStrideB = uint32_t(uint64_t(H) * F * gw.exl3Bits / 8u);
-    const uint32_t dStrideB = uint32_t(uint64_t(F) * H * dw.exl3Bits / 8u);
+    const uint32_t gStrideB = expert_stride(uint64_t(H) * F * gw.exl3Bits / 8u);
+    const uint32_t dStrideB = expert_stride(uint64_t(F) * H * dw.exl3Bits / 8u);
     const uint64_t receG = R("rece");
     const uint64_t receU = R("rece") + uint64_t(Tn) * E * Exl3Rec2k;
 
@@ -1720,8 +1896,8 @@ void Model::qwen4_layer_verify(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t 
     const std::string q512 = mr ? "exl3_q512_sw_r1" : "exl3_q512_sw_r0";
     const std::string gPipe = "exl3_gemv_b2_" + std::to_string(gw.exl3Bits) + (mr ? "_r1" : "_r0");
     const std::string dPipe = "exl3_gemv_b2_" + std::to_string(dw.exl3Bits) + (mr ? "_r1" : "_r0");
-    const uint32_t gStrideB = uint32_t(uint64_t(H) * F * gw.exl3Bits / 8u);
-    const uint32_t dStrideB = uint32_t(uint64_t(F) * H * dw.exl3Bits / 8u);
+    const uint32_t gStrideB = expert_stride(uint64_t(H) * F * gw.exl3Bits / 8u);
+    const uint32_t dStrideB = expert_stride(uint64_t(F) * H * dw.exl3Bits / 8u);
     const uint64_t receG = R("rece");
     const uint64_t receU = R("rece") + uint64_t(Tn) * E * Rec4k;
 
@@ -2005,8 +2181,8 @@ void Model::qwen4_mtp_draft_forward(uint32_t token, uint32_t mtpPos, bool useCha
     const std::string q512 = mr ? "exl3_q512_sw_r1" : "exl3_q512_sw_r0";
     const std::string gPipe = "exl3_gemv_" + std::to_string(gw.exl3Bits) + (mr ? "_r1" : "_r0");
     const std::string dPipe = "exl3_gemv_" + std::to_string(dw.exl3Bits) + (mr ? "_r1" : "_r0");
-    const uint32_t gStrideB = uint32_t(uint64_t(H) * F * gw.exl3Bits / 8u);
-    const uint32_t dStrideB = uint32_t(uint64_t(F) * H * dw.exl3Bits / 8u);
+    const uint32_t gStrideB = expert_stride(uint64_t(H) * F * gw.exl3Bits / 8u);
+    const uint32_t dStrideB = expert_stride(uint64_t(F) * H * dw.exl3Bits / 8u);
     const uint64_t a8G = R("a8");
     const uint64_t a8U = R("a8") + uint64_t(E) * Rec4k;
 
