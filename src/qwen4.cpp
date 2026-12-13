@@ -842,19 +842,23 @@ void Model::qwen4_place_experts() {
   tbl.assign(tensors.size() * X, 0);
   size_t next = 0;
   uint64_t vramBytes = 0, vramUses = 0;
-  auto fill = [&](size_t first, size_t last, const vk::Buffer &dst, uint8_t *map,
-                  std::vector<std::pair<uint32_t, uint64_t>> *rows) {
+  expertUnit_.assign(size_t(nLayers) * X, ExpertUnit{});
+  auto fill = [&](size_t first, size_t last, const vk::Buffer &dst, uint8_t *map, bool vram, uint32_t arena) {
     uint64_t at = 0;
-    for (size_t u = first; u < last; ++u)
+    for (size_t u = first; u < last; ++u) {
+      ExpertUnit &eu = expertUnit_[size_t(units[u].layer) * X + units[u].expert];
+      eu.vram = vram;
+      eu.arena = arena;
       for (uint32_t t = 0; t < 3; ++t) {
         const size_t ti = size_t(units[u].layer) * 3 + t;
         const sq::Bytes &b = (*tensors[ti].chunks)[units[u].expert];
         std::memcpy(map + at, b.data, b.size);
         tbl[ti * X + units[u].expert] = dst.address + at;
-        if (rows)
-          rows->push_back({uint32_t(ti * X + units[u].expert), at});
+        eu.off[t] = at;
+        eu.bytes[t] = uint32_t(b.size);
         at += padded(b.size);
       }
+    }
   };
   auto take = [&](uint64_t limit) { // units [next, end) that fit in `limit` bytes
     uint64_t bytes = 0;
@@ -874,8 +878,7 @@ void Model::qwen4_place_experts() {
     if (std::getenv("ENGINE_PLACEMENT_LOG"))
       std::fprintf(stderr, "  vram expert arena %zu: %.0f MiB, units %zu..%zu, VRAM free %.0f MiB\n",
                    expertVram_.size(), bytes / 1048576.0, next, end, gpu_.device_local_free() / 1048576.0);
-    expertVramRows_.emplace_back();
-    fill(next, end, v, static_cast<uint8_t *>(stage.map), &expertVramRows_.back());
+    fill(next, end, v, static_cast<uint8_t *>(stage.map), true, uint32_t(expertVram_.size()));
     gpu_.begin();
     gpu_.copy(stage, 0, v, 0, bytes);
     gpu_.submit_wait();
@@ -890,12 +893,33 @@ void Model::qwen4_place_experts() {
   while (next < units.size()) {
     auto [end, bytes] = take(cap);
     vk::Buffer h = gpu_.alloc_shared(bytes, "expert arena (host)");
-    fill(next, end, h, static_cast<uint8_t *>(h.map), nullptr);
+    fill(next, end, h, static_cast<uint8_t *>(h.map), false, uint32_t(expertHost_.size()));
     expertHost_.push_back(h);
     next = end;
   }
   expertTbl_ = gpu_.alloc(tbl.size() * 8, "expert table");
   gpu_.upload(expertTbl_, 0, tbl.data(), tbl.size() * 8);
+  // The run-time cache (ENGINE_EXPERT_CACHE=0 keeps the placement fixed).
+  // Starting heat: what a unit used at the profile's rate would have settled at.
+  expertHeat_.assign(expertUnit_.size(), 0.0);
+  if (usesTotal)
+    for (const Unit &u : units)
+      expertHeat_[size_t(u.layer) * X + u.expert] =
+          1000.0 * double(u.uses) * double(nLayers) * double(c.topK) / double(usesTotal);
+  const char *ec = std::getenv("ENGINE_EXPERT_CACHE");
+  if (inVram > 0 && inVram < units.size() && !(ec && ec[0] == '0')) {
+    uint64_t unitMax = 0;
+    for (const Unit &u : units)
+      unitMax = std::max(unitMax, u.bytes);
+    expertSwapTmp_ = gpu_.alloc_local(unitMax, "expert swap", 0);
+    if (expertSwapTmp_.buffer) {
+      expertLog_ = gpu_.alloc_host(uint64_t(nLayers) * 1024u, "expert picks");
+      expertLogKind_.assign(nLayers, 0);
+      expertLogN_.assign(nLayers, 0);
+      expertTblStage_ = gpu_.alloc_host(tbl.size() * 8, "expert table (host)");
+      std::memcpy(expertTblStage_.map, tbl.data(), tbl.size() * 8);
+    }
+  }
   // From here on VRAM keeps `reserve` free: other buffers go to host memory,
   // and a KV commit that needs VRAM takes it back from the least used experts.
   gpu_.set_local_reserve(reserve, [this](uint64_t) { return qwen4_demote_experts(); });
@@ -912,23 +936,160 @@ void Model::qwen4_place_experts() {
 bool Model::qwen4_demote_experts() {
   if (expertVram_.empty())
     return false;
+  const uint32_t last = uint32_t(expertVram_.size() - 1);
   vk::Buffer v = expertVram_.back();
   vk::Buffer h = gpu_.alloc_shared(v.size, "expert arena (host)");
   gpu_.begin();
   gpu_.copy(v, 0, h, 0, v.size);
   gpu_.submit_wait();
-  for (auto &[row, off] : expertVramRows_.back())
-    expertTblHost_[row] = h.address + off;
+  const uint32_t X = ck_.config().experts;
+  uint32_t moved = 0;
+  for (size_t u = 0; u < expertUnit_.size(); ++u) {
+    ExpertUnit &eu = expertUnit_[u];
+    if (!eu.vram || eu.arena != last)
+      continue;
+    eu.vram = false;
+    eu.arena = uint32_t(expertHost_.size());
+    for (uint32_t t = 0; t < 3; ++t)
+      expertTblHost_[(u / X * 3 + t) * X + u % X] = h.address + eu.off[t];
+    ++moved;
+  }
   gpu_.upload(expertTbl_, 0, expertTblHost_.data(), expertTblHost_.size() * 8);
-  expertsDemoted_ += uint32_t(expertVramRows_.back().size() / 3);
+  if (expertTblStage_.map)
+    std::memcpy(expertTblStage_.map, expertTblHost_.data(), expertTblHost_.size() * 8);
+  expertsDemoted_ += moved;
   expertHost_.push_back(h);
   expertVram_.pop_back();
-  expertVramRows_.pop_back();
   gpu_.free(v);
   if (opt_.verbose)
     std::fprintf(stderr, "experts: moved %u to host memory to make room in VRAM (%zu arenas left)\n",
                  expertsDemoted_, expertVram_.size());
   return true;
+}
+
+void Model::qwen4_log_experts(uint32_t layer, const vk::Buffer &src, uint64_t off, uint32_t n, bool counts) {
+  if (!expertLog_.buffer || layer >= expertLogKind_.size() || n == 0 || n > 256u)
+    return;
+  gpu_.copy(src, off, expertLog_, uint64_t(layer) * 1024u, uint64_t(n) * 4u);
+  expertLogKind_[layer] = counts ? 2 : 1;
+  expertLogN_[layer] = n;
+}
+
+void Model::qwen4_expert_cache_tick() {
+  if (!expertLog_.buffer)
+    return;
+  const auto &c = ck_.config();
+  const uint32_t X = c.experts, E = c.topK;
+  const uint32_t *log = static_cast<const uint32_t *>(expertLog_.map);
+  std::vector<uint32_t> wanted; // units picked while in host memory
+  uint32_t tokens = 0;
+  bool bulk = false;
+  for (uint32_t l = 0; l < expertLogKind_.size(); ++l) {
+    const uint8_t kind = expertLogKind_[l];
+    if (!kind)
+      continue;
+    expertLogKind_[l] = 0;
+    const uint32_t *row = log + size_t(l) * 256u;
+    uint64_t picks = 0;
+    auto use = [&](uint32_t e, uint32_t times) {
+      const size_t u = size_t(l) * X + e;
+      expertHeat_[u] += expertHeatInc_ * times;
+      (expertUnit_[u].vram ? expertHits_ : expertMisses_) += times;
+      if (!expertUnit_[u].vram)
+        wanted.push_back(uint32_t(u));
+      picks += times;
+    };
+    if (kind == 1) {
+      for (uint32_t j = 0; j < expertLogN_[l]; ++j)
+        if (row[j] < X)
+          use(row[j], 1);
+    } else {
+      bulk = true;
+      for (uint32_t e = 0; e < X && e < expertLogN_[l]; ++e)
+        if (row[e])
+          use(e, row[e]);
+    }
+    tokens = std::max<uint32_t>(tokens, uint32_t(picks / std::max(1u, E)));
+  }
+  if (!tokens)
+    return;
+  ++expertTicks_;
+  // Older uses fade: half as heavy after about 1,400 tokens.
+  expertHeatInc_ *= std::pow(1.0005, double(tokens));
+  if (expertHeatInc_ > 1e9) {
+    for (double &h : expertHeat_)
+      h /= expertHeatInc_;
+    expertHeatInc_ = 1.0;
+  }
+  if (std::getenv("ENGINE_PLACEMENT_LOG") && (expertTicks_ & 63u) == 0)
+    std::fprintf(stderr, "experts: %.1f%% of reads from VRAM so far, %llu swaps\n",
+                 100.0 * double(expertHits_) / double(std::max<uint64_t>(1, expertHits_ + expertMisses_)),
+                 (unsigned long long)expertSwaps_);
+  if (wanted.empty() || expertVram_.empty())
+    return;
+  std::sort(wanted.begin(), wanted.end());
+  wanted.erase(std::unique(wanted.begin(), wanted.end()), wanted.end());
+  std::sort(wanted.begin(), wanted.end(), [&](uint32_t a, uint32_t b) { return expertHeat_[a] > expertHeat_[b]; });
+  size_t maxSwaps = bulk ? 96 : 8;
+  if (const char *ms = std::getenv("ENGINE_EXPERT_SWAPS"); ms && ms[0])
+    maxSwaps = size_t(std::strtoull(ms, nullptr, 10));
+  maxSwaps = std::min(maxSwaps, wanted.size());
+  if (!maxSwaps)
+    return;
+  std::vector<uint32_t> victims;
+  victims.reserve(expertUnit_.size() / 3);
+  for (size_t u = 0; u < expertUnit_.size(); ++u)
+    if (expertUnit_[u].vram)
+      victims.push_back(uint32_t(u));
+  maxSwaps = std::min(maxSwaps, victims.size());
+  std::partial_sort(victims.begin(), victims.begin() + long(maxSwaps), victims.end(),
+                    [&](uint32_t a, uint32_t b) { return expertHeat_[a] < expertHeat_[b]; });
+  uint64_t *tbl = static_cast<uint64_t *>(expertTblStage_.map);
+  bool recording = false;
+  for (size_t i = 0; i < maxSwaps; ++i) {
+    const uint32_t hu = wanted[i], vu = victims[i];
+    // Worth the two copies only when clearly more used than what it evicts.
+    if (expertHeat_[hu] < expertHeat_[vu] * 1.25 + expertHeatInc_)
+      break;
+    ExpertUnit &h = expertUnit_[hu], &v = expertUnit_[vu];
+    if (h.bytes[0] != v.bytes[0] || h.bytes[1] != v.bytes[1] || h.bytes[2] != v.bytes[2])
+      continue;
+    if (!recording) {
+      gpu_.begin();
+      recording = true;
+    }
+    const vk::Buffer &vb = expertVram_[v.arena], &hb = expertHost_[h.arena];
+    uint64_t tmpAt = 0;
+    for (uint32_t t = 0; t < 3; ++t) { // the VRAM unit steps aside
+      gpu_.copy(vb, v.off[t], expertSwapTmp_, tmpAt, v.bytes[t]);
+      tmpAt += (uint64_t(v.bytes[t]) + 63) & ~uint64_t(63);
+    }
+    gpu_.barrier();
+    for (uint32_t t = 0; t < 3; ++t)
+      gpu_.copy(hb, h.off[t], vb, v.off[t], h.bytes[t]);
+    gpu_.barrier();
+    tmpAt = 0;
+    for (uint32_t t = 0; t < 3; ++t) {
+      gpu_.copy(expertSwapTmp_, tmpAt, hb, h.off[t], v.bytes[t]);
+      tmpAt += (uint64_t(v.bytes[t]) + 63) & ~uint64_t(63);
+    }
+    gpu_.barrier();
+    std::swap(h.vram, v.vram);
+    std::swap(h.arena, v.arena);
+    for (uint32_t t = 0; t < 3; ++t) {
+      std::swap(h.off[t], v.off[t]);
+      const size_t rh = (size_t(hu) / X * 3 + t) * X + hu % X, rv = (size_t(vu) / X * 3 + t) * X + vu % X;
+      tbl[rh] = expertTblHost_[rh] = expertVram_[h.arena].address + h.off[t];
+      tbl[rv] = expertTblHost_[rv] = expertHost_[v.arena].address + v.off[t];
+      gpu_.copy(expertTblStage_, rh * 8, expertTbl_, rh * 8, 8);
+      gpu_.copy(expertTblStage_, rv * 8, expertTbl_, rv * 8, 8);
+    }
+    ++expertSwaps_;
+  }
+  if (recording) {
+    gpu_.barrier();
+    gpu_.submit_wait();
+  }
 }
 
 void Model::qwen4_alloc_batch() {
@@ -1511,6 +1672,7 @@ void Model::qwen4_layer_decode(uint32_t i, uint32_t pos0, uint32_t gdnIdx, uint3
   TopkPush tk{R("rlog"), R("sel"), R("wts"), c.experts, E};
   gpu_.dispatch(pipe_["topk"], tk, 1);
   gpu_.barrier();
+  qwen4_log_experts(i, scratch_, off_["sel"], E, false);
   stamp("router");
 
   if (gw.codec == sq::Codec::EXL3) {
@@ -1717,6 +1879,7 @@ void Model::qwen4_layer_batch(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t g
   struct { uint64_t w, ucols, wu; uint32_t K, row0, rows; } gaSg{addr(sgw.core), R("ucols"), R("wu"), H, 0, 2 * F};
   gpu_.dispatch(pipe_["outlier_gather"], gaSg, (2 * F + 31u) / 32u, H / 32u);
   gpu_.barrier();
+  qwen4_log_experts(i, batch_, boff_["cnt"], c.experts, true);
   stamp("router");
 
   if (isExl3Moe) {
@@ -1943,6 +2106,7 @@ void Model::qwen4_layer_verify(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t 
                     R("ind"), Tn, E, c.experts, gxGu, gxDn};
   gpu_.dispatch(pipe_["group_small"], gr, 1);
   gpu_.barrier();
+  qwen4_log_experts(i, batch_, boff_["sel"], Tn * E, false);
   stamp("router");
 
   if (isExl3Moe) {
@@ -2155,6 +2319,7 @@ void Model::qwen4_mtp_kv(uint64_t embAddr, uint64_t hidAddr, uint32_t T, uint32_
 
 void Model::qwen4_mtp_draft_forward(uint32_t token, uint32_t mtpPos, bool useChainHidden,
                                     bool useShortlist, bool gpuArgmax) {
+  qwen4_expert_cache_tick();
   if (!mtpEnabled_) throw sq::Error("mtp_draft called with MTP disabled");
   if (mtpPos >= opt_.capacity) throw sq::Error("mtp context capacity exhausted");
   const auto &c = ck_.config();
@@ -2229,6 +2394,7 @@ void Model::qwen4_mtp_draft_forward(uint32_t token, uint32_t mtpPos, bool useCha
   TopkPush tk{R("rlog"), R("sel"), R("wts"), c.experts, E};
   gpu_.dispatch(pipe_["topk"], tk, 1);
   gpu_.barrier();
+  qwen4_log_experts(c.layers, scratch_, off_["sel"], E, false);
 
   if (gw.codec == sq::Codec::EXL3) {
     const sq::Weight &uw = ck_.weight("mtp.layers.0.moe.experts.0.up");
@@ -2358,6 +2524,7 @@ void Model::qwen4_mtp_draft_forward(uint32_t token, uint32_t mtpPos, bool useCha
 }
 
 std::vector<float> Model::qwen4_step(uint32_t token, int stopAfter) {
+  qwen4_expert_cache_tick();
   const auto &c = ck_.config();
   if (pos_ >= opt_.capacity) throw sq::Error("context capacity exhausted");
   ensure_kv(pos_ + 1);
@@ -2569,6 +2736,7 @@ void Model::qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<Im
     pleFut = launch_ple(0, std::min(opt_.chunk, nAll), 0u);
 
   for (uint32_t chunkIdx = 0, c0 = 0; c0 < nAll; ++chunkIdx, c0 += opt_.chunk) {
+    qwen4_expert_cache_tick();
     const uint32_t Tn = std::min(opt_.chunk, nAll - c0);
     const uint32_t pos0 = pos_;
     const bool lastChunk = (c0 + Tn == nAll);
@@ -2746,6 +2914,7 @@ void Model::qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<Im
 
 void Model::qwen4_verify_forward(const std::vector<uint32_t> &tokens,
                                  std::vector<std::vector<float>> &outLogits) {
+  qwen4_expert_cache_tick();
   const uint32_t Tn = uint32_t(tokens.size());
   if (Tn < 2 || Tn > max_verify())
     throw sq::Error("qwen4_verify_forward: bad batch size " + std::to_string(Tn));

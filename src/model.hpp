@@ -262,9 +262,31 @@ private:
   vk::Buffer expertTbl_;
   std::map<std::string, uint32_t> expertTblRow_; // trellis tensor -> first table row
   std::vector<vk::Buffer> expertVram_, expertHost_;
-  std::vector<uint64_t> expertTblHost_;                          // the table's values
-  std::vector<std::vector<std::pair<uint32_t, uint64_t>>> expertVramRows_; // per VRAM arena: (table row, offset)
+  std::vector<uint64_t> expertTblHost_; // the table's values
   uint32_t expertsDemoted_ = 0;
+  // Where each (layer, expert) unit lives, and how much it is used. The cache
+  // follows the conversation: a unit read from host memory that is used more
+  // than the least used unit in VRAM trades places with it between steps.
+  struct ExpertUnit {
+    bool vram = false;
+    uint32_t arena = 0;      // index into expertVram_ or expertHost_
+    uint64_t off[3] = {};    // gate, up, down inside that arena
+    uint32_t bytes[3] = {};
+  };
+  std::vector<ExpertUnit> expertUnit_; // [layer * experts + expert]; the MTP block is layer `layers`
+  std::vector<double> expertHeat_;     // decayed use count per unit
+  double expertHeatInc_ = 1.0;
+  vk::Buffer expertLog_;               // host: 256 words a layer, the router's picks of the last step
+  std::vector<uint8_t> expertLogKind_; // per layer: 0 nothing, 1 picks, 2 counts per expert
+  std::vector<uint32_t> expertLogN_;
+  vk::Buffer expertSwapTmp_;           // VRAM, one unit
+  vk::Buffer expertTblStage_;          // host copy of the table, source of row updates
+  uint64_t expertSwaps_ = 0, expertHits_ = 0, expertMisses_ = 0, expertTicks_ = 0;
+  // Inside a recording, after the router's top-k (or grouping) of `layer`:
+  // keep its picks (n expert ids) or its per-expert counts for the cache.
+  void qwen4_log_experts(uint32_t layer, const vk::Buffer &src, uint64_t off, uint32_t n, bool counts);
+  // Outside a recording: account the logged picks and swap units if it pays.
+  void qwen4_expert_cache_tick();
   void qwen4_place_experts();
   // Moves the least used VRAM expert arena to host memory (the KV cache grew
   // and needs the VRAM). False when no expert is left in VRAM.
