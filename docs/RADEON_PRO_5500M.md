@@ -20,7 +20,7 @@ AMD driver 23.9.3), i9-9980HK, 32 GB. Model: Qwen4-35B-A3B, EXL3 3.17 bpw
 | `--ids @FILE` for long prompts | `src/main.cpp` | built |
 | Per-expert placement for discrete GPUs (section 3) | `src/qwen4.cpp`, `src/model.*`, `src/vk.*`, three shaders | *not run* |
 | VRAM given back from the least used experts when the KV cache grows | same | *not run* |
-| Parallel n-gram row reads (overlapped handles) | `compat/win/win_compat.cpp` | *not run* |
+| Parallel n-gram row reads (overlapped handles) | `compat/win/win_compat.cpp` | measured without the GPU (section 2) |
 | Refusal to allocate when Windows commit is short (section 4) | `src/vk.cpp` | built |
 | `serve.py` on Windows (memory query, `engine.exe`, `--expert-profile`) | `serve.py` | *not run* |
 | GPU temperature reader and a benchmark client for any OpenAI-compatible server | `tools/win/*` | client *not run* |
@@ -63,6 +63,22 @@ reads about 356 MB of expert weights, 82% of it from system RAM across PCIe, in 
 
 Reference perplexity (llama.cpp b12974, CPU, UD-Q3_K_XL, 24 chunks of 512 tokens of
 `shifter-data/bench/ppl-text.txt`): **3.5354 ± 0.100**. shifter's own number is not measured yet.
+
+### n-gram table reads (measured without the GPU)
+
+The table is read row by row from the 11.5 GB file (16 rows of 72 bytes a token) by a pool
+of 15 threads. Through a plain C runtime handle Windows runs those reads one after another;
+`compat/win` now opens read-only files overlapped, so they run side by side. Same rows, same
+values (checksums equal); rows not in the file cache, two runs each:
+
+| | serial handle | overlapped handle |
+|---|---:|---:|
+| one token (the writing path) | 7.9–11.4 ms | 1.2–1.5 ms |
+| 4,096 tokens (one reading chunk) | 33–37 s (110–123 tok/s) | 2.3–3.0 s (1,380–1,810 tok/s) |
+
+With the serial handle a first read of new text could not have passed about 120 tok/s
+whatever the GPU did. Rows already in the file cache: 0.14 ms a token and 14,000 tok/s.
+`SHIFTER_SYNC_IO=1` restores the serial handle for comparison.
 
 ## 3. Placement for a discrete card (written, not run)
 
