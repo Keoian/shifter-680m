@@ -136,6 +136,18 @@ halo. Both are coherent and attractive. Neither is a clear win.
 - One generation per engine for HTML quality.
 - FPS in `eval.json` is headless SwiftShader (~5 fps) and is not a real-GPU framerate.
 
+## Verdict
+
+On this deployed stack shifter-680m is **2.48× faster at prefill, 1.53× faster at
+decode, and 1.75× faster wall** than llama.cpp for the same byte-exact task, with
+comparable working HTML and very low energy drift. The result supports shifter as the
+faster serving stack for this workload, but it is **not** a pure engine A/B:
+quantizations differ, llama.cpp produced more output over more turns, and this is one
+generation per engine. A same-quantization, multi-rep run is still needed before
+claiming an engine-level win. Neither HTML is clearly better visually.
+
+Full per-call tables, evaluator caveat and confounds: [`analysis.md`](analysis.md).
+
 ## Reproduce (shape)
 
 1. Start shifter-680m with the flags above and no persisted prompt cache; verify
@@ -154,6 +166,7 @@ demo. The tuning workspace has the full, reproducible run archive.
 ## Artifacts
 
 ```
+README.md, analysis.md
 prompt.txt, prompt.sha256
 shifter/response.html
 shifter/screenshot-initial.png
