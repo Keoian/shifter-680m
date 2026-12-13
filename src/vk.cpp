@@ -144,18 +144,7 @@ Gpu::Gpu(bool verbose) {
   vkGetPhysicalDeviceQueueFamilyProperties2(phys_, &nq, qf2.data());
 
   const char *queueEnv = std::getenv("ENGINE_GPU_QUEUE");
-  bool preferGfx = queueEnv && std::strcmp(queueEnv, "gfx") == 0;
-#ifdef _WIN32
-  // AMD's Windows driver (23.9.3, Radeon Pro 5500M): on the compute-only queue
-  // family, the first write into a buffer that was allocated before a larger
-  // staging copy into another buffer times out (LiveKernelEvent 141, then
-  // VK_ERROR_DEVICE_LOST): 4 KiB into the second weight arena after the output
-  // head's 254 MiB, 64 KiB into the MTP head's scale after its 34 MiB core.
-  // The same sequences run on the graphics queue family, so that is the
-  // default on Windows; ENGINE_GPU_QUEUE=compute asks for the other one.
-  if (!queueEnv || std::strcmp(queueEnv, "compute") != 0)
-    preferGfx = true;
-#endif
+  const bool preferGfx = queueEnv && std::strcmp(queueEnv, "gfx") == 0;
   uint32_t asyncFam = UINT32_MAX, gfxFam = UINT32_MAX, anyFam = UINT32_MAX;
   for (uint32_t i = 0; i < nq; ++i) {
     const auto &p = qf2[i].queueFamilyProperties;
@@ -615,6 +604,14 @@ void Gpu::bind_sparse_slices(Buffer &b, uint32_t nSlices, uint64_t sliceStride,
   check(vkResetFences(device_, 1, &fence_), "vkResetFences");
   check(vkQueueBindSparse(queue_, 1, &bsi, fence_), "vkQueueBindSparse");
   check(vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+  // Leave the fence unsignaled, as wait() does. A fence that is still signaled
+  // when the next submit takes it makes that submit's wait return at once on
+  // AMD's Windows driver (Mesa clears it at submit): the zero fill below was
+  // then never waited for, the command buffer was reset while it ran and the
+  // staging buffer rewritten under the copy. That lost uploads (the output
+  // head's scale: garbage logits), timed the card out at load on the
+  // compute-only queue, and lost the device whenever the KV cache grew.
+  check(vkResetFences(device_, 1, &fence_), "vkResetFences");
   // Zero newly bound physical pages so uninitialized VRAM (e.g. NaNs) can never
   // enter WMMA tiles or readback paths.
   begin();
@@ -773,12 +770,25 @@ void Gpu::upload(const Buffer &dst, std::size_t offset, const void *src, std::si
     return;
   }
   auto *p = static_cast<const char *>(src);
+  // ENGINE_VERIFY_UPLOADS=1: read every upload back and compare (slow; a test
+  // for drivers that lose writes).
+  static const bool verify = std::getenv("ENGINE_VERIFY_UPLOADS") != nullptr;
   while (n) {
     std::size_t step = std::min(n, staging_.size);
     std::memcpy(staging_.map, p, step);
     begin();
     copy(staging_, 0, dst, offset, step);
     submit_wait();
+    if (verify) {
+      std::vector<char> back(step);
+      download(dst, offset, back.data(), step);
+      ++verifiedUploads_;
+      if (std::memcmp(back.data(), p, step) != 0) {
+        ++lostUploads_;
+        std::fprintf(stderr, "upload LOST: %zu B at +%zu of a %zu B buffer (0x%llx)\n", step, offset, dst.size,
+                     (unsigned long long)dst.address);
+      }
+    }
     p += step;
     offset += step;
     n -= step;

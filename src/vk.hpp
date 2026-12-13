@@ -95,6 +95,9 @@ public:
                           uint64_t oldOff, uint64_t newOff, const char *what);
   void free(Buffer &b);
   uint64_t allocated() const { return allocated_; }
+  // With ENGINE_VERIFY_UPLOADS=1: uploads read back, and how many differed.
+  uint64_t verified_uploads() const { return verifiedUploads_; }
+  uint64_t lost_uploads() const { return lostUploads_; }
 
   // Synchronous copies through a staging ring (blocking).
   void upload(const Buffer &dst, std::size_t offset, const void *src, std::size_t n);
@@ -151,6 +154,7 @@ private:
   bool hasBudget_ = false;
   uint64_t allocatedLocal_ = 0;
   uint64_t localReserve_ = 0;
+  uint64_t verifiedUploads_ = 0, lostUploads_ = 0;
   std::function<bool(uint64_t)> makeRoom_;
   bool canExport_ = false;
   PFN_vkGetMemoryFdKHR getMemoryFd_ = nullptr;

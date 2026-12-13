@@ -509,6 +509,9 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   }
   qwen4_reset();
 
+  if (gpu_.verified_uploads())
+    std::fprintf(stderr, "uploads: %llu read back, %llu lost\n", (unsigned long long)gpu_.verified_uploads(),
+                 (unsigned long long)gpu_.lost_uploads());
   if (opt_.verbose)
     std::fprintf(stderr,
                  "qwen4: %u layers (%u GDN + %u QSA%s), resident %.2f GiB, state %.1f MiB, kv %.1f MiB (%u pos%s)\n",
