@@ -13,6 +13,7 @@ upstream as **[PR #11](https://github.com/busterwood/shifter-780m/pull/11)**.
 
 - **Architecture (what this fork adds):** [`docs/shifter-680m-architecture.md`](docs/shifter-680m-architecture.md)
 - **Performance (measured 680M numbers):** [`docs/shifter-680m-performance.md`](docs/shifter-680m-performance.md)
+- **Real agent-harness demo (Pi vs llama.cpp, same task):** [`results/2026-12-13-binary-star-pi/`](results/2026-12-13-binary-star-pi/)
 - **User guide (build, run, memory, troubleshooting):** [`docs/shifter-680m-user-guide.md`](docs/shifter-680m-user-guide.md)
 
 > [!IMPORTANT]
@@ -148,6 +149,11 @@ can exercise the RDNA2 fallbacks on real hardware with `ENGINE_NO_WMMA=1`.
   gates, and the RDNA3 invariance guarantee.
 - **[`docs/shifter-680m-performance.md`](docs/shifter-680m-performance.md)** — measured 680M
   results, test conditions, bandwidth analysis, and reproduction commands.
+- **[`results/2026-12-13-binary-star-pi/`](results/2026-12-13-binary-star-pi/)** — the same
+  byte-exact three.js coding task run end-to-end through Pi 1.8.0 against this fork and
+  against `llama.cpp` on the same box: both unmodified HTML outputs, screenshots, per-call
+  telemetry, and [`analysis.md`](results/2026-12-13-binary-star-pi/analysis.md) with the
+  verdict and caveats (deployed-stack comparison, not a same-weights engine A/B).
 - **[`SERVING.md`](SERVING.md)** — full `serve.py` / `build/engine` CLI reference, SSE
   extensions, tool calling, and OpenCode configuration.
 - **[`docs/qwen4.md`](docs/qwen4.md)**, [`docs/inkling2.md`](docs/inkling2.md),
