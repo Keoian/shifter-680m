@@ -5,6 +5,8 @@
 //   s=VIRTUAL,SLICES,STRIDE,PER    sparse buffer, PER bytes bound per slice and zero-filled
 //   c=INDEX,OFFSET,BYTES           copy BYTES from staging into buffer INDEX at OFFSET (timed)
 //   z=INDEX                        zero-fill buffer INDEX
+//   g=INDEX,OLD,NEW,SLICES,STRIDE  bind bytes OLD..NEW of every slice of sparse buffer INDEX
+//   w=INDEX,OFFSET,BYTES           write, read back and compare
 // Buffers are numbered in the order they are created, from 0.
 #include "vk.hpp"
 #include <chrono>
@@ -47,6 +49,13 @@ int main(int argc, char **argv) try {
       std::fprintf(stderr, "buffer %zu sparse addr 0x%llx", bufs.size() - 1, (unsigned long long)b.address);
     } else if (op == 'c') {
       gpu.upload(bufs.at(v[0]), v[1], pat.data(), v[2]);
+    } else if (op == 'g') { // g=INDEX,OLD,NEW,SLICES,STRIDE: bind more of a sparse buffer
+      gpu.bind_sparse_slices(bufs.at(v[0]), uint32_t(v[3]), v[4], v[1], v[2], "replay growth");
+    } else if (op == 'w') { // w=INDEX,OFFSET,BYTES: write then read back and compare
+      gpu.upload(bufs.at(v[0]), v[1], pat.data(), v[2]);
+      std::vector<uint8_t> back(v[2]);
+      gpu.download(bufs.at(v[0]), v[1], back.data(), v[2]);
+      std::fprintf(stderr, "%s", std::memcmp(back.data(), pat.data(), v[2]) == 0 ? "ok" : "MISMATCH");
     } else if (op == 'z') {
       gpu.fill_zero(bufs.at(v[0]));
     } else {

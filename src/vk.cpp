@@ -532,6 +532,13 @@ Buffer Gpu::alloc_host(std::size_t bytes, const char *what) {
 }
 
 Buffer Gpu::alloc_sparse(std::size_t virtualBytes, const char *what) {
+  // A sparse buffer above the driver's buffer limit was created without an
+  // error by AMD's Windows driver, and the first write into it hung the card
+  // until the driver was restarted.
+  if (virtualBytes > info_.maxBufferBytes)
+    throw Error(std::string(what) + " needs a sparse buffer of " + std::to_string(virtualBytes >> 20) +
+                " MiB; this driver allows " + std::to_string(info_.maxBufferBytes >> 20) +
+                " MiB (use a smaller --capacity)");
   Buffer b;
   b.size = virtualBytes;
   b.sparse = true;

@@ -7,6 +7,18 @@
 #include <io.h>
 #include <stddef.h>
 #include <cstdlib>
+#include <mutex>
+#include <vector>
+
+namespace {
+struct View {
+  int fd;
+  char *base;
+  size_t len;
+};
+std::vector<View> g_views; // whole-file views, for posix_fadvise
+std::mutex g_viewsMutex;
+} // namespace
 
 void *mmap(void *, size_t len, int, int, int fd, long long off) {
   HANDLE file = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
@@ -18,7 +30,13 @@ void *mmap(void *, size_t len, int, int, int fd, long long off) {
   void *p = MapViewOfFile(mapping, FILE_MAP_READ, DWORD(static_cast<unsigned long long>(off) >> 32),
                           DWORD(off & 0xffffffffll), len);
   CloseHandle(mapping); // the view keeps the mapping alive
-  return p ? p : reinterpret_cast<void *>(-1);
+  if (!p)
+    return reinterpret_cast<void *>(-1);
+  if (off == 0) {
+    std::lock_guard<std::mutex> lk(g_viewsMutex);
+    g_views.push_back({fd, static_cast<char *>(p), len});
+  }
+  return p;
 }
 
 unsigned long long shifter_commit_available() {
@@ -29,7 +47,35 @@ unsigned long long shifter_commit_available() {
   return ms.ullAvailPageFile;
 }
 
-int munmap(void *addr, size_t) { return UnmapViewOfFile(addr) ? 0 : -1; }
+int munmap(void *addr, size_t) {
+  {
+    std::lock_guard<std::mutex> lk(g_viewsMutex);
+    for (size_t i = 0; i < g_views.size(); ++i)
+      if (g_views[i].base == addr) {
+        g_views.erase(g_views.begin() + long(i));
+        break;
+      }
+  }
+  return UnmapViewOfFile(addr) ? 0 : -1;
+}
+
+int posix_fadvise(int fd, long long off, long long len, int advice) {
+  if (advice != 4) // POSIX_FADV_DONTNEED
+    return 0;
+  std::lock_guard<std::mutex> lk(g_viewsMutex);
+  for (const View &v : g_views) {
+    if (v.fd != fd || off < 0 || size_t(off) >= v.len)
+      continue;
+    const size_t page = 4096;
+    size_t beg = (size_t(off) + page - 1) & ~(page - 1);
+    size_t end = (len <= 0 || size_t(off) + size_t(len) > v.len) ? v.len : size_t(off) + size_t(len);
+    end &= ~(page - 1);
+    // Unlocking pages that are not locked removes them from the working set.
+    if (end > beg)
+      VirtualUnlock(v.base + beg, end - beg);
+  }
+  return 0;
+}
 
 long long pread(int fd, void *buf, size_t n, long long off) {
   HANDLE file = reinterpret_cast<HANDLE>(_get_osfhandle(fd));

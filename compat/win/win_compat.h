@@ -25,7 +25,10 @@ typedef long long shifter_off_t;
 void *mmap(void *addr, size_t len, int prot, int flags, int fd, long long off);
 int munmap(void *addr, size_t len);
 ssize_t pread(int fd, void *buf, size_t n, long long off);
-inline int posix_fadvise(int, long long, long long, int) { return 0; }
+// POSIX_FADV_DONTNEED drops the range from the process's working set when the
+// file is mapped (the pages go to the standby list): without it a model's
+// files stay counted against this process after they were copied to the GPU.
+int posix_fadvise(int fd, long long off, long long len, int advice);
 // Bytes of commit charge (RAM + page file) still available to this process.
 // GPU memory is charged against it; running out hangs the AMD driver.
 unsigned long long shifter_commit_available();
