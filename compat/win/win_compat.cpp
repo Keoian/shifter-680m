@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <io.h>
 #include <stddef.h>
+#include <cstdlib>
 
 void *mmap(void *, size_t len, int, int, int fd, long long off) {
   HANDLE file = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
@@ -57,7 +58,9 @@ long long pread(int fd, void *buf, size_t n, long long off) {
 }
 
 int open(const wchar_t *path, int flags) {
-  if ((flags & (_O_WRONLY | _O_RDWR | _O_CREAT)) == 0) {
+  // SHIFTER_SYNC_IO=1: plain synchronous handles (for comparing read speeds).
+  static const bool syncIo = std::getenv("SHIFTER_SYNC_IO") != nullptr;
+  if (!syncIo && (flags & (_O_WRONLY | _O_RDWR | _O_CREAT)) == 0) {
     HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS,
                            nullptr);
