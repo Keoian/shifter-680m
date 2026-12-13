@@ -288,3 +288,12 @@ regression.
 - Not a long-context + vision result (unproven; see §5).
 - Single-rep diagnostics are labelled as such; only warmup + 3-rep tables support the headline
   ratios.
+
+## 8. Real agent-harness demo — Pi vs llama.cpp (2026-12-13)
+
+The same byte-exact binary-star three.js prompt was run through Pi 1.8.0 against shifter-680m
+and llama.cpp, with both first turns cold (`cacheRead = 0`). Shifter measured **384.6 tok/s**
+prefill / **27.31 tok/s** decode vs llama.cpp **155.0** / **17.81** on the deployed stacks.
+The two HTML outputs, screenshots, telemetry and the full caveat (quantization differs; this is
+not a pure engine A/B) are in
+[`../results/2026-12-13-binary-star-pi/`](../results/2026-12-13-binary-star-pi/).
