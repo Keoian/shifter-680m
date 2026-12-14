@@ -5,9 +5,9 @@ AMD driver 23.9.3, hybrid mode with the Intel iGPU driving the display), i9-9980
 Model: Qwen4-35B-A3B, `turboderp/Qwen4-35B-A3B-exl3` revision `3.17bpw_h4_ng8`.
 Branch `radeon-pro-5500m`, local commits only. State of 2026-12-13, late evening.
 
-**Status: tuning is not finished.** The last settings sweep was cut short (the system ran low
-on memory and the run was stopped), the 27K row and the coding test have not been re-measured
-since the writing-side changes, and the items in section 6 are open.
+**Status.** The settings are swept, every kernel on the profile has been looked at, and what
+is left (section 6) is either measured not to pay or is a redesign rather than tuning. The
+server on port 8081 runs this build.
 
 ## 1. Numbers
 
@@ -17,34 +17,39 @@ started at 74 C GPU or cooler. Reading = prompt tokens / time to first token.
 
 | | shifter now | shifter, first working port | PolyStrata (UD-Q3_K_XL) | llama.cpp b12974 Vulkan |
 |---|---:|---:|---:|---:|
-| reading, 1K | **399-404 tok/s** | 248 | 141 | 87 |
-| reading, 6K | **515** | 286 | 206 | 58 |
-| reading, 61K | **466-480** | 267 | 209 | not run |
-| writing, 1K | **36.6 tok/s** (32.6-36.9) | 25.8 | 28.9 (26.9-29.8) | 13.3 |
-| writing, 6K | **34.7** (34.3-35.3) | 22.4 | 24.4 (23.2-25.5) | 11.6 |
-| writing, 61K | 21.1-23.5 | 18.5 | 21.3 | not run |
-| time to first token, 1K / 6K | **2.7 s / 12.1 s** | 4.4 s / 22.0 s | 7.6 s / 29.3 s | 13.5 s / 115 s |
-| time to first token, 61K | **128-132 s** | 230 s | 294 s | not run |
-| RAM free while serving | 15.8 GB (14.3 after a long context) | 15.9-17.2 GB | 8.5-12.6 GB | 8.5-11.1 GB |
+| reading, 1K | **404 tok/s** (388-421) | 248 | 141 | 87 |
+| reading, 6K | **510** (510-520) | 286 | 206 | 58 |
+| reading, 27K | **504** | 279 | 179 | not run |
+| reading, 61K | **475** | 267 | 209 | not run |
+| writing, 1K | **34.6 tok/s** (31.1-34.8) | 25.8 | 28.9 (26.9-29.8) | 13.3 |
+| writing, 6K | **32.2** (31.8-32.9) | 22.4 | 24.4 (23.2-25.5) | 11.6 |
+| writing, 27K | **29.2** | 19.9 | 18.9 | not run |
+| writing, 61K | **27.3** | 18.5 | 21.3 | not run |
+| time to first token, 1K / 6K | **2.7 s / 12.2 s** | 4.4 s / 22.0 s | 7.6 s / 29.3 s | 13.5 s / 115 s |
+| time to first token, 27K / 61K | **51 s / 129 s** | 93 s / 230 s | 145 s / 294 s | not run |
+| coding test (24 tasks) | 23 passed, **39.0 tok/s** per whole request | 23 passed, 32.6 | 23 passed, 29.9 | not run |
+| RAM free while serving | 15.6-15.8 GB (14.4 after a long context) | 15.9-17.2 GB | 8.5-12.6 GB | 8.5-11.1 GB |
 | CPU while answering | 2-3% | 2-3% | 9-27% | 14-36% |
 | largest context | **131,072** | 81,920 | 262,144 | 16K as configured |
 
 What the rows are, and are not:
 
-- "shifter now" at 1K and 6K: three requests each with the same prompts every run (`--fixed`),
-  capacity 131,072, chunk 2048, the cache settings of section 4. The 61K row is two requests
-  measured before the cache settings changed. PolyStrata and llama.cpp were measured once,
-  earlier the same day, with a fresh tag per request, so their text differs from run to run;
-  shifter's own spread between such runs is about 2 tok/s.
-- Not re-measured since the changes of section 4: the 27K prompt through the server (command
-  line: 498 tok/s read, 37 tok/s write on code), the coding test (23 of 24 for shifter and
-  for PolyStrata, 20 of 24 for the 4.17bpw quant), and perplexity (3.610 batched, 3.609
-  through the speculative path, llama.cpp 3.535 +/- 0.100 on its own quant; nothing since
-  changes what a 512-token context computes).
+- "shifter now": the same prompts every run (`--fixed`), capacity 131,072, chunk 2048, the
+  settings of section 4; three requests at 1K and 6K (median and range), one at 27K and 61K.
+  Two runs of the same build on the same prompts differ by up to 2 tok/s in writing with
+  the card's temperature.
+- PolyStrata and llama.cpp were measured once, earlier the same day, with a fresh tag per
+  request, so their text differs from run to run. They were not re-measured.
+- The coding test gives the same 5,573 tokens as on the first port (same task fails); the
+  writing alone went from 39.0 to 46.1 tok/s.
+- Perplexity was not re-measured (3.610 batched, 3.609 through the speculative path,
+  llama.cpp 3.535 +/- 0.100 on its own quant): nothing since changes what a 512-token context
+  computes.
 - At temperature 0.7 writing is about 2-3 tok/s lower than greedy (more drafts rejected).
 - Past the old ceiling, on the command line: 98,304 tokens read at 418 tok/s and wrote at
-  21.5; 125,952 tokens read at 403 and wrote at 18.8. That test text is three documents joined
-  together and repeats itself, which flatters writing (96-100% of drafts accepted).
+  21.5; 125,952 tokens read at 312 and wrote at 21.3 (there the KV cache has taken the
+  layer-major buffers). That test text is three documents joined together and repeats
+  itself, which flatters writing (96-100% of drafts accepted).
 
 ## 2. Quant
 
@@ -107,8 +112,8 @@ tracking: `all` after a header change), shaders with `sh src/shaders/build.sh bu
 | Change | Effect |
 |---|---|
 | Per-expert placement by a use profile, table of addresses in the kernels | 18% -> 66-69% of expert reads from VRAM at load |
-| Run-time expert cache (heat with a 300-token half-life, up to 48 swaps a step) | 6K prompt, code: 20.8 -> 31 tok/s when first added |
-| Guests: VRAM that only prefill uses (store, stage, the tails of the scratch regions, about 1.9 GiB) holds copies of host-memory experts while writing; giving a slot up costs nothing | writing after a 6K prompt 23 -> 30 tok/s |
+| Run-time expert cache (heat with a 300-token half-life, up to 48 swaps a step, no margin) | 6K prompt, code: 20.8 -> 31 tok/s when first added; these settings +3 tok/s at 1K over 1,000 / 24 / 1.25 |
+| Guests: VRAM that only prefill uses (store, stage, the tails of the scratch regions, about 2.0 GiB) holds copies of host-memory experts while writing; giving a slot up costs nothing | writing after a 6K prompt 23 -> 30 tok/s |
 | Sampler: top k by a histogram instead of sorting 248,320 logits per token, penalties by a byte map | sampling 16-20 -> 5-6 ms a round at temperature 0.7 |
 
 ### Context
@@ -141,25 +146,56 @@ TOPS, some 65% of what the card's ALUs could do with this instruction mix.
 A writing round on prose (about 100 ms for 3 tokens): verify 82-90 ms, drafts 12-15, sampling
 3, commit 3. In the verify, expert reads that miss VRAM cost about 2 ms per percentage point
 of misses (a missed unit is 1.15 MiB over PCIe), and the dense weights about 31 ms, of which
-roughly half is the memory traffic itself and half the cost of some 1,100 small dispatches.
+roughly half is the memory traffic itself; the rest is in the small kernels (the low-rank
+mixes, the 2,048-row outputs and the router read their weights at 25-75 GB/s where the large
+ones reach 115), not in dispatch overhead.
 
-## 6. Open
+## 6. What was looked at and left
 
-- **Settings not settled.** Half-lives under 300 tokens, more swaps a step and the draft
-  confidence thresholds were being swept when the run was stopped. Draft depth 6 was no
-  better than 4.
-- **Re-measure**: 27K through the server, 126K after the shrink steps were reordered, the
-  coding test, PolyStrata and llama.cpp with fixed prompts.
-- **Dense weights as 8-bit copies.** They are requantised to INT8 at load (about 1.6 GiB of
-  VRAM, read whole every round). Kept in the checkpoint's 3-4 bit form they would free about
-  0.8 GiB for experts; every dense kernel on the writing path would need an EXL3 variant.
-- **Fewer, larger dispatches in the verify path** (about 16 ms a round is scheduling).
-- **The dense attention kernel** (first 2,051 positions only): 16 waves a workgroup holds it
-  to 128 registers with scratch spills; 1.69 TFLOPS.
-- **GEMM micro-tuning**: larger k-steps, fewer barriers; perhaps 10-20% of the GEMM time.
-- **An 8-bit KV cache** would halve the 25 KiB a position and is what 262K would need.
-- **Batched softmax in sparse attention** (one rescale a pool instead of four): about 10% of
-  that kernel, at the price of bit-exactness.
+Measured not to pay:
+
+- **Other settings.** Cache half-life 80 / 150 / 1,000 / 3,000 tokens against 300; 8, 24
+  and 64 swaps a step against 48; draft confidence thresholds stricter (0.55, 0.25, 0.40) and
+  looser (0.30, 0.10, 0.15) than (0.40, 0.15, 0.25); draft depth 6 against 4; chunks of 512
+  and 1,024 against 2,048; passes of 4, 8 and 16 chunks. The defaults are the best of each
+  on the fixed prompts.
+- **Fewer dispatches in the verify path.** A small dispatch with its barrier costs 1.8 us on
+  this driver (`bench_dispatch`), so the 1,100 of a round are 2-4 ms, not the 16 ms first
+  estimated.
+- **Reading the n-gram rows ahead of the verify step.** No change: the 2 ms booked there are
+  the PLE kernels, not the wait for the SSD.
+- **Reordering the dense attention's dot pairs.** 8% slower.
+
+Arithmetic says not worth it:
+
+- **The dense attention kernel** only covers the first 2,051 positions: about 0.2 s of any
+  prompt, 0.06 s of a 1K one.
+- **More GEMM tuning.** The kernels run at 9.3-10.3 TOPS, about 65-70% of what the card's
+  ALUs could do with this instruction mix; the one cheap knob (tile groups) is taken. The
+  rest is a rewrite of the staging for single-digit gains (the Bonsai 2 notes for this card
+  found 3-7% a step).
+
+A trade, not a gain:
+
+- **Dense weights in their 3-4 bit form.** They are requantised to INT8 at load: about 1.7
+  GiB of VRAM. Kept as stored they would free about 0.8 GiB for experts, and VRAM is worth a
+  lot (taking 0.8 GiB from the experts costs 9-11% of writing speed on the fixed prompts;
+  giving 0.8 GiB would return less than that). But the prefill GEMMs would then decode a
+  trellis (the expert GEMM runs about 30% slower per weight than the INT8 one), or keep INT8
+  copies in host memory and pay PCIe for them on every short prompt. Roughly 5-7% of writing
+  for 5-10% of reading, and a new kernel for every dense tensor type.
+- **One softmax rescale a pool in sparse attention**: 9% of that kernel, 2% of a long
+  prefill, at the price of bit-exact results. It is there as `ENGINE_QSA_BATCH_SOFTMAX=1`,
+  off by default.
+
+Redesign, not tuning:
+
+- **An 8-bit KV cache** would halve the 25 KiB a position; it is what 262K needs on 8 GB,
+  and every attention kernel reads the cache. PolyStrata serves 262K today.
+- **Past about 100K** the KV cache takes the layer-major buffers and reading falls to 312
+  tok/s. A smaller store at 512 tokens a chunk would keep it layer by layer (an estimate:
+  350 tok/s).
+- **Expert misses on the CPU** (what PolyStrata does) instead of over PCIe.
 - Vision is untested (`--mmproj none`).
 
 ## 7. Things to know
@@ -173,6 +209,7 @@ roughly half is the memory traffic itself and half the cost of some 1,100 small 
   crashes this driver), `ENGINE_GUEST_CHECK=1` (reads every guest back and compares),
   `ENGINE_RES_DUMP=FILE` (the last token's residual after every layer), `ENGINE_FORCE_SHRINK=n`,
   `ENGINE_SERVE_TIMES=1`, `ENGINE_PLACEMENT_LOG=1`, `ENGINE_VERIFY_UPLOADS=1`,
+  `build/bench_dispatch.exe`,
   `--check-decode --trace FILE`. Card health: `build/vkdiag.exe` prints `download ok equal=1`.
 - Earlier tuning notes for this card: `C:\git\ai\bonsai2-work\HANDOFF.md` (Vulkan) and
   `C:\git\ai\PolyStrata\docs\RADEON_PRO_5500M.md` (HIP).
