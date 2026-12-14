@@ -452,6 +452,57 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   uint64_t pleRingBytes = 9ull * HCD * 4;
   state_ = gpu_.alloc(pleRingOff_ + pleRingBytes, "qwen4 state");
 
+  qwen4_alloc_kv();
+
+  if (mtpEnabled_) {
+    uint32_t C = 2 * c.linKeyHeads * 128 + c.linValueHeads * 128;
+    specState_ = gpu_.alloc(state_.size, "spec state backup");
+    specGdnQkv_ = gpu_.alloc(uint64_t(gdnLayers) * MaxVerify * C * 4, "spec gdn qkv");
+    specGdnAb_ = gpu_.alloc(uint64_t(gdnLayers) * MaxVerify * 2 * c.linValueHeads * 4, "spec gdn ab");
+    specHiddens_ = gpu_.alloc(uint64_t(MaxVerify) * HCD * 4, "spec hiddens");
+    specPleNorm_ = gpu_.alloc(uint64_t(MaxVerify) * HCD * 4, "spec ple norm");
+  }
+
+  uint64_t logitsRegion = uint64_t(mtpEnabled_ ? MaxVerify : 1u) * c.vocab * 4;
+  ioLogitsOff_ = uint64_t(HCD) * 4 + 256;
+  ioEmbedOff_ = (ioLogitsOff_ + logitsRegion + uint64_t(c.layers) * H * 4 + 4095) & ~uint64_t(4095);
+  // Reserve 3 * chunk * H * 4 at ioEmbedOff_: [0..chunk) = token embeddings,
+  // [chunk..3*chunk) = double-buffered async PLE staging slots.
+  io_ = gpu_.alloc_host(ioEmbedOff_ + 3ull * opt_.chunk * H * 4, "qwen4 io");
+  qwen4_alloc_batch();
+
+  if (!hasCoop) {
+    // Pre-commit the initial sparse KV/QSA slabs while VRAM is still free, then
+    // upload weights (hot tensors first) so batch_/kv_/state_ stay resident.
+    ensure_kv(std::min<uint32_t>(opt_.capacity, 4096u));
+    qwen4_upload_weights();
+    if (!opt_.mmproj.empty())
+      vision_ = std::make_unique<VisionModel>(gpu_, opt_.mmproj, spv, opt_.verbose);
+  }
+
+  if (!ck_.is_exl3()) {
+    auto emb = ck_.weight("text.token_embedding");
+    embed_ = ck_.tensor(emb.core).data;
+    embedScaleOut_ = ck_.bf16_vector(emb.outputScale);
+    embedScaleIn_ = ck_.bf16_vector(emb.inputScale);
+  }
+  qwen4_reset();
+
+  if (gpu_.verified_uploads())
+    std::fprintf(stderr, "uploads: %llu read back, %llu lost\n", (unsigned long long)gpu_.verified_uploads(),
+                 (unsigned long long)gpu_.lost_uploads());
+  if (opt_.verbose)
+    std::fprintf(stderr,
+                 "qwen4: %u layers (%u GDN + %u QSA%s), resident %.2f GiB, state %.1f MiB, kv %.1f MiB (%u pos%s)\n",
+                 c.layers, gdnLayers, attnLayers, mtpEnabled_ ? " + MTP" : "",
+                 gpu_.allocated() / 1073741824.0, state_.size / 1048576.0,
+                 (uint64_t(qsaLayers_) * c.kvHeads * opt_.capacity * 256 * 2 * 2 + qsaRawK_.size + qsaPooledK_.size) / 1048576.0, opt_.capacity,
+                 kv_sparse() ? (kvLayer_.empty() ? ", sparse paged" : ", sparse paged, one buffer a layer") : "");
+}
+
+// The attention KV cache and the indexer's key buffers (sparse where supported).
+void Model::qwen4_alloc_kv() {
+  const auto &c = ck_.config();
   // Attention KV cache (sparse virtual paged when supported)
   uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * 256 * 2 * 2;
   uint64_t kvTotalBytes = uint64_t(qsaLayers_) * kvBytes;
@@ -512,51 +563,21 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
     qsaPooledK_ = gpu_.alloc(poolTotal, "qsa pooledK");
     qsaCommitted_ = opt_.capacity;
   }
+}
 
-  if (mtpEnabled_) {
-    uint32_t C = 2 * c.linKeyHeads * 128 + c.linValueHeads * 128;
-    specState_ = gpu_.alloc(state_.size, "spec state backup");
-    specGdnQkv_ = gpu_.alloc(uint64_t(gdnLayers) * MaxVerify * C * 4, "spec gdn qkv");
-    specGdnAb_ = gpu_.alloc(uint64_t(gdnLayers) * MaxVerify * 2 * c.linValueHeads * 4, "spec gdn ab");
-    specHiddens_ = gpu_.alloc(uint64_t(MaxVerify) * HCD * 4, "spec hiddens");
-    specPleNorm_ = gpu_.alloc(uint64_t(MaxVerify) * HCD * 4, "spec ple norm");
-  }
-
-  uint64_t logitsRegion = uint64_t(mtpEnabled_ ? MaxVerify : 1u) * c.vocab * 4;
-  ioLogitsOff_ = uint64_t(HCD) * 4 + 256;
-  ioEmbedOff_ = (ioLogitsOff_ + logitsRegion + uint64_t(c.layers) * H * 4 + 4095) & ~uint64_t(4095);
-  // Reserve 3 * chunk * H * 4 at ioEmbedOff_: [0..chunk) = token embeddings,
-  // [chunk..3*chunk) = double-buffered async PLE staging slots.
-  io_ = gpu_.alloc_host(ioEmbedOff_ + 3ull * opt_.chunk * H * 4, "qwen4 io");
-  qwen4_alloc_batch();
-
-  if (!hasCoop) {
-    // Pre-commit the initial sparse KV/QSA slabs while VRAM is still free, then
-    // upload weights (hot tensors first) so batch_/kv_/state_ stay resident.
-    ensure_kv(std::min<uint32_t>(opt_.capacity, 4096u));
-    qwen4_upload_weights();
-    if (!opt_.mmproj.empty())
-      vision_ = std::make_unique<VisionModel>(gpu_, opt_.mmproj, spv, opt_.verbose);
-  }
-
-  if (!ck_.is_exl3()) {
-    auto emb = ck_.weight("text.token_embedding");
-    embed_ = ck_.tensor(emb.core).data;
-    embedScaleOut_ = ck_.bf16_vector(emb.outputScale);
-    embedScaleIn_ = ck_.bf16_vector(emb.inputScale);
-  }
-  qwen4_reset();
-
-  if (gpu_.verified_uploads())
-    std::fprintf(stderr, "uploads: %llu read back, %llu lost\n", (unsigned long long)gpu_.verified_uploads(),
-                 (unsigned long long)gpu_.lost_uploads());
-  if (opt_.verbose)
-    std::fprintf(stderr,
-                 "qwen4: %u layers (%u GDN + %u QSA%s), resident %.2f GiB, state %.1f MiB, kv %.1f MiB (%u pos%s)\n",
-                 c.layers, gdnLayers, attnLayers, mtpEnabled_ ? " + MTP" : "",
-                 gpu_.allocated() / 1073741824.0, state_.size / 1048576.0,
-                 (kvTotalBytes + qsaRawK_.size + qsaPooledK_.size) / 1048576.0, opt_.capacity,
-                 kv_sparse() ? (kvLayer_.empty() ? ", sparse paged" : ", sparse paged, one buffer a layer") : "");
+// After a long context: give the KV cache's pages back (a reset zero-filled
+// and kept them, so one long conversation held its VRAM until the engine was
+// restarted). The buffers are made again and start at 4,096 positions.
+void Model::qwen4_trim_kv() {
+  if (!kv_sparse() || !qsaRawK_.sparse || kvCommitted_ <= 16384u)
+    return;
+  gpu_.free(kv_);
+  for (auto &b : kvLayer_) gpu_.free(b);
+  kvLayer_.clear();
+  gpu_.free(qsaRawK_);
+  gpu_.free(qsaPooledK_);
+  qwen4_alloc_kv();
+  ensure_kv(std::min<uint32_t>(opt_.capacity, 4096u));
 }
 
 void Model::qwen4_upload_weights() {
@@ -797,6 +818,59 @@ void Model::qwen4_upload_weights() {
 // the experts are placed one (layer, expert) unit at a time: the most used
 // units, by --expert-profile, fill what VRAM is left, the rest goes to host
 // memory, and the kernels find each expert through a table of addresses.
+// The layer-major prefill's VRAM: the per-chunk store and the expert stage.
+// A store slot's layout for the current chunk size.
+void Model::qwen4_prefill_slot_geometry() {
+  const auto &c = ck_.config();
+  const uint64_t B = opt_.chunk, Hd = c.hidden, HCD = uint64_t(c.hcCount) * Hd;
+  const uint64_t sizes[6] = {B * HCD * 4, B * HCD * 2, std::max<uint64_t>(4 * B * Rec4k, B * Rec8k),
+                             B * c.hcCount * 4, B * Hd * 4, B * Hd * 4};
+  uint64_t at = 0;
+  for (int k = 0; k < 6; ++k) {
+    prefillSlotOff_[k] = at;
+    at += (sizes[k] + 255) & ~uint64_t(255);
+  }
+  prefillSlotBytes_ = at;
+  if (prefillStore_.buffer) { // the store stays; a smaller chunk gets more slots out of it
+    prefillSlots_ = uint32_t(prefillStore_.size / prefillSlotBytes_);
+    if (prefillSlots_ < 2) prefillSlots_ = 0;
+    if (pleTable_ && prefillSlots_ && prefillPleHost_.size < uint64_t(prefillSlots_) * B * Hd * 4) {
+      gpu_.free(prefillPleHost_);
+      prefillPleHost_ = gpu_.alloc_host(uint64_t(prefillSlots_) * B * Hd * 4, "prefill n-gram rows");
+    }
+  }
+}
+
+bool Model::qwen4_alloc_prefill_store(uint32_t slots) {
+  const auto &c = ck_.config();
+  const uint64_t B = opt_.chunk, Hd = c.hidden, X = c.experts;
+  qwen4_prefill_slot_geometry();
+  while (slots >= 2 && uint64_t(slots) * prefillSlotBytes_ > gpu_.info().maxBufferBytes)
+    --slots;
+  prefillSlots_ = 0;
+  expertStage_ = gpu_.alloc_local(expertStageBytes_, "expert stage (VRAM)", vramReserve_);
+  if (expertStage_.buffer)
+    prefillStore_ = gpu_.alloc_local(uint64_t(slots) * prefillSlotBytes_, "prefill store (VRAM)", vramReserve_);
+  if (!(expertStage_.buffer && prefillStore_.buffer)) {
+    if (expertStage_.buffer) gpu_.free(expertStage_);
+    expertStage_ = {};
+    prefillStore_ = {};
+    return false;
+  }
+  prefillSlots_ = slots;
+  const uint64_t tblBytes = uint64_t(expertUnit_.size() ? expertUnit_.size() : size_t(X)) * 3 * 8 * 2;
+  if (!expertStageTbl_.buffer && !expertUnit_.empty())
+    expertStageTbl_ = gpu_.alloc_host(tblBytes, "expert table (staged rows)");
+  if (pleTable_ && prefillPleHost_.size < uint64_t(slots) * B * Hd * 4) {
+    gpu_.free(prefillPleHost_);
+    prefillPleHost_ = gpu_.alloc_host(uint64_t(slots) * B * Hd * 4, "prefill n-gram rows");
+  }
+  if (std::getenv("ENGINE_PLACEMENT_LOG"))
+    std::fprintf(stderr, "  layer-major prefill: %u chunks a pass, store %.0f MiB, expert stage %.0f MiB\n",
+                 slots, double(slots) * prefillSlotBytes_ / 1048576.0, expertStageBytes_ / 1048576.0);
+  return true;
+}
+
 void Model::qwen4_place_experts() {
   const auto &m = ck_;
   const auto &c = m.config();
@@ -870,42 +944,21 @@ void Model::qwen4_place_experts() {
   // Layer-major prefill: ENGINE_PREFILL_SLOTS chunks a pass (0 turns it off).
   // Host-memory experts cross the bus once per pass instead of once per chunk.
   {
-    uint32_t slots = gpu_.info().discrete ? 8u : 0u;
+    // By default a pass is 8,192 tokens: 4 chunks of 2,048 or 8 of 1,024.
+    uint32_t slots = gpu_.info().discrete ? std::max(2u, 8192u / std::max(1u, opt_.chunk)) : 0u;
     if (const char *e = std::getenv("ENGINE_PREFILL_SLOTS"); e && e[0])
       slots = uint32_t(std::strtoul(e, nullptr, 10));
-    if (slots >= 2 && c.pleLayers.size() <= 1) {
-      std::vector<uint64_t> layerBytes(nLayers, 0);
-      for (const Unit &u : units)
-        layerBytes[u.layer] += u.bytes;
-      const uint64_t stageBytes = *std::max_element(layerBytes.begin(), layerBytes.end());
-      const uint64_t B = opt_.chunk, Hd = c.hidden, HCD = uint64_t(c.hcCount) * Hd;
-      const uint64_t sizes[6] = {B * HCD * 4, B * HCD * 2, std::max<uint64_t>(4 * B * Rec4k, B * Rec8k),
-                                 B * c.hcCount * 4, B * Hd * 4, B * Hd * 4};
-      uint64_t at = 0;
-      for (int k = 0; k < 6; ++k) {
-        prefillSlotOff_[k] = at;
-        at += (sizes[k] + 255) & ~uint64_t(255);
-      }
-      prefillSlotBytes_ = at;
-      while (slots >= 2 && uint64_t(slots) * prefillSlotBytes_ > gpu_.info().maxBufferBytes)
-        --slots;
-      expertStage_ = gpu_.alloc_local(stageBytes, "expert stage (VRAM)", reserve);
-      if (expertStage_.buffer)
-        prefillStore_ = gpu_.alloc_local(uint64_t(slots) * prefillSlotBytes_, "prefill store (VRAM)", reserve);
-      if (expertStage_.buffer && prefillStore_.buffer) {
-        prefillSlots_ = slots;
-        expertStageTbl_ = gpu_.alloc_host(uint64_t(nLayers) * 3 * X * 8 * 2, "expert table (staged rows)");
-        if (pleTable_)
-          prefillPleHost_ = gpu_.alloc_host(uint64_t(slots) * B * Hd * 4, "prefill n-gram rows");
-        if (std::getenv("ENGINE_PLACEMENT_LOG"))
-          std::fprintf(stderr, "  layer-major prefill: %u chunks a pass, store %.0f MiB, expert stage %.0f MiB\n",
-                       slots, double(slots) * prefillSlotBytes_ / 1048576.0, stageBytes / 1048576.0);
-      } else {
-        if (expertStage_.buffer) gpu_.free(expertStage_);
-        expertStage_ = {};
-        prefillStore_ = {};
-      }
+    std::vector<uint64_t> layerBytes(nLayers, 0);
+    for (const Unit &u : units) {
+      layerBytes[u.layer] += u.bytes;
+      expertUnitMax_ = std::max(expertUnitMax_, u.bytes);
     }
+    expertStageBytes_ = *std::max_element(layerBytes.begin(), layerBytes.end());
+    vramReserve_ = reserve;
+    chunkWanted_ = opt_.chunk;
+    slotsWanted_ = (slots >= 2 && c.pleLayers.size() <= 1) ? slots : 0u;
+    if (slotsWanted_)
+      qwen4_alloc_prefill_store(slotsWanted_);
   }
   uint64_t budget = gpu_.device_local_free();
   budget = budget > reserve ? budget - reserve : 0;
@@ -979,6 +1032,8 @@ void Model::qwen4_place_experts() {
     expertHost_.push_back(h);
     next = end;
   }
+  if (prefillStore_.buffer && !expertStageTbl_.buffer)
+    expertStageTbl_ = gpu_.alloc_host(tbl.size() * 8 * 2, "expert table (staged rows)");
   expertTbl_ = gpu_.alloc(tbl.size() * 8, "expert table");
   gpu_.upload(expertTbl_, 0, tbl.data(), tbl.size() * 8);
   // The run-time cache (ENGINE_EXPERT_CACHE=0 keeps the placement fixed).
@@ -1008,20 +1063,14 @@ void Model::qwen4_place_experts() {
   }
   if (expertTblStage_.buffer && prefillStore_.buffer && !(std::getenv("ENGINE_EXPERT_GUESTS") &&
                                                            std::getenv("ENGINE_EXPERT_GUESTS")[0] == '0')) {
-    uint64_t unitMax = 0;
-    for (const Unit &u : units)
-      unitMax = std::max(unitMax, u.bytes);
     for (const vk::Buffer *b : {&expertStage_, &prefillStore_})
-      for (uint64_t at = 0; at + unitMax <= b->size; at += unitMax)
-        expertGuest_.push_back({*b, at, -1, false, false, 0u});
+      qwen4_guest_slots_add(*b, 0, b->size, false, 0, 0, -1);
     const size_t nStore = expertGuest_.size();
     // The scratch tails: from 64 token rows in (verify uses MaxVerify = 8).
     if (!(std::getenv("ENGINE_EXPERT_GUESTS") && std::getenv("ENGINE_EXPERT_GUESTS")[0] == '1'))
-      for (const BatchLend &r : batchLend_) {
-        uint64_t at = (r.off + 64 * r.rowBytes + 63) & ~uint64_t(63);
-        for (; at + unitMax <= r.off + r.bytes; at += unitMax)
-          expertGuest_.push_back({batch_, at, -1, false, true, uint32_t((at - r.off) / r.rowBytes)});
-      }
+      for (const BatchLend &r : batchLend_)
+        qwen4_guest_slots_add(batch_, r.off + 64 * r.rowBytes, r.off + r.bytes, true, r.off, r.rowBytes, -1);
+    const uint64_t unitMax = expertUnitMax_;
     qwen4_guests_fill();
     if (std::getenv("ENGINE_PLACEMENT_LOG"))
       std::fprintf(stderr, "  expert guests: %zu in the prefill store and stage, %zu in the scratch tails (%.0f MiB)\n",
@@ -1029,7 +1078,9 @@ void Model::qwen4_place_experts() {
   }
   // From here on VRAM keeps `reserve` free: other buffers go to host memory,
   // and a KV commit that needs VRAM takes it back from the least used experts.
-  gpu_.set_local_reserve(reserve, [this](uint64_t) { return qwen4_demote_experts(); });
+  gpu_.set_local_reserve(reserve, [this](uint64_t) {
+    return qwen4_guest_arena_free_one() || qwen4_demote_experts() || qwen4_shrink_prefill();
+  });
   if (opt_.verbose) {
     std::fprintf(stderr, "experts: %zu of %zu in VRAM (%.2f of %.2f GiB), the rest in host memory",
                  inVram, units.size(), vramBytes / 1073741824.0, allBytes / 1073741824.0);
@@ -1077,11 +1128,151 @@ bool Model::qwen4_demote_experts() {
 // Copy a unit from its host arena into a guest slot (recorded) and return the slot's addresses.
 static inline uint64_t pad64(uint64_t b) { return (b + 63) & ~uint64_t(63); }
 
+// Guest slots of expertUnitMax_ bytes in [from, to) of a VRAM buffer. Entries
+// whose memory went away are reused.
+void Model::qwen4_guest_slots_add(const vk::Buffer &b, uint64_t from, uint64_t to, bool inBatch,
+                                  uint64_t regionOff, uint64_t rowBytes, int32_t arena) {
+  if (!expertUnitMax_)
+    return;
+  size_t reuse = 0;
+  for (uint64_t at = (from + 63) & ~uint64_t(63); at + expertUnitMax_ <= to; at += expertUnitMax_) {
+    GuestSlot g{b, at, -1, false, inBatch, rowBytes ? uint32_t((at - regionOff) / rowBytes) : 0u, arena, false};
+    while (reuse < expertGuest_.size() && !expertGuest_[reuse].dead) ++reuse;
+    if (reuse < expertGuest_.size()) expertGuest_[reuse] = g;
+    else expertGuest_.push_back(g);
+  }
+}
+
+// The memory under these slots is going away: rows back to host memory, units released.
+size_t Model::qwen4_guests_drop(bool store, bool batch, int32_t arena) {
+  const uint32_t X = ck_.config().experts;
+  uint64_t *tbl = expertGuest_.empty() ? nullptr : static_cast<uint64_t *>(expertTblStage_.map);
+  size_t n = 0, rows = 0;
+  for (GuestSlot &g : expertGuest_) {
+    if (g.dead)
+      continue;
+    const bool hit = g.arena >= 0 ? (g.arena == arena) : (g.inBatch ? batch : store);
+    if (!hit)
+      continue;
+    if (g.unit >= 0) {
+      const size_t u = size_t(g.unit);
+      ExpertUnit &eu = expertUnit_[u];
+      if (g.live)
+        for (uint32_t t = 0; t < 3; ++t) {
+          const size_t row = (u / X * 3 + t) * X + u % X;
+          tbl[row] = expertTblHost_[row] = expertHost_[eu.arena].address + eu.off[t];
+          ++rows;
+        }
+      eu.guest = -1;
+    }
+    g.unit = -1;
+    g.live = false;
+    g.dead = true;
+    ++n;
+  }
+  if (rows)
+    gpu_.upload(expertTbl_, 0, expertTblHost_.data(), expertTblHost_.size() * 8);
+  return n;
+}
+
+bool Model::qwen4_guest_arena_free_one() {
+  if (guestArena_.empty())
+    return false;
+  const int32_t idx = int32_t(guestArena_.size() - 1);
+  qwen4_guests_drop(false, false, idx);
+  gpu_.free(guestArena_.back());
+  guestArena_.pop_back();
+  return true;
+}
+
+// Guest arenas of 128 MiB into whatever VRAM is free beyond the reserve.
+void Model::qwen4_guest_arenas_grow() {
+  if (!expertUnitMax_ || !expertTblStage_.buffer || expertHost_.empty())
+    return;
+  const uint64_t arenaBytes = 128ull << 20;
+  size_t added = 0;
+  while (guestArena_.size() < 64 && gpu_.device_local_free() >= vramReserve_ + arenaBytes + (64ull << 20)) {
+    vk::Buffer b = gpu_.alloc_local(arenaBytes, "expert guests (VRAM)", vramReserve_);
+    if (!b.buffer)
+      break;
+    guestArena_.push_back(b);
+    qwen4_guest_slots_add(b, 0, b.size, false, 0, 0, int32_t(guestArena_.size() - 1));
+    ++added;
+  }
+  if (added && opt_.verbose)
+    std::fprintf(stderr, "experts: %zu guest arenas in free VRAM (%zu in all)\n", added, guestArena_.size());
+}
+
+// The KV cache needs VRAM and no expert arena is left to give: first the
+// layer-major store and stage go (prefill falls back to chunk by chunk), then
+// the scratch is made again for half the chunk, down to 512 tokens.
+bool Model::qwen4_shrink_prefill() {
+  if (!expertTblStage_.buffer)
+    return false;
+  auto halve = [&]() {
+    qwen4_guests_drop(false, true, -2);
+    gpu_.free(batch_);
+    opt_.chunk = std::max(512u, opt_.chunk / 2u);
+    qwen4_alloc_batch();
+    qwen4_prefill_slot_geometry();
+    for (const BatchLend &r : batchLend_)
+      qwen4_guest_slots_add(batch_, r.off + 64 * r.rowBytes, r.off + r.bytes, true, r.off, r.rowBytes, -1);
+    if (opt_.verbose)
+      std::fprintf(stderr, "prefill: chunk down to %u tokens to make room for the KV cache\n", opt_.chunk);
+  };
+  if (opt_.chunk > 1024u && batch_.buffer) { // first the scratch down to 1,024 tokens a chunk
+    halve();
+    return true;
+  }
+  if (prefillStore_.buffer || expertStage_.buffer) { // then the layer-major store and stage
+    qwen4_guests_drop(true, false, -2);
+    gpu_.free(prefillStore_);
+    gpu_.free(expertStage_);
+    prefillSlots_ = 0;
+    if (opt_.verbose)
+      std::fprintf(stderr, "prefill: gave the layer-major store and stage to the KV cache\n");
+    return true;
+  }
+  if (opt_.chunk > 512u && batch_.buffer) {
+    halve();
+    return true;
+  }
+  return false;
+}
+
+// After the KV cache gave VRAM back: the chunk and the layer-major buffers as configured.
+void Model::qwen4_restore_prefill() {
+  if (!expertTblStage_.buffer || !chunkWanted_)
+    return;
+  if (opt_.chunk < chunkWanted_) {
+    const uint64_t perToken = batch_.size / std::max<uint32_t>(1u, opt_.chunk);
+    const uint64_t extra = perToken * (chunkWanted_ - opt_.chunk);
+    if (gpu_.device_local_free() >= vramReserve_ + extra + (64ull << 20)) {
+      qwen4_guests_drop(false, true, -2);
+      gpu_.free(batch_);
+      opt_.chunk = chunkWanted_;
+      qwen4_alloc_batch();
+      qwen4_prefill_slot_geometry();
+      for (const BatchLend &r : batchLend_)
+        qwen4_guest_slots_add(batch_, r.off + 64 * r.rowBytes, r.off + r.bytes, true, r.off, r.rowBytes, -1);
+      if (opt_.verbose)
+        std::fprintf(stderr, "prefill: chunk back to %u tokens\n", opt_.chunk);
+    }
+  }
+  if (slotsWanted_ && !prefillStore_.buffer && opt_.chunk == chunkWanted_ && qwen4_alloc_prefill_store(slotsWanted_)) {
+    for (const vk::Buffer *b : {&expertStage_, &prefillStore_})
+      qwen4_guest_slots_add(*b, 0, b->size, false, 0, 0, -1);
+    if (opt_.verbose)
+      std::fprintf(stderr, "prefill: layer-major store and stage are back\n");
+  }
+}
+
 // Fill the guest slots: slots that keep a unit get it copied back, empty ones
 // take the most used units that are not in VRAM. Then the table points there.
 void Model::qwen4_guests_fill() {
   size_t idle = 0, empty = 0;
   for (const GuestSlot &g : expertGuest_) {
+    if (g.dead) continue;
     idle += !g.live;
     empty += g.unit < 0;
   }
@@ -1103,7 +1294,7 @@ void Model::qwen4_guests_fill() {
   gpu_.begin();
   for (size_t s = 0; s < expertGuest_.size(); ++s) {
     GuestSlot &g = expertGuest_[s];
-    if (g.live)
+    if (g.live || g.dead)
       continue;
     if (g.unit < 0) {
       if (next >= cand.size())
@@ -1254,7 +1445,7 @@ void Model::qwen4_expert_cache_tick() {
     h0 = expertHits_;
     m0 = expertMisses_;
   }
-  if (wanted.empty() || expertVram_.empty())
+  if (wanted.empty())
     return;
   std::sort(wanted.begin(), wanted.end());
   wanted.erase(std::unique(wanted.begin(), wanted.end()), wanted.end());
@@ -1278,6 +1469,8 @@ void Model::qwen4_expert_cache_tick() {
     if (expert_served(expertUnit_[u]))
       victims.push_back(uint32_t(u));
   maxSwaps = std::min(maxSwaps, victims.size());
+  if (!maxSwaps)
+    return;
   std::partial_sort(victims.begin(), victims.begin() + long(maxSwaps), victims.end(),
                     [&](uint32_t a, uint32_t b) { return expertHeat_[a] < expertHeat_[b]; });
   uint64_t *tbl = static_cast<uint64_t *>(expertTblStage_.map);
@@ -1403,8 +1596,13 @@ void Model::qwen4_alloc_batch() {
   region("qsa_sel", uint64_t(QsaMaxBatch) * QsaTopPools * 4);
   region("qsa_union", uint64_t(QsaMaxBatch / 16u) * QsaMaxUnion * 8);
   region("qsa_union_cnt", uint64_t(QsaMaxBatch / 16u) * 4);
-  const uint64_t partVerify = uint64_t(MaxVerify) * c.heads * maxChunks * 258 * 4;
-  const uint64_t partFa = uint64_t(32u) * c.heads * ((opt_.capacity + 255u) / 256u) * 258 * 4;
+  // Dense attention only covers the first 2,051 positions here (sparse after),
+  // so neither use grows with the capacity: verify has at most 17 chunks of
+  // 128 keys, and fa_splits() never asks for more than the 32,768-position
+  // size (it splits chunks under 384 tokens, 6 ways at most). Sized by
+  // capacity this region was 270 MiB of VRAM at 131,072 positions.
+  const uint64_t partVerify = uint64_t(MaxVerify) * c.heads * std::min<uint32_t>(maxChunks, 32u) * 258 * 4;
+  const uint64_t partFa = uint64_t(32u) * c.heads * std::min<uint32_t>((opt_.capacity + 255u) / 256u, 128u) * 258 * 4;
   region("part", std::max(partVerify, partFa));
   region("attn_o", B * c.heads * 256 * 4);
   region("tmp", B * H * 4);
@@ -1465,6 +1663,12 @@ void Model::qwen4_ensure_qsa(uint32_t needPositions) {
 
 void Model::qwen4_reset() {
   pos_ = 0;
+  if (kvCommitted_ > 16384u && expertTblStage_.buffer) { // a long context ends: its VRAM goes back to the experts
+    qwen4_trim_kv();
+    qwen4_restore_prefill();
+    qwen4_guest_arenas_grow();
+    qwen4_guests_fill();
+  }
   mropeActive_ = false;
   ropeDelta_ = 0;
   ropeCoords_.clear();
@@ -3132,6 +3336,8 @@ void Model::qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<Im
   const uint32_t H = c.hidden, HC = c.hcCount, HCD = HC * H;
   if (pos_ + ids.size() > opt_.capacity) throw sq::Error("context capacity exhausted");
   ensure_kv(pos_ + uint32_t(ids.size()));
+  if (const char *fs = std::getenv("ENGINE_FORCE_SHRINK"); fs && pos_ == 0) // test hook: as if the KV cache had asked
+    for (int i = 0; i < std::atoi(fs); ++i) qwen4_shrink_prefill();
 
   const uint32_t nAll = uint32_t(ids.size());
   const bool hasImages = images && !images->empty();

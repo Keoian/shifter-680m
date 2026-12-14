@@ -508,7 +508,9 @@ uint32_t Model::fa_splits(uint32_t Tn, uint32_t pos0, uint32_t &kbPer) const {
   const uint32_t nkb = (pos0 + Tn - 1) / 64 + 1;
   if (base >= target)
     return 1;
-  const uint64_t partFloats = uint64_t(AttnGroup) * c.heads * ((opt_.capacity + 255) / 256) * 258;
+  uint32_t partBlocks = (opt_.capacity + 255) / 256;
+  if (isQwen4_) partBlocks = std::min(partBlocks, 128u); // as qwen4_alloc_batch() sizes the region
+  const uint64_t partFloats = uint64_t(AttnGroup) * c.heads * partBlocks * 258;
   uint32_t s = std::min<uint64_t>({(target + base - 1) / base, nkb / 8,
                                    partFloats / (uint64_t(Tn) * c.heads * 258)});
   if (s < 2)

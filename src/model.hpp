@@ -300,7 +300,28 @@ private:
     bool live = false;      // the unit's table rows point here
     bool inBatch = false;   // in the tail of a prefill scratch region (else: prefill store or stage)
     uint32_t row0 = 0;      // inBatch: the first token row of the region the slot overlaps
+    int32_t arena = -1;     // index into guestArena_: VRAM that nothing else wants at the moment
+    bool dead = false;      // its memory is gone; the entry waits to be reused
   };
+  // VRAM follows the context: when the KV cache needs room it takes, in order,
+  // the guest arenas (no copy), the experts' own arenas (copied to host
+  // memory), then the prefill store and stage and half the scratch at a time
+  // (qwen4_shrink_prefill). A reset of a long context frees the KV again,
+  // restores the prefill buffers and grows guest arenas into what is left.
+  std::vector<vk::Buffer> guestArena_;
+  uint64_t expertUnitMax_ = 0, vramReserve_ = 0;
+  uint32_t chunkWanted_ = 0, slotsWanted_ = 0;
+  void qwen4_guest_slots_add(const vk::Buffer &b, uint64_t from, uint64_t to, bool inBatch,
+                             uint64_t regionOff, uint64_t rowBytes, int32_t arena);
+  size_t qwen4_guests_drop(bool store, bool batch, int32_t arena);
+  bool qwen4_guest_arena_free_one();
+  void qwen4_guest_arenas_grow();
+  bool qwen4_shrink_prefill();
+  void qwen4_restore_prefill();
+  bool qwen4_alloc_prefill_store(uint32_t slots);
+  void qwen4_prefill_slot_geometry();
+  void qwen4_alloc_kv();
+  void qwen4_trim_kv();
   std::vector<GuestSlot> expertGuest_;
   struct BatchLend { uint64_t off, bytes, rowBytes; };
   std::vector<BatchLend> batchLend_; // scratch regions indexed by token row, whose tails can hold guests
@@ -327,6 +348,7 @@ private:
   vk::Buffer prefillStore_;            // VRAM: per chunk, the regions that live from layer to layer
   vk::Buffer prefillPleHost_;          // host: n-gram rows of all the chunks
   uint32_t prefillSlots_ = 0;
+  uint64_t expertStageBytes_ = 0;
   uint64_t prefillSlotBytes_ = 0;
   uint64_t prefillSlotOff_[6] = {};    // res, xn, recd, hc_inj, ple_emb, mtp_emb
   uint64_t expertSwaps_ = 0, expertHits_ = 0, expertMisses_ = 0, expertTicks_ = 0;
