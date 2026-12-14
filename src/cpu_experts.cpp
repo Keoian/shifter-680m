@@ -15,53 +15,68 @@ namespace cpux {
 // A tile (16 inputs x 16 columns, 24 words) read as big-endian words is a cyclic
 // bit stream in which lane l's eight 16-bit codes, 3 bits apart, end at byte
 // 3 l + 3: a byte shuffle fetches them for eight lanes at once. A code's weight
-// is the byte sum of code * 0x83DCD12D, less 512.
+// is the byte sum of code * 0x83DCD12D, less 512; the 512 is taken off at the
+// end, times the sum of the activations, instead of from every weight.
+// Two tile rows (kt, kt + 4) go into one update of the output.
 void sums(const uint32_t *w, const int8_t *const *act, uint32_t nTok, uint32_t K, uint32_t N, uint32_t phase, uint32_t n0,
           uint32_t n1, int32_t *const *out) {
-  const __m256i lo8 = _mm256_set1_epi16(0xFF), cl = _mm256_set1_epi16(int16_t(0xD12D)), ch = _mm256_set1_epi16(int16_t(0x83DC)),
-                mid = _mm256_set1_epi16(512), order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+  const __m256i one = _mm256_set1_epi8(1), cl = _mm256_set1_epi16(int16_t(0xD12D)), ch = _mm256_set1_epi16(int16_t(0x83DC)),
+                order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
   const __m256i swap = _mm256_broadcastsi128_si256(_mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12));
   const __m256i pickA = _mm256_broadcastsi128_si256(_mm_setr_epi8(4, 3, 2, 1, 7, 6, 5, 4, 10, 9, 8, 7, 13, 12, 11, 10));
   const __m256i pickB = _mm256_broadcastsi128_si256(_mm_setr_epi8(3, 2, 1, 0, 6, 5, 4, 3, 9, 8, 7, 6, 12, 11, 10, 9));
-  for (uint32_t t = 0; t < nTok; ++t)
-    std::memset(out[t] + n0, 0, (n1 - n0) * 4);
-  for (uint32_t kt = phase; kt < K / 16; kt += 4) {
-    __m256i a[MaxTok][2];
-    for (uint32_t t = 0; t < nTok; ++t) { // inputs (0,1 2,3 4,5 6,7) twice, then (8,9 ..) twice, as 16-bit pairs
-      const __m256i x = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i *>(act[t] + kt * 16)));
-      a[t][0] = _mm256_permute2x128_si256(x, x, 0x00);
-      a[t][1] = _mm256_permute2x128_si256(x, x, 0x11);
-    }
+  const size_t rowWords = size_t(N / 16) * 24;
+  int32_t bias[MaxTok];
+  for (uint32_t t = 0; t < nTok; ++t) {
+    int32_t sum = 0;
+    for (uint32_t kt = phase; kt < K / 16; kt += 4)
+      for (uint32_t k = 0; k < 16; ++k)
+        sum += act[t][kt * 16 + k];
+    bias[t] = -512 * sum;
+    std::fill(out[t] + n0, out[t] + n1, bias[t]);
+  }
+  for (uint32_t kt = phase; kt < K / 16; kt += 8) { // K / 64 rows a phase, an even number
+    __m256i a[2][MaxTok][2];
+    for (uint32_t u = 0; u < 2; ++u)
+      for (uint32_t t = 0; t < nTok; ++t) { // inputs 0..7 twice, then 8..15 twice
+        const __m256i x = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i *>(act[t] + (kt + u * 4) * 16)));
+        a[u][t][0] = _mm256_permute2x128_si256(x, x, 0x00);
+        a[u][t][1] = _mm256_permute2x128_si256(x, x, 0x11);
+      }
     for (uint32_t nt = n0 / 16; nt < n1 / 16; ++nt) {
-      const uint8_t *tile = reinterpret_cast<const uint8_t *>(w + (size_t(kt) * (N / 16) + nt) * 24);
-      alignas(32) uint8_t buf[32 + 96 + 32];
-      uint8_t *b = buf + 32;
-      for (int i = 0; i < 3; ++i)
-        _mm256_store_si256(reinterpret_cast<__m256i *>(b + i * 32),
-                           _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(tile + i * 32)), swap));
-      b[-2] = tile[94 ^ 3];
-      b[-1] = tile[95 ^ 3];
       __m256i s[MaxTok][2][4];
-      for (int g = 0; g < 4; ++g) {
-        const __m256i r = _mm256_inserti128_si256(
-            _mm256_castsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i *>(b + g * 24 - 2))),
-            _mm_loadu_si128(reinterpret_cast<const __m128i *>(b + g * 24 + 10)), 1);
-        const __m256i A = _mm256_shuffle_epi8(r, pickA), B = _mm256_shuffle_epi8(r, pickB);
-        const __m256i c[4] = {_mm256_blend_epi16(_mm256_srli_epi32(B, 13), _mm256_slli_epi32(B, 6), 0xAA),
-                              _mm256_blend_epi16(_mm256_srli_epi32(B, 7), _mm256_slli_epi32(B, 12), 0xAA),
-                              _mm256_blend_epi16(_mm256_srli_epi32(A, 9), _mm256_slli_epi32(A, 10), 0xAA),
-                              _mm256_blend_epi16(_mm256_srli_epi32(A, 3), _mm256_slli_epi32(A, 16), 0xAA)};
-        __m256i v[4];
-        for (int q = 0; q < 4; ++q) {
-          const __m256i hl = _mm256_mullo_epi16(c[q], cl);
-          const __m256i hh = _mm256_add_epi16(_mm256_mulhi_epu16(c[q], cl), _mm256_mullo_epi16(c[q], ch));
-          v[q] = _mm256_sub_epi16(_mm256_add_epi16(_mm256_add_epi16(_mm256_and_si256(hl, lo8), _mm256_srli_epi16(hl, 8)),
-                                                   _mm256_add_epi16(_mm256_and_si256(hh, lo8), _mm256_srli_epi16(hh, 8))),
-                                  mid);
+      for (uint32_t u = 0; u < 2; ++u) {
+        const uint8_t *tile = reinterpret_cast<const uint8_t *>(w + size_t(kt + u * 4) * rowWords + size_t(nt) * 24);
+        _mm_prefetch(reinterpret_cast<const char *>(tile + 8 * rowWords * 4), _MM_HINT_T0);
+        _mm_prefetch(reinterpret_cast<const char *>(tile + 8 * rowWords * 4 + 64), _MM_HINT_T0);
+        alignas(32) uint8_t buf[32 + 96 + 32];
+        uint8_t *b = buf + 32;
+        for (int i = 0; i < 3; ++i)
+          _mm256_store_si256(reinterpret_cast<__m256i *>(b + i * 32),
+                             _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(tile + i * 32)), swap));
+        b[-2] = tile[94 ^ 3];
+        b[-1] = tile[95 ^ 3];
+        for (int g = 0; g < 4; ++g) {
+          const __m256i r = _mm256_inserti128_si256(
+              _mm256_castsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i *>(b + g * 24 - 2))),
+              _mm_loadu_si128(reinterpret_cast<const __m128i *>(b + g * 24 + 10)), 1);
+          const __m256i A = _mm256_shuffle_epi8(r, pickA), B = _mm256_shuffle_epi8(r, pickB);
+          const __m256i c[4] = {_mm256_blend_epi16(_mm256_srli_epi32(B, 13), _mm256_slli_epi32(B, 6), 0xAA),
+                                _mm256_blend_epi16(_mm256_srli_epi32(B, 7), _mm256_slli_epi32(B, 12), 0xAA),
+                                _mm256_blend_epi16(_mm256_srli_epi32(A, 9), _mm256_slli_epi32(A, 10), 0xAA),
+                                _mm256_blend_epi16(_mm256_srli_epi32(A, 3), _mm256_slli_epi32(A, 16), 0xAA)};
+          __m256i v[4];
+          for (int q = 0; q < 4; ++q) {
+            const __m256i hl = _mm256_mullo_epi16(c[q], cl);
+            const __m256i hh = _mm256_add_epi16(_mm256_mulhi_epu16(c[q], cl), _mm256_mullo_epi16(c[q], ch));
+            v[q] = _mm256_add_epi16(_mm256_maddubs_epi16(hl, one), _mm256_maddubs_epi16(hh, one));
+          }
+          for (uint32_t t = 0; t < nTok; ++t)
+            for (int half = 0; half < 2; ++half) {
+              const __m256i x = _mm256_add_epi32(_mm256_madd_epi16(v[half * 2], a[u][t][0]), _mm256_madd_epi16(v[half * 2 + 1], a[u][t][1]));
+              s[t][half][g] = u ? _mm256_add_epi32(s[t][half][g], x) : x;
+            }
         }
-        for (uint32_t t = 0; t < nTok; ++t)
-          for (int half = 0; half < 2; ++half)
-            s[t][half][g] = _mm256_add_epi32(_mm256_madd_epi16(v[half * 2], a[t][0]), _mm256_madd_epi16(v[half * 2 + 1], a[t][1]));
       }
       for (uint32_t t = 0; t < nTok; ++t)
         for (int half = 0; half < 2; ++half) {
