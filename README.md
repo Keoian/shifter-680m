@@ -79,9 +79,11 @@ Prerequisites: Linux with **Mesa RADV**, `g++` (C++20), `glslc` ≥ 1.4.x (Vulka
 engram + ≈0.9 GB vision projector). Do **not** build with `WITH_HSA=1` on RDNA2.
 
 > [!WARNING]
-> **Only EXL3 checkpoints run on RDNA2.** The SHI4 GGUF that upstream's README recommends is a
-> WMMA-only path — it will not load on a 680M. Download the `turboderp/Qwen4-35B-A3B-exl3`
-> checkpoint from step 2, not a SHI4/SQ4 GGUF.
+> **Only EXL3 checkpoints run on RDNA2, and only their 3/4/5-bit revisions.** The engine instantiates
+> EXL3 pipelines for `bits ∈ {3,4,5}` (`src/qwen4.cpp`), so the `2.17bpw_h3_ng8` and
+> `2.65bpw_h4_ng8` revisions — which contain **2-bit** trellis tensors — have no pipeline to dispatch.
+> The SHI4 GGUF that upstream's README recommends is WMMA-only and equally unloadable on a 680M.
+> Use `3.17bpw_h4_ng8` (verified) or `4.17bpw_h5_ng8`.
 
 ### 1. Build
 

@@ -40,6 +40,7 @@ python3 -m venv .venv
 | **Qwen4-35B-A3B** + IQ4_NL engram | EXL3 `3.17bpw` + `.gguf_file` engram | **~16.6 GiB** | **Verified (Recommended)** — 4K–131K text + MTP `K=4` |
 | **Qwen4 Vision (`--mmproj`)** | `mmproj-F16.gguf` | **+~889 MiB** | **Verified** (UI/OCR, charts, photos; prompts up to ~2K tokens) |
 | Qwen4-35B-A3B | EXL3 `4.17bpw` / `SHI4` | ~20.9–22.9 GiB | Tight on 32 GB systems; untested on 680M |
+| Qwen4-35B-A3B | EXL3 `2.17bpw_h3` / `2.65bpw_h4` | ~13.1 GiB (est.) | **Not loadable** — 2-bit trellis has no kernel (see below) |
 | Qwen3.6-35B-A3B | `SQ4` | ~21.8 GiB | Gated; untested on 680M |
 | Inkling-2-Mini | `SHI4` + DSpark | ~16.7 GiB | Untested on 680M |
 
@@ -48,6 +49,13 @@ The SHI4 / SQ4 / SQ6 GEMMs are WMMA-only — `gemm*`/`gemm_sq128` pipelines are 
 `if (hasCoop)` in `src/model.cpp`, so on a `cooperative matrix 0` device they do not exist and a
 dispatch would throw. A SHI4 or SQ4 checkpoint therefore loads on **RDNA3 only**; on RDNA2 download
 EXL3. Measured EXL3-vs-SHI4 numbers on a 780M live in [`qwen4.md`](qwen4.md).
+
+**EXL3 bit widths:** the engine builds EXL3 pipelines for **3, 4 and 5 bits per weight** only
+(`for (uint32_t b : {3u, 4u, 5u})` in `src/qwen4.cpp`; prefill GEMMs `{3u, 4u}`), and the shader's
+trellis decoder branches on `BITS == 3 / 4 / 5`. The `<N>.<xx>bpw_h<H>` naming means *N-bit experts
++ H-bit head*, so `3.17bpw_h4` = 3/4 and `4.17bpw_h5` = 4/5 both work, while `2.17bpw_h3` (2-bit
+experts, 3-bit head) and `2.65bpw_h4` (2-bit tensors mixed in) have **no pipeline to dispatch** —
+they fail at the first MoE dispatch, not gracefully.
 
 ---
 
