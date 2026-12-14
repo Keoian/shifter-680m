@@ -192,8 +192,9 @@ inspection) plus the default-inert list above — not a 780M benchmark run.
   `HOST_VISIBLE` memory, and the shaders read them in place through buffer device addresses. All
   256 experts per layer stay resident and addressable; there is no capacity-bounded cache, no LRU or
   hot-set tracking, no promotion on reuse, no prefetch, and no CPU-side GEMM. On an APU the spilled
-  memory is the same DRAM; on a dGPU it is system RAM behind PCIe, paid on every token (see the
-  README's §3 spill table). The only streamer in the engine is the PLE engram (SSD → CPU ring cache
+  memory is the same DRAM; on a dGPU it is system RAM behind PCIe, paid on every token, which is why
+  the README treats dGPUs as code-compatible but not usable with the current checkpoint (see its
+  dGPU verdict). The only streamer in the engine is the PLE engram (SSD → CPU ring cache
   → small GPU region per token), which is I/O prefetch of an embedding table, not weights.
 - Decode is DRAM-bandwidth-bound and shares the platform's LPDDR5 wire limit with every other
   client; see [`shifter-680m-performance.md`](shifter-680m-performance.md) §4.
