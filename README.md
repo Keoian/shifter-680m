@@ -112,6 +112,14 @@ checkpoint found so far gets there by mixing unsupported widths: `Mia-AiLab/…-
 loadable-ish candidate is the tekosML checkpoint once its single head tensor is re-quantized to
 4-bit; until then, 16 GB means llama.cpp + GGUF.
 
+**The real 16 GB unlock would be a smaller Qwen4-family model.**
+[`Theunixroot/Qwen4-9B-A3B`](https://huggingface.co/Theunixroot/Qwen4-9B-A3B) is a Qwen4-MoE text
+model with the *same* 40 layers, hidden 2048, head_dim 256 and hc 4/256 — only its **48 experts**
+differ from the 256 the engine assumes. At 3–4 bpw it would weigh ≈4.5 GiB, which fits a 16 GB box
+with room to spare. Two things stand between it and running: no EXL3 conversion exists yet (BF16
+safetensors + a GGUF do), and the engine asserts `experts == 256` while `topk.comp` reads a fixed
+8 × 32 = 256 logits with no bounds check. Both are small, well-scoped changes — see backlog E14.
+
 **Anything else** — Llama, MiniCPM, Gemma, … — has no loader at all: the graph code is per family
 (`qwen4.cpp`, the Qwen3.6 path in `model.cpp`, `inkling.cpp`). Porting an architecture is a code
 project (loader + quant path + kernels + numerics gates), not a download.
