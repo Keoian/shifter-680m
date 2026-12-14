@@ -17,34 +17,35 @@ started at 74 C GPU or cooler. Reading = prompt tokens / time to first token.
 
 | | shifter now | shifter, first working port | PolyStrata (UD-Q3_K_XL) | llama.cpp b12974 Vulkan |
 |---|---:|---:|---:|---:|
-| reading, 1K | **404 tok/s** (388-421) | 248 | 141 | 87 |
-| reading, 6K | **510** (510-520) | 286 | 206 | 58 |
-| reading, 27K | **504** | 279 | 179 | not run |
-| reading, 61K | **475** | 267 | 209 | not run |
-| writing, 1K | **34.6 tok/s** (31.1-34.8) | 25.8 | 28.9 (26.9-29.8) | 13.3 |
-| writing, 6K | **32.2** (31.8-32.9) | 22.4 | 24.4 (23.2-25.5) | 11.6 |
-| writing, 27K | **29.2** | 19.9 | 18.9 | not run |
-| writing, 61K | **27.3** | 18.5 | 21.3 | not run |
-| time to first token, 1K / 6K | **2.7 s / 12.2 s** | 4.4 s / 22.0 s | 7.6 s / 29.3 s | 13.5 s / 115 s |
-| time to first token, 27K / 61K | **51 s / 129 s** | 93 s / 230 s | 145 s / 294 s | not run |
+| reading, 1K | **404 tok/s** (388-421) | 248 | 146 (102-169) | 88 |
+| reading, 6K | **510** (510-520) | 286 | 210 (203-238) | 58 |
+| reading, 27K | **508** (492-510) | 279 | 200 | not run |
+| reading, 61K | **478** (475-479) | 267 | 209 | not run |
+| writing, 1K | **34.6 tok/s** (31.1-34.8) | 25.8 | 29.0 (25.4-29.6) | 12.8 |
+| writing, 6K | **32.2** (31.8-32.9) | 22.4 | 24.2 (22.0-24.8) | 11.8 |
+| writing, 27K | **28.4** (27.7-28.8) | 19.9 | 24.1 | not run |
+| writing, 61K | **27.4** (25.8-29.0) | 18.5 | 21.3 | not run |
+| time to first token, 1K / 6K | **2.7 s / 12.2 s** | 4.4 s / 22.0 s | 7.3 s / 29.1 s | 13.3 s / 115 s |
+| time to first token, 27K / 61K | **51 s / 128 s** | 93 s / 230 s | 130 s / 294 s | not run |
 | coding test (24 tasks) | 23 passed, **39.0 tok/s** per whole request | 23 passed, 32.6 | 23 passed, 29.9 | not run |
-| RAM free while serving | 15.6-15.8 GB (14.4 after a long context) | 15.9-17.2 GB | 8.5-12.6 GB | 8.5-11.1 GB |
-| CPU while answering | 2-3% | 2-3% | 9-27% | 14-36% |
+| perplexity (24 chunks of 512) | 3.610 batched, 3.609 speculative path | the same | not measured on this text | 3.535 +/- 0.100 (CPU) |
+| RAM free while serving | 15.1-15.8 GB (14.2 after a long context) | 15.9-17.2 GB | 11.2-12.9 GB | 8.4-11.0 GB |
+| CPU while answering | 2-3% | 2-3% | 10-27% | 13-36% |
 | largest context | **131,072** | 81,920 | 262,144 | 16K as configured |
 
 What the rows are, and are not:
 
-- "shifter now": the same prompts every run (`--fixed`), capacity 131,072, chunk 2048, the
-  settings of section 4; three requests at 1K and 6K (median and range), one at 27K and 61K.
-  Two runs of the same build on the same prompts differ by up to 2 tok/s in writing with
-  the card's temperature.
-- PolyStrata and llama.cpp were measured once, earlier the same day, with a fresh tag per
-  request, so their text differs from run to run. They were not re-measured.
-- The coding test gives the same 5,573 tokens as on the first port (same task fails); the
-  writing alone went from 39.0 to 46.1 tok/s.
-- Perplexity was not re-measured (3.610 batched, 3.609 through the speculative path,
-  llama.cpp 3.535 +/- 0.100 on its own quant): nothing since changes what a 512-token context
-  computes.
+- Every engine got the same prompts (`--fixed`), 300 output tokens, temperature 0. "shifter
+  now" is capacity 131,072, chunk 2048, the settings of section 4, three requests at each
+  size (median and range). PolyStrata: three requests at 1K and 6K, one at 27K; its 61K
+  request failed twice with `save rows: invalid argument`, so that row is the one request
+  that succeeded earlier in the day with a different tag. llama.cpp: two requests at 1K and
+  6K, left to choose its own offload, 16K context.
+- Two runs of the same shifter build on the same prompts differ by up to 2 tok/s in writing
+  with the card's temperature.
+- The coding test gives the same 5,573 tokens as on the first port (the same task fails);
+  the writing alone went from 39.0 to 46.1 tok/s. PolyStrata's coding test was not re-run.
+- Perplexity was re-run on the tuned build: 3.6100 and 3.6092, as before.
 - At temperature 0.7 writing is about 2-3 tok/s lower than greedy (more drafts rejected).
 - Past the old ceiling, on the command line: 98,304 tokens read at 418 tok/s and wrote at
   21.5; 125,952 tokens read at 312 and wrote at 21.3 (there the KV cache has taken the
@@ -165,6 +166,9 @@ Measured not to pay:
 - **Reading the n-gram rows ahead of the verify step.** No change: the 2 ms booked there are
   the PLE kernels, not the wait for the SSD.
 - **Reordering the dense attention's dot pairs.** 8% slower.
+- **A smaller layer-major store past 100K** (512 tokens a chunk, passes of 2,048, instead of
+  giving the store up): 358 tok/s against 408 on the 6K prompt with the steps forced. The
+  chunk-by-chunk fallback at 1,024 tokens is the faster of the two.
 
 Arithmetic says not worth it:
 
@@ -175,27 +179,31 @@ Arithmetic says not worth it:
   rest is a rewrite of the staging for single-digit gains (the Bonsai 2 notes for this card
   found 3-7% a step).
 
-A trade, not a gain:
+A trade, for the owner to choose:
 
 - **Dense weights in their 3-4 bit form.** They are requantised to INT8 at load: about 1.7
   GiB of VRAM. Kept as stored they would free about 0.8 GiB for experts, and VRAM is worth a
   lot (taking 0.8 GiB from the experts costs 9-11% of writing speed on the fixed prompts;
-  giving 0.8 GiB would return less than that). But the prefill GEMMs would then decode a
-  trellis (the expert GEMM runs about 30% slower per weight than the INT8 one), or keep INT8
-  copies in host memory and pay PCIe for them on every short prompt. Roughly 5-7% of writing
-  for 5-10% of reading, and a new kernel for every dense tensor type.
+  giving 0.8 GiB returns less than that, say 5-7%). The cheap way keeps INT8 copies in host
+  memory for the prefill and stages them like the experts: 1.7 GiB more over PCIe per pass,
+  0.27 s, and 1.7 GB less RAM free. A 1K-token prompt with a 300-token answer then takes
+  11.1 s instead of 11.3: nothing; only long answers gain. The way that only gains needs an
+  EXL3 kernel for every dense tensor in all three paths (the expert GEMM shows the trellis
+  costs no speed when its tiles are full).
+- **An 8-bit KV cache** would halve the 25 KiB a position. Nothing below about 20K tokens;
+  by interpolation of the writing speeds above, 1-2 tok/s at 27K to 61K; contexts to about
+  230K. It changes every attention kernel and the numbers they compute. PolyStrata serves
+  262K today.
 - **One softmax rescale a pool in sparse attention**: 9% of that kernel, 2% of a long
   prefill, at the price of bit-exact results. It is there as `ENGINE_QSA_BATCH_SOFTMAX=1`,
   off by default.
 
-Redesign, not tuning:
+Ruled out by arithmetic:
 
-- **An 8-bit KV cache** would halve the 25 KiB a position; it is what 262K needs on 8 GB,
-  and every attention kernel reads the cache. PolyStrata serves 262K today.
-- **Past about 100K** the KV cache takes the layer-major buffers and reading falls to 312
-  tok/s. A smaller store at 512 tokens a chunk would keep it layer by layer (an estimate:
-  350 tok/s).
-- **Expert misses on the CPU** (what PolyStrata does) instead of over PCIe.
+- **Expert misses on the CPU** instead of over PCIe (what PolyStrata does with GGUF
+  weights). The loader decodes about 1.7e9 trellis weights in 11 s on 16 threads, some 10 ms
+  of one thread per expert unit; a round's 250 misses would take over 300 ms on 8 threads
+  against 42 ms over the bus.
 - Vision is untested (`--mmproj none`).
 
 ## 7. Things to know
