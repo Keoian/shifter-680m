@@ -163,9 +163,25 @@ exercised there.
 
 ### 2. Estimated throughput — a proportional model, **not measured**
 
-The estimates are anchored to the three measured 680M numbers (12 CU / 2.2 GHz / 51.2 GB/s wire;
-`pp` 3.5K `522.4` tok/s, 1-token `14.60`, MTP `K=4` `34.00`) and scale each one by the resource
-that binds it in the measured profile (§4 of the performance page):
+**Scope: this table is for one model only.** Every number in it, measured and estimated, is
+**Qwen4-35B-A3B, EXL3 3.17 bpw (`3.17bpw_h4_ng8`) + `IQ4_NL` engram** — the only checkpoint verified
+on the 680M — running with `--capacity 4096` for the probes, `chunk=4096`,
+`layersPerSubmit=2`, `temperature 0` and the default `ENGINE_SPEC_CONF`. `pp` is a **3,584-token
+prefill** (`--spec-k 3`); `tg` and `tg K=4` are **`--gen 256` decode from a 1,024-token prompt**
+(`--spec-k 0` and `--spec-k 4 --mtp-vocab 65536`). Exact commands: §6 of the
+[performance page](docs/shifter-680m-performance.md).
+
+The **scaling factors** (CU × clock for prefill, memory bandwidth for decode, ALU ops for the
+compute bound) are model-independent; the **anchors are not**. The byte term moves directly with
+bits-per-weight (4.17 bpw is ~32 % more bytes/token than 3.17 bpw), and the ALU term tracks active
+parameters and per-weight decode cost — so a different checkpoint or quant needs its own measured
+`pp`/`tg` anchor before the per-part factors are applied. Do not carry these numbers across
+checkpoints. Long context is not modelled either: on the 680M `pp` decays 522 → 293 tok/s from 4K
+to 128K while `tg` stays ~21–23, and that decay is not extrapolated per part.
+
+Within that scope, the estimates are anchored to the measured 680M numbers (12 CU / 2.2 GHz /
+51.2 GB/s wire) and scale each one by the resource that binds it in the measured profile (§4 of the
+performance page):
 
 - **prefill** is compute/attention-bound, not DRAM-bound (weight streaming during prefill runs at
   only 0.2–7 GB/s), so `pp ≈ 522.4 × (CU/12) × (boost/2.2 GHz)`;
@@ -180,6 +196,8 @@ that binds it in the measured profile (§4 of the performance page):
   1/6 the CUs;
 - **MTP `K=4`** keeps the measured 2.33× ratio only on bandwidth-bound parts; on an ALU-bound part
   the verify step reads less but computes more, so the gain shrinks (assume ~1.5–2×).
+
+**All rows below: Qwen4-35B-A3B EXL3 3.17 bpw + `IQ4_NL` engram; `pp` = 3.5K-token prefill, `tg` = 1K-prompt `--gen 256`.**
 
 | GPU | Class | gfx | CUs | boost | mem BW | est. `pp` 3.5K | est. `tg` 1-tok | est. `tg` MTP `K=4` | Verified checkpoint fits? |
 |---|---|---|---:|---:|---:|---:|---:|---:|---|

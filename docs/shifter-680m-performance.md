@@ -285,7 +285,8 @@ regression.
 - Not multi-machine. One K16, one 680M.
 - **Not a survey of RDNA2 parts.** The per-part table in the README's
   ["Other RDNA2 GPUs and APUs"](../README.md#other-rdna2-gpus-and-apus) section is a proportional
-  model anchored to these 680M numbers; it is labelled as an estimate and is not a measurement.
+  model anchored to these 680M numbers **for the Qwen4-35B-A3B EXL3 3.17 bpw checkpoint only**; it is
+  labelled as an estimate and is not a measurement.
 - Not a tuned platform: `powersave` governor, stock DPM, stock 8 GB UMA carve.
 - Not the RDNA3 path. For 780M/RDNA3 numbers see [`../PERFORMANCE.md`](../PERFORMANCE.md).
 - Not a long-context + vision result (unproven; see §5).
