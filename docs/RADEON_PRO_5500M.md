@@ -17,20 +17,20 @@ started at 74 C GPU or cooler. Reading = prompt tokens / time to first token.
 
 | | shifter now | shifter, first working port | PolyStrata (UD-Q3_K_XL) | llama.cpp b12974 Vulkan |
 |---|---:|---:|---:|---:|
-| reading, 1K | **405 tok/s** (391-428) | 248 | 146 (102-169) | 88 |
-| reading, 6K | **515** (513-522) | 286 | 210 (203-238) | 58 |
-| reading, 27K | **510** (501-510) | 279 | 213 (200-214) | 27.6 |
-| reading, 61K | **479** (466-480) | 267 | 213 (183-219) | 17.2 |
-| writing, 1K | **38.4 tok/s** (33.6-38.6) | 25.8 | 29.0 (25.4-29.6) | 12.8 |
-| writing, 6K | **35.8** (35.5-36.5) | 22.4 | 24.2 (22.0-24.8) | 11.8 |
-| writing, 27K | **31.5** (30.8-31.8) | 19.9 | 24.0 (21.3-24.1) | 11.2 |
-| writing, 61K | **29.1** (27.9-30.5) | 18.5 | 19.5 (18.7-19.6) | 9.0 |
-| time to first token, 1K / 6K | **2.6 s / 12.1 s** | 4.4 s / 22.0 s | 7.3 s / 29.1 s | 13.3 s / 115 s |
-| time to first token, 27K / 61K | **51 s / 128 s** | 93 s / 230 s | 121 s / 282 s | 938 s / 3,559 s |
-| coding test (24 tasks) | 23 passed, **40.4 tok/s** per whole request | 23 passed, 32.6 | 23 passed at 29.9, then 21 passed at 27.7 | not run |
+| reading, 1K | **486 tok/s** (434-504) | 248 | 146 (102-169) | 88 |
+| reading, 6K | **590** (581-595) | 286 | 210 (203-238) | 58 |
+| reading, 27K | **570** (557-572) | 279 | 213 (200-214) | 27.6 |
+| reading, 61K | **536** (518-536) | 267 | 213 (183-219) | 17.2 |
+| writing, 1K | **40.3 tok/s** (34.6-40.4) | 25.8 | 29.0 (25.4-29.6) | 12.8 |
+| writing, 6K | **37.0** (35.9-37.4) | 22.4 | 24.2 (22.0-24.8) | 11.8 |
+| writing, 27K | **33.2** (32.2-33.5) | 19.9 | 24.0 (21.3-24.1) | 11.2 |
+| writing, 61K | **29.2** (28.8-32.7) | 18.5 | 19.5 (18.7-19.6) | 9.0 |
+| time to first token, 1K / 6K | **2.3 s / 10.7 s** | 4.4 s / 22.0 s | 7.3 s / 29.1 s | 13.3 s / 115 s |
+| time to first token, 27K / 61K | **45 s / 114 s** | 93 s / 230 s | 121 s / 282 s | 938 s / 3,559 s |
+| coding test (24 tasks) | 23 passed, **42.0 tok/s** per whole request | 23 passed, 32.6 | 23 passed at 29.9, then 21 passed at 27.7 | not run |
 | perplexity (24 chunks of 512) | 3.610 batched, 3.609 speculative path | the same | not measured on this text | 3.535 +/- 0.100 (CPU) |
 | RAM free while serving | 15.1-15.8 GB (14.2 after a long context) | 15.9-17.2 GB | 11.2-12.9 GB | 8.4-11.0 GB |
-| CPU while answering | 4-7% (one busy core while writing) | 2-3% | 10-27% | 13-36% |
+| CPU while answering | 3-9% (one busy core while writing) | 2-3% | 10-27% | 13-36% |
 | largest context | **131,072** | 81,920 | 262,144 | 16K as configured |
 
 What the rows are, and are not:
@@ -44,12 +44,11 @@ What the rows are, and are not:
 - Two runs of the same shifter build on the same prompts differ by up to 2 tok/s in writing
   (the card's temperature, and what else the CPU is doing).
 - The coding test gives the same 5,573 tokens as on the first port (the same task fails);
-  the writing alone went from 39.0 to 47.7 tok/s. PolyStrata's coding test was not re-run.
+  the writing alone went from 39.0 to 49.8 tok/s. PolyStrata's coding test was not re-run.
 - Perplexity was re-run on the tuned build: 3.6100 and 3.6092, as before.
 - At temperature 0.7 writing is about 2-3 tok/s lower than greedy (more drafts rejected).
 - Past the old ceiling, on the command line: 98,304 tokens read at 418 tok/s and wrote at
-  21.5; 125,952 tokens read at 312 and wrote at 21.3 (there the KV cache has taken the
-  layer-major buffers). That test text is three documents joined together and repeats
+  21.5; 125,952 tokens read at 443 and wrote at 22.1. That test text is three documents joined together and repeats
   itself, which flatters writing (96-100% of drafts accepted).
 
 ## 2. Quant
@@ -106,6 +105,8 @@ tracking: `all` after a header change), shaders with `sh src/shaders/build.sh bu
 | Expert GEMM skips 16-token tiles that hold no token of the expert's tile | expert GEMM -20% |
 | Sparse attention pipelined: next pool prefetched, one barrier a pool, half-floats as packed pairs in 16-byte LDS reads | sparse attention -19% |
 | Delta-net recurrence pipelined: next token's inputs prefetched, one barrier a token instead of three | recurrence -31% |
+| The next layer's experts cross the bus on the card's copy queue (a transfer-only DMA queue) while the current layer runs, into a second stage; layer by layer now from 800 tokens instead of three chunks | 6K 555 -> 624 tok/s, 27K 517 -> 558, 1K 515 -> 585 |
+| The spare VRAM is refilled with experts beside the first rounds of the answer instead of before it, the most used first | first token 0.2 s (1K) and 0.34 s (6K) sooner; reading plus 200 tokens 0.3-1% |
 | n-gram rows read in parallel, small uploads batched | load 166 s -> 22 s |
 
 ### Writing
@@ -118,6 +119,7 @@ tracking: `all` after a header change), shaders with `sh src/shaders/build.sh bu
 | Sampler: top k by a histogram instead of sorting 248,320 logits per token, penalties by a byte map | sampling 16-20 -> 5-6 ms a round at temperature 0.7 |
 | One cache tick a round (it ran before every draft too, 1.8 ms each for the same swaps); the verify step's logits buffers kept between rounds (5 MB of new pages each round) | 6K prompt, code: 46.4 -> 51.2 tok/s |
 | Verify step submitted in segments: two layers at a time go to the GPU while the CPU records the next (recording 1,100 dispatches took 2.5 ms with the GPU idle) | +3% (ABBA) |
+| Expert swaps on the copy queue, beside sampling, the commit and the drafts (they took 4-10 ms of every round with the GPU idle) | 6K 52.7 -> 55.0 tok/s, 27K 41.6 -> 43.8 (code) |
 | The fence is polled, not slept on, while writing: a thread that sleeps through each verify step wakes on a core that has dropped its clock, and sampling, drafts and commit ran 2-3 times slower | server +6% for one busy core while tokens are generated |
 
 ### Context
@@ -126,6 +128,9 @@ tracking: `all` after a header change), shaders with `sh src/shaders/build.sh bu
   limit (that limit was the 81,920 ceiling).
 - The dense-attention scratch no longer grows with the capacity, so capacity 131,072 costs
   nothing at short context (same placement and tokens as 32,768).
+- The KV cache grows pass by pass while a prompt is read. Reserved for the whole prompt at
+  once, it took the prefill's own buffers before the first token: 126K tokens read in 403 s,
+  now 284 s, same tokens (`ENGINE_KV_UP_FRONT=1` for the old way).
 - VRAM follows the context. When the KV cache needs room it takes guest arenas, then the
   experts' arenas, then the prefill buffers (scratch to 1,024 tokens a chunk, the layer-major
   store and stage, scratch to 512). A reset after a long context frees the KV pages, puts
@@ -142,15 +147,15 @@ The 780M and 680M run what they ran before, except for the fixes of faults 2 and
 
 ## 5. Where the time goes now
 
-Prefill of 6K tokens (11.2 s): routed experts 2.6 s, sparse and dense attention 1.9 s,
-staging the experts over PCIe 1.5 s (8.9 GiB at 6.2 GB/s, once), delta-net input GEMM 1.2 s,
-recurrence 0.9 s, hyper-connections 0.9 s, the rest 2.2 s. The GEMMs run at about 9.3-9.5
-TOPS, some 65% of what the card's ALUs could do with this instruction mix.
+Prefill of 6K tokens (9.5 s): routed experts 2.6 s, sparse and dense attention 1.9 s,
+delta-net input GEMM 1.2 s, recurrence 0.9 s, hyper-connections 0.9 s, the rest 2 s; the 1.5
+s of expert copies run beside them. The GEMMs run at about 9.3-10.3 TOPS, some 65-70% of
+what the card's ALUs could do with this instruction mix.
 
 A writing round on prose (about 85 ms for 2.9 tokens): verify 71 ms, drafts 9.6, sampling
 0.8, commit 2.2, the rest 1. In the verify, expert reads that miss VRAM cost about 2 ms per
 percentage point of misses (a missed unit is 1.15 MiB over PCIe), the swaps that keep the
-misses down 4-5 ms, and the dense weights about 31 ms, of which roughly half is the memory
+misses down no time of their own any more, and the dense weights about 31 ms, of which roughly half is the memory
 traffic itself; the rest is in the small kernels (the low-rank mixes, the 2,048-row outputs
 and the router read their weights at 25-75 GB/s where the large ones reach 115), not in
 dispatch overhead. A draft is 1.07 ms of GPU work in 2.9 ms: 0.6 ms of CPU and 1.2 ms
@@ -178,8 +183,8 @@ Measured not to pay:
   35.5 at 4, depth 7 no better, and the coding test 41.5 against 40.4 tok/s with 22 of 24
   passed against 23. Depth 4 stays.
 - **The VRAM reserve.** 128 MiB instead of 256 fits one more expert arena: +2% writing on the
-  fixed prompts, taken. 64 MiB places the same arenas. (The 27K and 61K rows above were
-  measured with 256.)
+  fixed prompts, taken. 64 MiB places the same arenas. (Swap count, half-life and
+  margin were swept again once the swaps were free, on identical text: the defaults stand.)
 - **Opting out of Windows power throttling** (`ENGINE_QOS`): no difference by itself; it is
   the sleeping thread, not the process class, that loses the clock.
 - **Other settings.** Cache half-life 80 / 150 / 1,000 / 3,000 tokens against 300; 8, 24,

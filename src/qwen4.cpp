@@ -3544,7 +3544,11 @@ void Model::qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<Im
   const uint32_t H = c.hidden, HC = c.hcCount, HCD = HC * H;
   if (pos_ + ids.size() > opt_.capacity) throw sq::Error("context capacity exhausted");
   gpu_.set_spin(false); // reading: the waits are long and the CPU has nothing to hurry for
-  ensure_kv(pos_ + uint32_t(ids.size()));
+  // The KV cache grows pass by pass below, not for the whole prompt here: a long
+  // prompt would otherwise take the prefill's own buffers before its first token
+  // is read (126K tokens: 312 tok/s throughout).
+  static const bool kvUpFront = std::getenv("ENGINE_KV_UP_FRONT") != nullptr;
+  ensure_kv(pos_ + (kvUpFront ? uint32_t(ids.size()) : 1u));
   if (const char *fs = std::getenv("ENGINE_FORCE_SHRINK"); fs && pos_ == 0) // test hook: as if the KV cache had asked
     for (int i = 0; i < std::atoi(fs); ++i) qwen4_shrink_prefill(~0ull);
 
@@ -3623,7 +3627,7 @@ void Model::qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<Im
   }
 
   timing_.clear();
-  const uint64_t BA = batch_.address;
+  uint64_t BA = batch_.address; // (moves when making room for the KV cache halves the chunk)
   const uint32_t lps = std::max(1u, opt_.layersPerSubmit);
   const uint64_t pleSlotBytes = uint64_t(opt_.chunk) * H * 4;
   const uint64_t pleSlotOff[2] = {ioEmbedOff_ + pleSlotBytes, ioEmbedOff_ + 2ull * pleSlotBytes};
@@ -3652,10 +3656,15 @@ void Model::qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<Im
   // Ranges of three chunks or more go layer by layer where that is set up
   // (qwen4_prefill_layer_major); a last short chunk, logprobs, images and
   // traces take the chunk-by-chunk loop below.
-  const bool layerMajor = prefillSlots_ >= 2 && !lpTargets_ && !hasImages && !opt_.trace && !mropeActive_;
+  const bool layerMajorOk = !lpTargets_ && !hasImages && !opt_.trace && !mropeActive_;
   std::future<void> pleFut;
 
   for (uint32_t chunkIdx = 0, c0 = 0; c0 < nAll; ++chunkIdx, c0 += opt_.chunk) {
+    // Room for this pass; it may shrink the chunk and the layer-major buffers,
+    // so everything below reads them afresh.
+    ensure_kv(pos_ + std::min(nAll - c0, std::max(1u, prefillSlots_) * opt_.chunk));
+    BA = batch_.address;
+    const bool layerMajor = layerMajorOk && prefillSlots_ >= 2;
     qwen4_expert_cache_tick();
     // From three chunks up: below that, staging every expert of every layer
     // costs as much as the chunks' own reads of the experts they use.
