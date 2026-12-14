@@ -3073,6 +3073,9 @@ void Model::qwen4_mtp_draft_forward(uint32_t token, uint32_t mtpPos, bool useCha
 }
 
 std::vector<float> Model::qwen4_step(uint32_t token, int stopAfter) {
+#ifdef _WIN32
+  gpu_.set_spin(true); // writing: keep the core awake between GPU waits (see Gpu::wait)
+#endif
   qwen4_expert_cache_tick();
   const auto &c = ck_.config();
   if (pos_ >= opt_.capacity) throw sq::Error("context capacity exhausted");
@@ -3381,6 +3384,7 @@ void Model::qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<Im
   const auto &c = ck_.config();
   const uint32_t H = c.hidden, HC = c.hcCount, HCD = HC * H;
   if (pos_ + ids.size() > opt_.capacity) throw sq::Error("context capacity exhausted");
+  gpu_.set_spin(false); // reading: the waits are long and the CPU has nothing to hurry for
   ensure_kv(pos_ + uint32_t(ids.size()));
   if (const char *fs = std::getenv("ENGINE_FORCE_SHRINK"); fs && pos_ == 0) // test hook: as if the KV cache had asked
     for (int i = 0; i < std::atoi(fs); ++i) qwen4_shrink_prefill(~0ull);
@@ -3695,6 +3699,9 @@ void Model::qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<Im
 
 void Model::qwen4_verify_forward(const std::vector<uint32_t> &tokens,
                                  std::vector<std::vector<float>> &outLogits) {
+#ifdef _WIN32
+  gpu_.set_spin(true); // writing: keep the core awake between GPU waits (see Gpu::wait)
+#endif
   qwen4_expert_cache_tick();
   const uint32_t Tn = uint32_t(tokens.size());
   if (Tn < 2 || Tn > max_verify())

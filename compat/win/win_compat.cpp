@@ -119,3 +119,22 @@ int open(const wchar_t *path, int flags) {
   }
   return _wopen(path, flags | _O_BINARY | _O_NOINHERIT);
 }
+
+// Windows may run a process in a minimized or background console at reduced
+// speed ("efficiency mode"): the engine's short CPU bursts between GPU waits
+// (sampling, recording commands) then take two to three times as long. Opt out
+// at start; ENGINE_QOS=0 leaves the system default.
+namespace {
+struct HighQos {
+  HighQos() {
+    const char *e = std::getenv("ENGINE_QOS");
+    if (e && e[0] == '0')
+      return;
+    PROCESS_POWER_THROTTLING_STATE st{};
+    st.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    st.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    st.StateMask = 0; // never throttle
+    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &st, sizeof(st));
+  }
+} g_highQos;
+} // namespace

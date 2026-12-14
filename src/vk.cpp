@@ -1,5 +1,6 @@
 #include "vk.hpp"
 
+#include <immintrin.h>
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -764,6 +765,20 @@ void Gpu::submit() {
 }
 
 void Gpu::wait() {
+  // While writing (set_spin(true)) the fence is polled instead of slept on:
+  // a thread that sleeps through each 50 ms verify step wakes on a core that
+  // has dropped its clock, and the CPU's share of a round (sampling, recording,
+  // the commit) then takes two to three times as long. One core stays busy
+  // while tokens are generated; +6% writing through the server.
+  // ENGINE_SPIN_WAIT=0 turns it off, =1 forces it everywhere.
+  static const int spinEnv = [] {
+    const char *e = std::getenv("ENGINE_SPIN_WAIT");
+    return (e && e[0]) ? (e[0] == '0' ? 0 : 1) : -1;
+  }();
+  if (spinEnv == 1 || (spinEnv == -1 && spin_)) {
+    while (vkGetFenceStatus(device_, fence_) == VK_NOT_READY)
+      for (int i = 0; i < 64; ++i) _mm_pause();
+  }
   VkResult r = vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX);
   if (submit_log()) {
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - g_submitAt).count();
