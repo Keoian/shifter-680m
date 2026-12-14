@@ -24,7 +24,7 @@ for %%s in (vk checkpoint exl3_loader model prefill inkling qwen4 vision dspark 
   )
 )
 "%CLANGXX%" -g %OBJS% build/win_compat.o -o build/engine.exe %VKLIB% || exit /b 1
-for %%b in (bench_attn bench_fa bench_gemm_vk bench_moe_vk) do (
+for %%b in (bench_attn bench_fa bench_gemm_vk bench_moe_vk bench_dispatch) do (
   if not exist build\%%b.exe (
     "%CLANGXX%" %FLAGS% -include compat/win/win_compat.h bench/%%b.cpp build/vk.o build/win_compat.o -o build/%%b.exe %VKLIB% || exit /b 1
   )
