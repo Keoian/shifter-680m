@@ -5,10 +5,10 @@ AMD driver 23.9.3, hybrid mode with the Intel iGPU driving the display), i9-9980
 Model: Qwen4-35B-A3B. Measured 2026-12-13 on branch `radeon-pro-5500m`.
 
 **Result in one paragraph.** shifter now runs correctly on this card and reads prompts
-1.3–1.75 times as fast as PolyStrata, answers sooner, and uses a fraction of the CPU and less
-RAM. It does **not** write faster than PolyStrata: on prose it is 8–13% slower at 1K, 6K and
-64K, 5% faster at 27K, and 9% faster per whole request on the coding test. Every request
-measured took 16–33% less wall time on shifter. It serves at most about 80K tokens of context
+1.6–2.4 times as fast as PolyStrata, answers sooner, and uses a fraction of the CPU and less
+RAM. It does **not** write faster than PolyStrata: on prose it is 6–9% slower at 1K, 6K and
+64K, 8% faster at 27K, and 9% faster per whole request on the coding test. Every request
+measured took 19–47% less wall time on shifter. It serves at most about 80K tokens of context
 here; PolyStrata serves 262K.
 
 ## 1. Numbers
@@ -21,17 +21,17 @@ token.
 
 | | shifter (EXL3 3.17bpw) | PolyStrata (UD-Q3_K_XL) | llama.cpp b12974 Vulkan (UD-Q3_K_XL) |
 |---|---:|---:|---:|
-| reading, 1K | **248 tok/s** | 141 | 87 |
-| reading, 6K | **286** | 206 | 58 |
-| reading, 27K | **279** | 179 | not run |
-| reading, 64K | **267** | 209 | not run |
-| writing, 1K | 25.8 tok/s (21.1–29.2) | **28.9** (26.9–29.8) | 13.3 |
-| writing, 6K | 22.4 (21.0–24.8) | **24.4** (23.2–25.5) | 11.6 |
-| writing, 27K | **19.9** | 18.9 | not run |
-| writing, 64K | 18.5 | **21.3** | not run |
-| time to first token, 1K / 6K | **4.4 s / 22.0 s** | 7.6 s / 29.3 s | 13.5 s / 115 s |
-| time to first token, 27K / 64K | **93 s / 230 s** | 145 s / 294 s | not run |
-| RAM free while serving | **15.9–17.2 GB** | 8.5–12.6 GB | 8.5–11.1 GB |
+| reading, 1K | **333 tok/s** | 141 | 87 |
+| reading, 6K | **385** | 206 | 58 |
+| reading, 27K | **367** | 179 | not run |
+| reading, 64K | **337** | 209 | not run |
+| writing, 1K | 26.8 tok/s (24.1–27.4) | **28.9** (26.9–29.8) | 13.3 |
+| writing, 6K | 22.9 (20.5–25.5) | **24.4** (23.2–25.5) | 11.6 |
+| writing, 27K | **20.5** | 18.9 | not run |
+| writing, 64K | 19.3 | **21.3** | not run |
+| time to first token, 1K / 6K | **3.3 s / 16.2 s** | 7.6 s / 29.3 s | 13.5 s / 115 s |
+| time to first token, 27K / 64K | **71 s / 182 s** | 145 s / 294 s | not run |
+| RAM free while serving | **15.5–16.9 GB** | 8.5–12.6 GB | 8.5–11.1 GB |
 | CPU while answering | **2–3%** | 9–27% | 14–36% |
 | coding test (24 tasks) | 23 passed, 32.6 tok/s per whole request | 23 passed, 29.9 tok/s | not run |
 | perplexity (24 chunks of 512) | 3.610 batched, 3.609 through the speculative path | not measured on this text | 3.535 ± 0.100 (CPU) |
@@ -39,9 +39,12 @@ token.
 
 Notes on the table:
 
-- shifter: `--capacity 81920 --chunk 1024 --spec-k 4`. With `--capacity 65536` the same
-  requests wrote 27.9 (1K) and 23.3 (6K) tok/s; with the default chunk of 2048 it read 270 (1K)
-  and 326 (6K) tok/s and wrote 27.1 and 21.6.
+- shifter: `--capacity 81920 --chunk 1024 --spec-k 4`, with the accumulating INT8 dot of
+  section 4 (the last change made). Before it the same requests read 248 / 286 / 279 / 267
+  tok/s and wrote 25.8 / 22.4 / 19.9 / 18.5. With the default chunk of 2048 the CLI reads a 6K
+  prompt at 515 tok/s against 427 at chunk 1024, and writes slower after it.
+- The coding test and the perplexities were measured before that change; it gives the same
+  bits (same tokens, perplexity 3.6100 and 3.6092 again), so only the reading speed moved.
 - PolyStrata's 64K row is its second attempt; the first returned
   `the engine reported an error: save rows: invalid argument`.
 - llama.cpp was left to choose its own offload (`--device Vulkan1 -fa on -c 16384`); `-ngl 99`
@@ -98,7 +101,7 @@ sh src/shaders/build.sh build/spv
 
 ## 4. What was wrong, and what changed
 
-Three faults, each found after the model already "ran". llama.cpp on the same tokens was the
+Three faults, each found after the model already "ran", and one slow spot found afterwards. llama.cpp on the same tokens was the
 referee for which of the engine's paths was right.
 
 1. **A fence left signaled** (`src/vk.cpp`, `bind_sparse_slices`). After a sparse bind the
@@ -119,6 +122,21 @@ referee for which of the engine's paths was right.
    4e-8. Perplexity over two chunks through the speculative path went from 7.21 / 6.76 to
    5.62 / 5.45 (batched 5.66 / 5.46). `gemv_shi4*`, `dspark_fold_argmax` and the Inkling
    shaders still have the loop form; Qwen4 EXL3 does not use them.
+
+4. **An INT8 dot that costs AMD's compiler its registers** (`common.glsl`, 13 kernels). This
+   one is speed, not correctness. `acc += dotPacked4x8EXT(a, b)` becomes a `v_dot4_i32_i8`
+   and a separate add, and in the GEMM kernels (32 accumulators a lane) the compiler then
+   used all 256 vector registers and spilled to scratch memory. Written as
+   `dotPacked4x8AccSatEXT(a, b, acc)` the same kernel takes 81 registers, no scratch, and the
+   inner loop is 717 instructions instead of 996. Dense INT8 GEMM: 4.4 -> 9.3 TOPS, exact
+   (ABBA, 69-70 C). Reading a 6K prompt on the CLI: 358 -> 515 tok/s at chunk 2048, 305 ->
+   427 at chunk 1024; writing unchanged. Found by dumping the driver's own statistics and
+   instructions (`SHIFTER_DUMP_STATS=1`, `SHIFTER_DUMP_ISA=<shader name>`; pass the bench
+   programs a shader, their default `gemm.spv` crashes this driver), on a lead from the
+   Bonsai 2 notes for this card (`C:\git\ai\bonsai2-work\HANDOFF.md`). The saturating form
+   gives the same sums while an accumulator stays under 2^31 (127 x 127 x K). It is behind
+   spec constant 31 (`DOT_ACCSAT`), set on every pipeline when the driver is AMD's own;
+   `ENGINE_DOT_ACCSAT=0/1` overrides. Mesa still compiles the old expression.
 
 Other changes:
 
@@ -172,15 +190,26 @@ prose a round is 120–127 ms: verify 86–100, drafts 14–19, sampling and com
   `CM_PROB_FAILED_POST_START`). The engine now refuses it.
 - **A long prefill empties the cache's advantage for a while.** After the 64K prompt only
   39–62% of expert reads came from VRAM during the answer.
-- **The kernels themselves were not retuned for RDNA1.** The profile pointed at memory
-  placement, not at shader arithmetic: the INT8 GEMM already runs at 4.2–4.6 TOPS, exact, and
-  the dense FlashAttention at 1.69 TFLOPS (the 680M: 2.20). No wave64 or tile-size work was done.
+- **Attention is the kernel left to retune.** After the INT8 dot change it is the largest
+  single phase of a 6K prefill (2.4 of 11.6 s; the routed experts 4.1 s, the delta-net
+  recurrence 1.3 s) and its share grows with context. `attn_fa_rdna2` runs at 1.69 TFLOPS
+  (the 680M: 2.20). Its workgroup is 16 waves that must sit on one compute unit, so the
+  compiler holds each to 128 registers and spills (240 bytes of scratch, 73 scratch loads in
+  the loop); it loads Q as 256 separate 16-bit reads a step and spends 1,024 of 3,695 loop
+  instructions packing half-float pairs. One thing tried: adding each pair in memory order
+  removes half the packs and is 8% slower (351 against 325 ms, ABBA), so it is not bound by
+  instruction count. A workgroup of 4 or 8 waves is the next thing to try; the Bonsai 2
+  notes report 3.1 TFLOPS on this card from one of 4 waves with a quantized cache.
+- **The single-token and verify kernels were left alone.** They use 75-112 registers, no
+  scratch, and read weights at about 75-115 GB/s of the card's 192; the routed experts' time
+  is misses over PCIe, not arithmetic. No wave64 or tile-size work was done.
 - **Vision was not tested** (`--mmproj none`).
 - **Not tried:** importing the cold experts straight from the file mapping
   (`VK_EXT_external_memory_host`), which would remove 8 GiB of commit and the copy at load;
   freeing the prefill scratch for experts while writing; more than 5 tokens per verify.
 - **Diagnostics kept:** `ENGINE_SUBMIT_LOG`, `ENGINE_ALLOC_LOG`, `ENGINE_VERIFY_UPLOADS`,
-  `ENGINE_SERIALIZE`, `ENGINE_PLACEMENT_LOG`, `ENGINE_SERVE_TIMES`, `ENGINE_CHECK_DECODE_K`,
+  `ENGINE_SERIALIZE`, `ENGINE_PLACEMENT_LOG`, `ENGINE_SERVE_TIMES`, `SHIFTER_DUMP_STATS`,
+  `SHIFTER_DUMP_ISA`, `ENGINE_CHECK_DECODE_K`,
   `ENGINE_CHECK_FRESH`, `--check-decode --trace FILE` (difference per layer),
   `tools/win/vkreplay.cpp`, `vramwalk.cpp`, `memwatch.ps1`, `gputemp.ps1`, `bench_serve.py`,
   `code_eval.py`.
