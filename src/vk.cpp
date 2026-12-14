@@ -84,6 +84,9 @@ Gpu::Gpu(bool verbose) {
   dotAccSat_ = info_.amdProprietary;
   if (const char *e = std::getenv("ENGINE_DOT_ACCSAT"); e && e[0])
     dotAccSat_ = e[0] != '0';
+  skipIdleTiles_ = info_.amdProprietary;
+  if (const char *e = std::getenv("ENGINE_SKIP_IDLE_TILES"); e && e[0])
+    skipIdleTiles_ = e[0] != '0';
   info_.maxPush = props.properties.limits.maxPushConstantsSize;
   info_.integerDot4x8Accelerated = dotp.integerDotProduct4x8BitPackedSignedAccelerated;
   tsPeriod_ = props.properties.limits.timestampPeriod;
@@ -878,6 +881,10 @@ Pipeline Gpu::pipeline(const std::filesystem::path &spv, uint32_t pushBytes,
     entries.push_back({i, i * 4, 4});
   if (dotAccSat_) {
     entries.push_back({31u, uint32_t(specData.size() * 4), 4});
+    specData.push_back(1u);
+  }
+  if (skipIdleTiles_) { // constant 30: exl3_gemm_rdna2's SKIP_IDLE
+    entries.push_back({30u, uint32_t(specData.size() * 4), 4});
     specData.push_back(1u);
   }
   VkSpecializationInfo spec{uint32_t(entries.size()), entries.data(),

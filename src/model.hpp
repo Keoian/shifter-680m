@@ -235,6 +235,9 @@ private:
                                bool useShortlist, bool gpuArgmax);
   std::vector<float> qwen4_step(uint32_t token, int stopAfter);
   void qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<ImageSpan> *images = nullptr);
+  void qwen4_prefill_layer_major(const std::vector<uint32_t> &ids, uint32_t c0, uint32_t n);
+  void qwen4_stage_layer(uint32_t layer);
+  void qwen4_unstage_layer(uint32_t layer);
   void qwen4_verify_forward(const std::vector<uint32_t> &tokens,
                             std::vector<std::vector<float>> &outLogits);
   void qwen4_verify_commit(const std::vector<uint32_t> &tokens, uint32_t keep,
@@ -283,6 +286,15 @@ private:
   std::vector<uint32_t> expertLogN_;
   vk::Buffer expertSwapTmp_;           // VRAM, one unit
   vk::Buffer expertTblStage_;          // host copy of the table, source of row updates
+  // Layer-major prefill (discrete GPUs): a layer runs over several chunks before
+  // the next layer, with its host-memory experts copied to VRAM once for all of them.
+  vk::Buffer expertStage_;             // VRAM: one layer's experts
+  vk::Buffer expertStageTbl_;          // host: staged rows, then the true rows, of the whole table
+  vk::Buffer prefillStore_;            // VRAM: per chunk, the regions that live from layer to layer
+  vk::Buffer prefillPleHost_;          // host: n-gram rows of all the chunks
+  uint32_t prefillSlots_ = 0;
+  uint64_t prefillSlotBytes_ = 0;
+  uint64_t prefillSlotOff_[6] = {};    // res, xn, recd, hc_inj, ple_emb, mtp_emb
   uint64_t expertSwaps_ = 0, expertHits_ = 0, expertMisses_ = 0, expertTicks_ = 0;
   // Inside a recording, after the router's top-k (or grouping) of `layer`:
   // keep its picks (n expert ids) or its per-expert counts for the cache.

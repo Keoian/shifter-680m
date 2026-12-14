@@ -843,6 +843,47 @@ void Model::qwen4_place_experts() {
   uint64_t reserve = 256ull << 20;
   if (const char *r = std::getenv("ENGINE_VRAM_RESERVE_MIB"); r && r[0])
     reserve = uint64_t(std::strtoull(r, nullptr, 10)) << 20;
+
+  // Layer-major prefill: ENGINE_PREFILL_SLOTS chunks a pass (0 turns it off).
+  // Host-memory experts cross the bus once per pass instead of once per chunk.
+  {
+    uint32_t slots = gpu_.info().discrete ? 8u : 0u;
+    if (const char *e = std::getenv("ENGINE_PREFILL_SLOTS"); e && e[0])
+      slots = uint32_t(std::strtoul(e, nullptr, 10));
+    if (slots >= 2 && c.pleLayers.size() <= 1) {
+      std::vector<uint64_t> layerBytes(nLayers, 0);
+      for (const Unit &u : units)
+        layerBytes[u.layer] += u.bytes;
+      const uint64_t stageBytes = *std::max_element(layerBytes.begin(), layerBytes.end());
+      const uint64_t B = opt_.chunk, Hd = c.hidden, HCD = uint64_t(c.hcCount) * Hd;
+      const uint64_t sizes[6] = {B * HCD * 4, B * HCD * 2, std::max<uint64_t>(4 * B * Rec4k, B * Rec8k),
+                                 B * c.hcCount * 4, B * Hd * 4, B * Hd * 4};
+      uint64_t at = 0;
+      for (int k = 0; k < 6; ++k) {
+        prefillSlotOff_[k] = at;
+        at += (sizes[k] + 255) & ~uint64_t(255);
+      }
+      prefillSlotBytes_ = at;
+      while (slots >= 2 && uint64_t(slots) * prefillSlotBytes_ > gpu_.info().maxBufferBytes)
+        --slots;
+      expertStage_ = gpu_.alloc_local(stageBytes, "expert stage (VRAM)", reserve);
+      if (expertStage_.buffer)
+        prefillStore_ = gpu_.alloc_local(uint64_t(slots) * prefillSlotBytes_, "prefill store (VRAM)", reserve);
+      if (expertStage_.buffer && prefillStore_.buffer) {
+        prefillSlots_ = slots;
+        expertStageTbl_ = gpu_.alloc_host(uint64_t(nLayers) * 3 * X * 8 * 2, "expert table (staged rows)");
+        if (pleTable_)
+          prefillPleHost_ = gpu_.alloc_host(uint64_t(slots) * B * Hd * 4, "prefill n-gram rows");
+        if (std::getenv("ENGINE_PLACEMENT_LOG"))
+          std::fprintf(stderr, "  layer-major prefill: %u chunks a pass, store %.0f MiB, expert stage %.0f MiB\n",
+                       slots, double(slots) * prefillSlotBytes_ / 1048576.0, stageBytes / 1048576.0);
+      } else {
+        if (expertStage_.buffer) gpu_.free(expertStage_);
+        expertStage_ = {};
+        prefillStore_ = {};
+      }
+    }
+  }
   uint64_t budget = gpu_.device_local_free();
   budget = budget > reserve ? budget - reserve : 0;
   if (const char *r = std::getenv("ENGINE_EXPERT_VRAM_MIB"); r && r[0])
@@ -2673,6 +2714,209 @@ std::vector<float> Model::qwen4_step(uint32_t token, int stopAfter) {
   return logits;
 }
 
+// Copy layer `layer`'s host-memory experts into the VRAM stage and point its
+// table rows there (recorded into the open command buffer). The true rows are
+// kept beside the staged ones for qwen4_unstage_layer().
+void Model::qwen4_stage_layer(uint32_t layer) {
+  const uint32_t X = ck_.config().experts;
+  const size_t row0 = size_t(layer) * 3 * X, nRows = size_t(3) * X, tblRows = expertTblHost_.size();
+  uint64_t *st = static_cast<uint64_t *>(expertStageTbl_.map);
+  uint64_t at = 0;
+  for (uint32_t e = 0; e < X; ++e) {
+    const ExpertUnit &eu = expertUnit_[size_t(layer) * X + e];
+    for (uint32_t t = 0; t < 3; ++t) {
+      const size_t row = (size_t(layer) * 3 + t) * X + e;
+      st[tblRows + row] = expertTblHost_[row];
+      if (eu.vram) {
+        st[row] = expertTblHost_[row];
+      } else {
+        const uint64_t bytes = (uint64_t(eu.bytes[t]) + 63) & ~uint64_t(63);
+        gpu_.copy(expertHost_[eu.arena], eu.off[t], expertStage_, at, bytes);
+        st[row] = expertStage_.address + at;
+        at += bytes;
+      }
+    }
+  }
+  gpu_.copy(expertStageTbl_, row0 * 8, expertTbl_, row0 * 8, nRows * 8);
+  gpu_.barrier();
+}
+
+void Model::qwen4_unstage_layer(uint32_t layer) {
+  const uint32_t X = ck_.config().experts;
+  const size_t row0 = size_t(layer) * 3 * X, nRows = size_t(3) * X, tblRows = expertTblHost_.size();
+  gpu_.barrier();
+  gpu_.copy(expertStageTbl_, (tblRows + row0) * 8, expertTbl_, row0 * 8, nRows * 8);
+  gpu_.barrier();
+}
+
+// Prefill ids[c0, c0 + n) layer by layer: each layer runs over every chunk of
+// the range before the next layer starts. The same kernels see the same inputs
+// in the same order per layer as in the chunk-by-chunk loop, so the results are
+// the same bits; what changes is that a layer's host-memory experts are read
+// across the bus once for the whole range. The regions a chunk carries from
+// layer to layer (res, xn, recd, hc_inj) and its embeddings live in
+// prefillStore_, one slot a chunk; boff_ is pointed at the slot in use.
+void Model::qwen4_prefill_layer_major(const std::vector<uint32_t> &ids, uint32_t c0, uint32_t n) {
+  const auto &c = ck_.config();
+  const uint32_t H = c.hidden, HC = c.hcCount, HCD = HC * H;
+  const uint32_t nAll = uint32_t(ids.size());
+  const uint32_t B = opt_.chunk;
+  const uint32_t nCh = (n + B - 1) / B;
+  const bool lastRange = (c0 + n == nAll);
+  const uint32_t posBase = pos_;
+  const uint64_t BA = batch_.address;
+  static const char *const names[6] = {"res", "xn", "recd", "hc_inj", "ple_emb", "mtp_emb"};
+  struct Restore {
+    std::map<std::string, uint64_t> &m;
+    uint64_t saved[6];
+    ~Restore() {
+      for (int k = 0; k < 6; ++k) m[names[k]] = saved[k];
+    }
+  } restore{boff_, {}};
+  for (int k = 0; k < 6; ++k) restore.saved[k] = boff_.at(names[k]);
+  auto slot_off = [&](uint32_t s, int k) { return uint64_t(s) * prefillSlotBytes_ + prefillSlotOff_[k]; };
+  auto select = [&](uint32_t s) { // BA + boff_[name] lands in slot s of the store
+    for (int k = 0; k < 6; ++k) boff_[names[k]] = prefillStore_.address - BA + slot_off(s, k);
+  };
+  auto chunk_tokens = [&](uint32_t s) { return std::min(B, n - s * B); };
+
+  uint32_t firstPleLayer = c.layers;
+  if (pleTable_)
+    for (uint32_t l : c.pleLayers)
+      if (l < firstPleLayer) firstPleLayer = l;
+  const bool usePle = (pleTable_ != nullptr && firstPleLayer < c.layers);
+  std::future<void> pleFut;
+  if (usePle) {
+    std::array<int32_t, 2> prev2;
+    if (c0 == 0) prev2 = {pleTokenRing_[0], pleTokenRing_[1]};
+    else if (c0 == 1) prev2 = {pleTokenRing_[1], int32_t(ids[0])};
+    else prev2 = {int32_t(ids[c0 - 2]), int32_t(ids[c0 - 1])};
+    float *dst = static_cast<float *>(prefillPleHost_.map);
+    pleFut = std::async(std::launch::async, [this, &ids, c0, n, prev2, dst]() {
+      pleTable_->gather(&ids[c0], n, prev2.data(), dst);
+    });
+  }
+
+  // Embeddings of every chunk into its slot, replicated across the streams.
+  float *embHost = reinterpret_cast<float *>(static_cast<char *>(io_.map) + ioEmbedOff_);
+  for (uint32_t s = 0; s < nCh; ++s) {
+    const uint32_t Tn = chunk_tokens(s), t0c = c0 + s * B;
+    const uint32_t nTh = std::max(1u, std::min<uint32_t>(std::min(16u, std::thread::hardware_concurrency()), Tn / 16u));
+    std::vector<std::thread> eth;
+    auto runSlice = [&](uint32_t ti) {
+      uint32_t a = uint32_t((uint64_t(Tn) * ti) / nTh), b = uint32_t((uint64_t(Tn) * (ti + 1u)) / nTh);
+      for (uint32_t t = a; t < b; ++t)
+        embed_token(ids[t0c + t], embHost + uint64_t(t) * H);
+    };
+    for (uint32_t ti = 1; ti < nTh; ++ti) eth.emplace_back(runSlice, ti);
+    runSlice(0);
+    for (auto &th : eth) th.join();
+    select(s);
+    gpu_.begin();
+    stamps_.clear();
+    stamp("start");
+    gpu_.copy(io_, ioEmbedOff_, prefillStore_, slot_off(s, 5), uint64_t(Tn) * H * 4);
+    gpu_.barrier();
+    HcReplicatePush rp{BA + boff_["mtp_emb"], BA + boff_["res"], H, 0u};
+    gpu_.dispatch(pipe_["q4_hc_replicate"], rp, Tn);
+    gpu_.barrier();
+    gpu_.submit_wait();
+    collect_timing();
+  }
+
+  uint32_t gdnIdx = 0, attnIdx = 0;
+  bool normDone = false, pleUploaded = !usePle;
+  for (uint32_t i = 0; i < c.layers; ++i) {
+    gpu_.begin();
+    stamps_.clear();
+    stamp("start");
+    if (!pleUploaded && i == firstPleLayer) {
+      pleFut.get();
+      for (uint32_t s = 0; s < nCh; ++s)
+        gpu_.copy(prefillPleHost_, uint64_t(s) * B * H * 4, prefillStore_, slot_off(s, 4),
+                  uint64_t(chunk_tokens(s)) * H * 4);
+      gpu_.barrier();
+      pleUploaded = true;
+    }
+    qwen4_stage_layer(i);
+    stamp("moe.stage");
+    bool nextIsPle = usePle && (i + 1 < c.layers) &&
+                     (std::find(c.pleLayers.begin(), c.pleLayers.end(), i + 1) != c.pleLayers.end());
+    uint64_t nextNormW = 0;
+    if (i + 1 < c.layers && !nextIsPle) nextNormW = addr(T4(i + 1) + "hc_attn.norm");
+    else if (i + 1 == c.layers) nextNormW = addr("text.hc_head.norm");
+    for (uint32_t s = 0; s < nCh; ++s) {
+      select(s);
+      qwen4_layer_batch(i, chunk_tokens(s), posBase + s * B, gdnIdx, attnIdx, normDone, nextNormW);
+      if (s + 1 == nCh) qwen4_unstage_layer(i);
+      if (s + 1 == nCh && lastRange && std::getenv("ENGINE_RES_DUMP")) {
+        const uint64_t traceOff = ioLogitsOff_ + uint64_t(mtpEnabled_ ? MaxVerify : 1u) * c.vocab * 4;
+        gpu_.barrier();
+        gpu_.copy(prefillStore_, slot_off(s, 0) + uint64_t(chunk_tokens(s) - 1) * HCD * 4, io_,
+                  traceOff + uint64_t(i) * H * 4, H * 4);
+        gpu_.host_barrier();
+      }
+      gpu_.submit_wait();
+      collect_timing();
+      if (s + 1 < nCh) {
+        gpu_.begin();
+        stamps_.clear();
+        stamp("start");
+      }
+    }
+    normDone = (nextNormW != 0);
+    if (c.fullAttention[i]) ++attnIdx;
+    else ++gdnIdx;
+    emit_prefill_progress(c0, n, nAll, i + 1, c.layers + 1);
+  }
+
+  // The draft head's KV for every chunk in order, then the last token's logits.
+  gpu_.begin();
+  stamps_.clear();
+  stamp("start");
+  if (mtpEnabled_) {
+    qwen4_stage_layer(c.layers);
+    stamp("moe.stage");
+  }
+  for (uint32_t s = 0; s < nCh; ++s) {
+    const uint32_t Tn = chunk_tokens(s), pos0 = posBase + s * B;
+    const bool lastChunk = lastRange && (s + 1 == nCh);
+    select(s);
+    if (mtpEnabled_) {
+      if (pos0 > 0)
+        qwen4_mtp_kv(BA + boff_["mtp_emb"], scratch_.address + off_["mtp_last_h"], 1, pos0 - 1, false, false);
+      gpu_.copy(prefillStore_, slot_off(s, 0) + uint64_t(Tn - 1) * HCD * 4,
+                scratch_, off_["mtp_last_h"], uint64_t(HCD) * 4);
+      gpu_.barrier();
+      if (Tn > 1) {
+        qwen4_mtp_kv(BA + boff_["mtp_emb"] + uint64_t(H) * 4, BA + boff_["res"], Tn - 1, pos0, true, false);
+        stamp("mtp.kv");
+      }
+    }
+    if (lastChunk) {
+      qwen4_head(BA + boff_["xn"] + uint64_t(Tn - 1) * HCD * 2, 1, io_.address + ioLogitsOff_, false, false, false);
+      stamp("head");
+      gpu_.host_barrier();
+    }
+    if (mtpEnabled_ && s + 1 == nCh) qwen4_unstage_layer(c.layers);
+    gpu_.submit_wait();
+    collect_timing();
+    if (lastChunk) {
+      lastLogits_.resize(c.vocab);
+      std::memcpy(lastLogits_.data(), static_cast<const char *>(io_.map) + ioLogitsOff_, uint64_t(c.vocab) * 4);
+    }
+    if (s + 1 < nCh) {
+      gpu_.begin();
+      stamps_.clear();
+      stamp("start");
+    }
+  }
+  emit_prefill_progress(c0, n, nAll, c.layers + 1, c.layers + 1);
+  pleTokenRing_[0] = int32_t(ids[c0 + n - 2]);
+  pleTokenRing_[1] = int32_t(ids[c0 + n - 1]);
+  pos_ += n;
+}
+
 void Model::qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<ImageSpan> *images) {
   if (ids.empty()) return;
   const auto &c = ck_.config();
@@ -2781,16 +3025,28 @@ void Model::qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<Im
     });
   };
 
+  // Ranges of three chunks or more go layer by layer where that is set up
+  // (qwen4_prefill_layer_major); a last short chunk, logprobs, images and
+  // traces take the chunk-by-chunk loop below.
+  const bool layerMajor = prefillSlots_ >= 2 && !lpTargets_ && !hasImages && !opt_.trace && !mropeActive_;
   std::future<void> pleFut;
-  if (usePle)
-    pleFut = launch_ple(0, std::min(opt_.chunk, nAll), 0u);
 
   for (uint32_t chunkIdx = 0, c0 = 0; c0 < nAll; ++chunkIdx, c0 += opt_.chunk) {
     qwen4_expert_cache_tick();
+    // From three chunks up: below that, staging every expert of every layer
+    // costs as much as the chunks' own reads of the experts they use.
+    if (layerMajor && nAll - c0 >= 3 * opt_.chunk) {
+      const uint32_t n = std::min(nAll - c0, prefillSlots_ * opt_.chunk);
+      qwen4_prefill_layer_major(ids, c0, n);
+      c0 += n - opt_.chunk; // the loop adds the last chunk
+      continue;
+    }
     const uint32_t Tn = std::min(opt_.chunk, nAll - c0);
     const uint32_t pos0 = pos_;
     const bool lastChunk = (c0 + Tn == nAll);
     const uint32_t slot = chunkIdx & 1u;
+    if (usePle && !pleFut.valid())
+      pleFut = launch_ple(c0, Tn, slot);
 
     // 1. CPU embed runs concurrently with async NVMe PLE gather (parallelized for EXL3 ngram_codec!)
     float *embHost = reinterpret_cast<float *>(static_cast<char *>(io_.map) + ioEmbedOff_);
@@ -2887,7 +3143,7 @@ void Model::qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<Im
       normDone = (nextNormW != 0);
       if (c.fullAttention[i]) ++attnIdx;
       else ++gdnIdx;
-      if (opt_.trace && lastChunk) { // the last token's residual after each layer, as step() keeps it
+      if ((opt_.trace || std::getenv("ENGINE_RES_DUMP")) && lastChunk) { // the last token's residual after each layer, as step() keeps it
         const uint64_t traceOff = ioLogitsOff_ + uint64_t(mtpEnabled_ ? MaxVerify : 1u) * c.vocab * 4;
         gpu_.copy(batch_, boff_["res"] + uint64_t(Tn - 1) * HCD * 4, io_, traceOff + uint64_t(i) * H * 4, H * 4);
         batchTraced_ = true;
@@ -2964,6 +3220,13 @@ void Model::qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<Im
       pleTokenRing_[1] = int32_t(ids[c0]);
     }
     pos_ += Tn;
+  }
+  if (const char *rd = std::getenv("ENGINE_RES_DUMP")) { // debug: the last token's residual after every layer
+    const uint64_t traceOff = ioLogitsOff_ + uint64_t(mtpEnabled_ ? MaxVerify : 1u) * c.vocab * 4;
+    if (FILE *f = std::fopen(rd, "wb")) {
+      std::fwrite(static_cast<const char *>(io_.map) + traceOff, 1, size_t(c.layers) * H * 4, f);
+      std::fclose(f);
+    }
   }
 }
 

@@ -163,6 +163,7 @@ private:
   bool dumpStats_ = false;
   std::string dumpIsaFilter_;
   bool dotAccSat_ = false; // set spec constant 31 (DOT_ACCSAT) on every pipeline
+  bool skipIdleTiles_ = false; // set spec constant 30 (SKIP_IDLE) on every pipeline
   PFN_vkGetPipelineExecutablePropertiesKHR getExecProps_ = nullptr;
   PFN_vkGetPipelineExecutableStatisticsKHR getExecStats_ = nullptr;
   PFN_vkGetPipelineExecutableInternalRepresentationsKHR getExecIRs_ = nullptr;
