@@ -241,9 +241,30 @@ Gpu::Gpu(bool verbose) {
   qci.queueFamilyIndex = family_;
   qci.queueCount = 1;
   qci.pQueuePriorities = &prio;
+  // A copy-only queue (the card's DMA engine) beside the compute queue: copies
+  // over the bus while the shaders run. On for AMD's own driver on a discrete
+  // card; ENGINE_DMA=0/1 overrides.
+  bool wantDma = info_.amdProprietary && info_.discrete;
+  if (const char *e = std::getenv("ENGINE_DMA"); e && e[0])
+    wantDma = e[0] != '0';
+  dmaFamily_ = UINT32_MAX;
+  if (wantDma)
+    for (uint32_t i = 0; i < qf2.size(); ++i) {
+      const VkQueueFlags f = qf2[i].queueFamilyProperties.queueFlags;
+      if (i != family_ && (f & VK_QUEUE_TRANSFER_BIT) && !(f & (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_GRAPHICS_BIT))) {
+        dmaFamily_ = i;
+        break;
+      }
+    }
+  const float dmaPrio = 1.0f;
+  VkDeviceQueueCreateInfo qcis[2] = {qci, {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}};
+  qcis[1].queueFamilyIndex = dmaFamily_;
+  qcis[1].queueCount = 1;
+  qcis[1].pQueuePriorities = &dmaPrio;
+  f12.timelineSemaphore = dmaFamily_ != UINT32_MAX ? VK_TRUE : VK_FALSE;
   VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f2};
-  dci.queueCreateInfoCount = 1;
-  dci.pQueueCreateInfos = &qci;
+  dci.queueCreateInfoCount = dmaFamily_ != UINT32_MAX ? 2u : 1u;
+  dci.pQueueCreateInfos = qcis;
   dci.enabledExtensionCount = uint32_t(want.size());
   dci.ppEnabledExtensionNames = want.data();
   check(vkCreateDevice(phys_, &dci, nullptr, &device_), "vkCreateDevice");
@@ -276,6 +297,22 @@ Gpu::Gpu(bool verbose) {
   check(vkAllocateCommandBuffers(device_, &cai, cmdRing_.data()), "vkAllocateCommandBuffers(ring)");
   VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
   check(vkCreateFence(device_, &fci, nullptr, &fence_), "vkCreateFence");
+  if (dmaFamily_ != UINT32_MAX) {
+    vkGetDeviceQueue(device_, dmaFamily_, 0, &dmaQueue_);
+    VkCommandPoolCreateInfo dpi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    dpi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    dpi.queueFamilyIndex = dmaFamily_;
+    check(vkCreateCommandPool(device_, &dpi, nullptr, &dmaPool_), "vkCreateCommandPool(dma)");
+    VkCommandBufferAllocateInfo dai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    dai.commandPool = dmaPool_;
+    dai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    dai.commandBufferCount = 1;
+    check(vkAllocateCommandBuffers(device_, &dai, &dmaCmd_), "vkAllocateCommandBuffers(dma)");
+    VkSemaphoreTypeCreateInfo sti{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+    sti.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+    VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &sti};
+    check(vkCreateSemaphore(device_, &sci, nullptr, &dmaSem_), "vkCreateSemaphore(dma)");
+  }
 
   for (int i = 0; i < 5; ++i) {
     VkPushConstantRange r{VK_SHADER_STAGE_COMPUTE_BIT, 0, layoutPush_[i]};
@@ -331,6 +368,8 @@ Gpu::~Gpu() {
   if (!device_)
     return;
   vkDeviceWaitIdle(device_);
+  if (dmaSem_) vkDestroySemaphore(device_, dmaSem_, nullptr);
+  if (dmaPool_) vkDestroyCommandPool(device_, dmaPool_, nullptr);
   if (pipeCache_) {
     if (!pipeCachePath_.empty()) {
       std::size_t sz = 0;
@@ -404,6 +443,12 @@ Buffer Gpu::make(std::size_t bytes, VkMemoryPropertyFlags props, uint32_t type, 
   bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
               VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
               VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+  const uint32_t families[2] = {family_, dmaFamily_};
+  if (dmaQueue_) { // used by both queues, without ownership transfers
+    bci.sharingMode = VK_SHARING_MODE_CONCURRENT;
+    bci.queueFamilyIndexCount = 2;
+    bci.pQueueFamilyIndices = families;
+  }
   check(vkCreateBuffer(device_, &bci, nullptr, &b.buffer), what);
   VkMemoryRequirements req;
   vkGetBufferMemoryRequirements(device_, b.buffer, &req);
@@ -654,6 +699,7 @@ void Gpu::bind_sparse_slices(Buffer &b, uint32_t nSlices, uint64_t sliceStride,
 void Gpu::free(Buffer &b) {
   if (!b.buffer)
     return;
+  dma_wait(); // a copy may still be using it
   if (b.map)
     vkUnmapMemory(device_, b.memory);
   vkDestroyBuffer(device_, b.buffer, nullptr);
@@ -694,12 +740,82 @@ void Gpu::begin_aux() {
   recording_ = true;
 }
 
+// The copy queue. dma_begin() .. dma_copy() .. dma_submit() runs copies beside
+// the compute queue; the next compute submission waits for them on the GPU,
+// unless dma_hold(true) says that what is being submitted does not touch
+// anything the copies do.
+void Gpu::dma_begin() {
+  dma_wait();
+  check(vkResetCommandBuffer(dmaCmd_, 0), "vkResetCommandBuffer(dma)");
+  VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+  bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  check(vkBeginCommandBuffer(dmaCmd_, &bi), "vkBeginCommandBuffer(dma)");
+}
+
+void Gpu::dma_copy(const Buffer &src, std::size_t so, const Buffer &dst, std::size_t dof, std::size_t n) {
+  VkBufferCopy c{so, dof, n};
+  vkCmdCopyBuffer(dmaCmd_, src.buffer, dst.buffer, 1, &c);
+}
+
+void Gpu::dma_barrier() {
+  VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+  mb.srcStageMask = mb.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+  mb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+  mb.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+  VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+  di.memoryBarrierCount = 1;
+  di.pMemoryBarriers = &mb;
+  vkCmdPipelineBarrier2(dmaCmd_, &di);
+}
+
+void Gpu::dma_submit() {
+  check(vkEndCommandBuffer(dmaCmd_), "vkEndCommandBuffer(dma)");
+  const uint64_t value = ++dmaValue_;
+  VkTimelineSemaphoreSubmitInfo ti{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+  ti.signalSemaphoreValueCount = 1;
+  ti.pSignalSemaphoreValues = &value;
+  VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, &ti};
+  si.commandBufferCount = 1;
+  si.pCommandBuffers = &dmaCmd_;
+  si.signalSemaphoreCount = 1;
+  si.pSignalSemaphores = &dmaSem_;
+  check(vkQueueSubmit(dmaQueue_, 1, &si, VK_NULL_HANDLE), "vkQueueSubmit(dma)");
+  dmaInFlight_ = dmaUnseen_ = true;
+}
+
+void Gpu::dma_wait() {
+  if (!dmaInFlight_)
+    return;
+  VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+  wi.semaphoreCount = 1;
+  wi.pSemaphores = &dmaSem_;
+  wi.pValues = &dmaValue_;
+  check(vkWaitSemaphores(device_, &wi, UINT64_MAX), "vkWaitSemaphores(dma)");
+  dmaInFlight_ = false;
+}
+
+void Gpu::attach_dma_wait(VkSubmitInfo &si, DmaWait &w) {
+  if (!dmaUnseen_ || dmaHold_)
+    return;
+  w.value = dmaValue_;
+  w.ti.waitSemaphoreValueCount = 1;
+  w.ti.pWaitSemaphoreValues = &w.value;
+  w.ti.pNext = si.pNext;
+  si.pNext = &w.ti;
+  si.waitSemaphoreCount = 1;
+  si.pWaitSemaphores = &dmaSem_;
+  si.pWaitDstStageMask = &w.stage;
+  dmaUnseen_ = false; // later submissions of the compute queue come after this one
+}
+
 void Gpu::submit_aux() {
   check(vkEndCommandBuffer(cmd_), "vkEndCommandBuffer");
   recording_ = false;
   VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
   si.commandBufferCount = 1;
   si.pCommandBuffers = &cmd_;
+  DmaWait dw;
+  attach_dma_wait(si, dw);
   check(vkQueueSubmit(queue_, 1, &si, VK_NULL_HANDLE), "vkQueueSubmit(aux)");
 }
 
@@ -718,6 +834,8 @@ void Gpu::submit_continue() {
   VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
   si.commandBufferCount = 1;
   si.pCommandBuffers = &cmd_;
+  DmaWait dw;
+  attach_dma_wait(si, dw);
   check(vkQueueSubmit(queue_, 1, &si, VK_NULL_HANDLE), "vkQueueSubmit(continue)");
   cmd_ = cmdRing_[ringNext_++];
   check(vkResetCommandBuffer(cmd_, 0), "vkResetCommandBuffer");
@@ -755,6 +873,8 @@ void Gpu::submit() {
   VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
   si.commandBufferCount = 1;
   si.pCommandBuffers = &cmd_;
+  DmaWait dw;
+  attach_dma_wait(si, dw);
   ++g_submitNo;
   if (submit_log())
     g_submitAt = std::chrono::steady_clock::now();

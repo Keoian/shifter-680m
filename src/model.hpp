@@ -366,7 +366,14 @@ private:
   // keep its picks (n expert ids) or its per-expert counts for the cache.
   void qwen4_log_experts(uint32_t layer, const vk::Buffer &src, uint64_t off, uint32_t n, bool counts);
   // Outside a recording: account the logged picks and swap units if it pays.
-  void qwen4_expert_cache_tick();
+  // beside: run the swaps on the copy queue while the commit and the drafts run
+  // (main layers only; the draft head's experts are left alone).
+  void qwen4_expert_cache_tick(bool beside = false);
+  struct DmaHold { // for submissions that touch no main-layer expert
+    vk::Gpu &g;
+    explicit DmaHold(vk::Gpu &gpu) : g(gpu) { g.dma_hold(true); }
+    ~DmaHold() { g.dma_hold(false); }
+  };
   void qwen4_place_experts();
   // Moves the least used VRAM expert arena to host memory (the KV cache grew
   // and needs the VRAM). False when no expert is left in VRAM.

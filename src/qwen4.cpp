@@ -1398,7 +1398,7 @@ void Model::qwen4_log_experts(uint32_t layer, const vk::Buffer &src, uint64_t of
   expertLogN_[layer] = n;
 }
 
-void Model::qwen4_expert_cache_tick() {
+void Model::qwen4_expert_cache_tick(bool beside) {
   if (!expertLog_.buffer)
     return;
   const auto &c = ck_.config();
@@ -1406,11 +1406,12 @@ void Model::qwen4_expert_cache_tick() {
   const uint32_t *log = static_cast<const uint32_t *>(expertLog_.map);
   std::vector<uint32_t> wanted; // units picked while in host memory
   uint32_t tokens = 0;
-  bool bulk = false;
+  bool bulk = false, mainLayers = false;
   for (uint32_t l = 0; l < expertLogKind_.size(); ++l) {
     const uint8_t kind = expertLogKind_[l];
-    if (!kind)
+    if (!kind || (beside && l >= c.layers))
       continue;
+    mainLayers |= l < c.layers;
     expertLogKind_[l] = 0;
     const uint32_t *row = log + size_t(l) * 256u;
     uint64_t picks = 0;
@@ -1437,8 +1438,9 @@ void Model::qwen4_expert_cache_tick() {
   }
   if (!tokens)
     return;
-  ++expertTicks_;
-  if ((expertTicks_ & 15u) == 0)
+  if (mainLayers) // (the draft head's picks alone are part of a round already counted)
+    ++expertTicks_;
+  if (mainLayers && (expertTicks_ & 15u) == 0)
     qwen4_guests_check("tick");
   // Older uses fade: half as heavy after ENGINE_EXPERT_HALFLIFE tokens. 300 by
   // default: on the same six prompts through the server, 1,000 wrote 30.4 and
@@ -1447,13 +1449,14 @@ void Model::qwen4_expert_cache_tick() {
     const char *hl = std::getenv("ENGINE_EXPERT_HALFLIFE");
     return (hl && hl[0]) ? std::max(1.0, std::atof(hl)) : 300.0;
   }();
-  expertHeatInc_ *= std::pow(2.0, double(tokens) / halfLife);
+  if (mainLayers)
+    expertHeatInc_ *= std::pow(2.0, double(tokens) / halfLife);
   if (expertHeatInc_ > 1e9) {
     for (double &h : expertHeat_)
       h /= expertHeatInc_;
     expertHeatInc_ = 1.0;
   }
-  if (std::getenv("ENGINE_PLACEMENT_LOG") && (expertTicks_ & 63u) == 0) {
+  if (mainLayers && std::getenv("ENGINE_PLACEMENT_LOG") && (expertTicks_ & 63u) == 0) {
     static uint64_t h0 = 0, m0 = 0;
     std::fprintf(stderr, "experts: %.1f%% of reads from VRAM in the last 64 steps (%.1f%% overall), %llu swaps\n",
                  100.0 * double(expertHits_ - h0) / double(std::max<uint64_t>(1, expertHits_ - h0 + expertMisses_ - m0)),
@@ -1484,7 +1487,7 @@ void Model::qwen4_expert_cache_tick() {
   std::vector<uint32_t> victims;
   victims.reserve(expertUnit_.size() / 3);
   for (size_t u = 0; u < expertUnit_.size(); ++u)
-    if (expert_served(expertUnit_[u]))
+    if (expert_served(expertUnit_[u]) && !(beside && u / X >= c.layers))
       victims.push_back(uint32_t(u));
   maxSwaps = std::min(maxSwaps, victims.size());
   if (!maxSwaps)
@@ -1493,6 +1496,11 @@ void Model::qwen4_expert_cache_tick() {
                     [&](uint32_t a, uint32_t b) { return expertHeat_[a] < expertHeat_[b]; });
   uint64_t *tbl = static_cast<uint64_t *>(expertTblStage_.map);
   bool recording = false;
+  auto start = [&] { beside ? gpu_.dma_begin() : gpu_.begin(); };
+  auto copy = [&](const vk::Buffer &src, uint64_t so, const vk::Buffer &dst, uint64_t dof, uint64_t n) {
+    beside ? gpu_.dma_copy(src, so, dst, dof, n) : gpu_.copy(src, so, dst, dof, n);
+  };
+  auto fence = [&] { beside ? gpu_.dma_barrier() : gpu_.barrier(); };
   for (size_t i = 0; i < maxSwaps; ++i) {
     const uint32_t hu = wanted[i], vu = victims[i];
     // Worth the two copies only when clearly more used than what it evicts.
@@ -1505,7 +1513,7 @@ void Model::qwen4_expert_cache_tick() {
     ExpertUnit &h = expertUnit_[hu], &v = expertUnit_[vu];
     if (v.guest >= 0) { // a guest gives its slot up for nothing: one copy in, no copy out
       if (!recording) {
-        gpu_.begin();
+        start();
         recording = true;
       }
       GuestSlot &g = expertGuest_[size_t(v.guest)];
@@ -1513,15 +1521,15 @@ void Model::qwen4_expert_cache_tick() {
         expertGuest_[size_t(h.guest)].unit = -1;
       uint64_t at = g.off;
       for (uint32_t t = 0; t < 3; ++t) {
-        gpu_.copy(expertHost_[h.arena], h.off[t], g.buf, at, pad64(h.bytes[t]));
+        copy(expertHost_[h.arena], h.off[t], g.buf, at, pad64(h.bytes[t]));
         const size_t rh = (size_t(hu) / X * 3 + t) * X + hu % X, rv = (size_t(vu) / X * 3 + t) * X + vu % X;
         tbl[rh] = expertTblHost_[rh] = g.buf.address + at;
         tbl[rv] = expertTblHost_[rv] = expertHost_[v.arena].address + v.off[t];
-        gpu_.copy(expertTblStage_, rh * 8, expertTbl_, rh * 8, 8);
-        gpu_.copy(expertTblStage_, rv * 8, expertTbl_, rv * 8, 8);
+        copy(expertTblStage_, rh * 8, expertTbl_, rh * 8, 8);
+        copy(expertTblStage_, rv * 8, expertTbl_, rv * 8, 8);
         at += pad64(h.bytes[t]);
       }
-      gpu_.barrier();
+      fence();
       g.unit = int32_t(hu);
       h.guest = v.guest;
       v.guest = -1;
@@ -1531,7 +1539,7 @@ void Model::qwen4_expert_cache_tick() {
     if (h.bytes[0] != v.bytes[0] || h.bytes[1] != v.bytes[1] || h.bytes[2] != v.bytes[2])
       continue;
     if (!recording) {
-      gpu_.begin();
+      start();
       recording = true;
     }
     if (h.guest >= 0) { // moving into VRAM for good: its guest slot is free again
@@ -1541,19 +1549,19 @@ void Model::qwen4_expert_cache_tick() {
     const vk::Buffer &vb = expertVram_[v.arena], &hb = expertHost_[h.arena];
     uint64_t tmpAt = 0;
     for (uint32_t t = 0; t < 3; ++t) { // the VRAM unit steps aside
-      gpu_.copy(vb, v.off[t], expertSwapTmp_, tmpAt, v.bytes[t]);
+      copy(vb, v.off[t], expertSwapTmp_, tmpAt, v.bytes[t]);
       tmpAt += (uint64_t(v.bytes[t]) + 63) & ~uint64_t(63);
     }
-    gpu_.barrier();
+    fence();
     for (uint32_t t = 0; t < 3; ++t)
-      gpu_.copy(hb, h.off[t], vb, v.off[t], h.bytes[t]);
-    gpu_.barrier();
+      copy(hb, h.off[t], vb, v.off[t], h.bytes[t]);
+    fence();
     tmpAt = 0;
     for (uint32_t t = 0; t < 3; ++t) {
-      gpu_.copy(expertSwapTmp_, tmpAt, hb, h.off[t], v.bytes[t]);
+      copy(expertSwapTmp_, tmpAt, hb, h.off[t], v.bytes[t]);
       tmpAt += (uint64_t(v.bytes[t]) + 63) & ~uint64_t(63);
     }
-    gpu_.barrier();
+    fence();
     std::swap(h.vram, v.vram);
     std::swap(h.arena, v.arena);
     for (uint32_t t = 0; t < 3; ++t) {
@@ -1561,14 +1569,18 @@ void Model::qwen4_expert_cache_tick() {
       const size_t rh = (size_t(hu) / X * 3 + t) * X + hu % X, rv = (size_t(vu) / X * 3 + t) * X + vu % X;
       tbl[rh] = expertTblHost_[rh] = expertVram_[h.arena].address + h.off[t];
       tbl[rv] = expertTblHost_[rv] = expertHost_[v.arena].address + v.off[t];
-      gpu_.copy(expertTblStage_, rh * 8, expertTbl_, rh * 8, 8);
-      gpu_.copy(expertTblStage_, rv * 8, expertTbl_, rv * 8, 8);
+      copy(expertTblStage_, rh * 8, expertTbl_, rh * 8, 8);
+      copy(expertTblStage_, rv * 8, expertTbl_, rv * 8, 8);
     }
     ++expertSwaps_;
   }
   if (recording) {
-    gpu_.barrier();
-    gpu_.submit_wait();
+    if (beside) {
+      gpu_.dma_submit();
+    } else {
+      gpu_.barrier();
+      gpu_.submit_wait();
+    }
   }
 }
 
@@ -2889,6 +2901,7 @@ void Model::qwen4_mtp_draft_forward(uint32_t token, uint32_t mtpPos, bool useCha
   const bool doShort = useShortlist && !mtpVocabIds_.empty() && mtpHeadCore_.buffer != VK_NULL_HANDLE;
   const uint32_t outRows = doShort ? uint32_t(mtpVocabIds_.size()) : c.vocab;
   ensure_kv(mtpPos + 1);
+  DmaHold hold(gpu_); // only the draft head's own experts
   if (mropeActive_) {
     uint32_t rp = uint32_t(int64_t(mtpPos) + ropeDelta_);
     std::array<uint32_t, 4> c4{rp, rp, rp, 0u};
@@ -3787,6 +3800,12 @@ void Model::qwen4_verify_forward(const std::vector<uint32_t> &tokens,
   collect_timing();
 
   lastVerifyT_ = Tn;
+  // The picks are in: swap experts on the copy queue while the CPU samples and
+  // the commit and the next drafts run. ENGINE_EXPERT_BESIDE=0: before the next
+  // verify step, with the GPU otherwise idle, as without a copy queue.
+  static const bool beside = !(std::getenv("ENGINE_EXPERT_BESIDE") && std::getenv("ENGINE_EXPERT_BESIDE")[0] == '0');
+  if (beside && gpu_.has_dma())
+    qwen4_expert_cache_tick(true);
   if (outLogits.size() < Tn) // grow only: the callers keep these 1 MB vectors from round to round
     outLogits.resize(Tn);
   const float *src = reinterpret_cast<const float *>(static_cast<const char *>(io_.map) + ioLogitsOff_);
@@ -3813,6 +3832,7 @@ void Model::qwen4_verify_commit(const std::vector<uint32_t> &tokens, uint32_t ke
       embed_token(tokens[firstMtp + k], embHost + uint64_t(k) * H);
   }
 
+  DmaHold hold(gpu_); // touches no expert
   gpu_.begin();
   if (keep == lastVerifyT_) {
     // Full accept: zero-copy swap of state_ and specState_ (covers all 30 GDN states + PLE conv ring!)

@@ -116,6 +116,13 @@ public:
   void submit_aux(); // end & submit auxiliary cmdbuf without waiting; pair with begin_cont()
   void begin_cont(); // resume recording in main cmdbuf after submit_aux() (keeps timestamps)
   void submit_continue(); // submit what is recorded, keep recording (see vk.cpp)
+  bool has_dma() const { return dmaQueue_ != VK_NULL_HANDLE; }
+  void dma_begin();
+  void dma_copy(const Buffer &src, std::size_t so, const Buffer &dst, std::size_t dof, std::size_t n);
+  void dma_barrier();
+  void dma_submit();
+  void dma_wait();                              // on the CPU
+  void dma_hold(bool on) { dmaHold_ = on; }     // submissions from here on need not wait for the copies
   void set_spin(bool on) { spin_ = on; } // poll the fence in wait() (the writing path)
   void dispatch(const Pipeline &p, const void *push, uint32_t gx, uint32_t gy = 1,
                 uint32_t gz = 1);
@@ -183,6 +190,21 @@ private:
   std::array<VkCommandBuffer, 24> cmdRing_{};
   size_t ringNext_ = 0;
   bool spin_ = false;
+  uint32_t dmaFamily_ = UINT32_MAX;
+  VkQueue dmaQueue_ = VK_NULL_HANDLE;
+  VkCommandPool dmaPool_ = VK_NULL_HANDLE;
+  VkCommandBuffer dmaCmd_ = VK_NULL_HANDLE;
+  VkSemaphore dmaSem_ = VK_NULL_HANDLE; // timeline
+  uint64_t dmaValue_ = 0;
+  bool dmaInFlight_ = false; // the CPU has not seen the last copies finish
+  bool dmaUnseen_ = false;   // no compute submission waits for them yet
+  bool dmaHold_ = false;
+  struct DmaWait {
+    VkTimelineSemaphoreSubmitInfo ti{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+    uint64_t value = 0;
+    VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+  };
+  void attach_dma_wait(VkSubmitInfo &si, DmaWait &w);
   VkCommandBuffer cmdAux_ = VK_NULL_HANDLE;
   VkCommandBuffer cmd_ = VK_NULL_HANDLE;
   VkFence fence_ = VK_NULL_HANDLE;
