@@ -84,4 +84,17 @@ private:
   uint32_t batchNo_ = 0;
 };
 
+// Leaving in order. Windows ends a console program at once on Ctrl+C, on the
+// window's X, at log-off and at shutdown; in the middle of a verify step that
+// may leave the card waiting for an event nobody will set. With install() the
+// step in progress is finished, no new one begins, and then the process ends
+// (after 3 s at the latest, with every event set). Nothing can be done about a
+// process that is terminated from outside (Task Manager, taskkill /F).
+namespace leaving {
+void install();
+void enter(); // a verify step begins; does not return once the program is leaving
+void exit();  // its fence has passed
+void on_timeout(std::function<void()> setAllEvents);
+} // namespace leaving
+
 } // namespace cpux

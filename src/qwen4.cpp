@@ -542,6 +542,7 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
     std::fprintf(stderr, "uploads: %llu read back, %llu lost\n", (unsigned long long)gpu_.verified_uploads(),
                  (unsigned long long)gpu_.lost_uploads());
   qwen4_cpu_setup();
+  cpux::leaving::install();
   if (opt_.verbose)
     std::fprintf(stderr,
                  "qwen4: %u layers (%u GDN + %u QSA%s), resident %.2f GiB, state %.1f MiB, kv %.1f MiB (%u pos%s)\n",
@@ -4189,6 +4190,9 @@ void Model::qwen4_cpu_setup() {
   for (VkEvent &ev : cpuEvents_)
     if (vkCreateEvent(gpu_.device_handle(), &eci, nullptr, &ev) != VK_SUCCESS)
       throw sq::Error("vkCreateEvent failed");
+  cpux::leaving::on_timeout([this] {
+    for (VkEvent ev : cpuEvents_) vkSetEvent(gpu_.device_handle(), ev);
+  });
   const uint32_t X = c.experts;
   cpuPool_ = std::make_unique<cpux::Pool>(
       gpu_.device_handle(), num("ENGINE_CPU_EXPERTS", 0, 64), static_cast<const volatile uint32_t *>(cpuBox_.map), c.hidden,
@@ -4269,6 +4273,7 @@ void Model::qwen4_verify_forward(const std::vector<uint32_t> &tokens,
     pleTable_->gather(tokens.data(), Tn, pleTokenRing_, pleHost);
   }
 
+  cpux::leaving::enter();
   qwen4_cpu_arm();
   stamps_.clear();
   timing_.clear();
@@ -4321,6 +4326,7 @@ void Model::qwen4_verify_forward(const std::vector<uint32_t> &tokens,
   gpu_.submit_wait();
   collect_timing();
   qwen4_cpu_stop();
+  cpux::leaving::exit();
 
   lastVerifyT_ = Tn;
   // The picks are in: swap experts on the copy queue while the CPU samples and

@@ -1,6 +1,9 @@
 #include "cpu_experts.hpp"
 
 #include <immintrin.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -203,5 +206,50 @@ void Pool::work() {
         _mm_pause();
   }
 }
+
+namespace leaving {
+static std::atomic<bool> g_leaving{false}, g_inStep{false};
+static std::function<void()> g_setAll;
+
+void on_timeout(std::function<void()> setAllEvents) { g_setAll = std::move(setAllEvents); }
+
+void enter() {
+  g_inStep = true; // before the test, so that the handler sees the step or the step sees the handler
+  if (g_leaving) {
+    g_inStep = false;
+    for (;;)
+      std::this_thread::sleep_for(std::chrono::seconds(1)); // the handler ends the process
+  }
+}
+
+void exit() { g_inStep = false; }
+
+#ifdef _WIN32
+static BOOL WINAPI on_console_event(DWORD type) {
+  if (g_leaving.exchange(true))
+    return TRUE;
+  const char *what = type == CTRL_C_EVENT ? "Ctrl+C" : type == CTRL_BREAK_EVENT ? "Ctrl+Break" : type == CTRL_CLOSE_EVENT ? "window closed"
+                     : type == CTRL_LOGOFF_EVENT ? "log-off" : "shutdown";
+  const auto t0 = std::chrono::steady_clock::now();
+  const bool inStep = g_inStep;
+  auto ms = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); };
+  while (g_inStep && ms() < 3000.0)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  const bool late = g_inStep;
+  if (late && g_setAll) {
+    g_setAll();
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  }
+  std::fprintf(stderr, "leaving (%s): %s, %.0f ms\n", what,
+               late ? "the step did not end, its events are set" : inStep ? "finished the step in progress" : "no step in progress", ms());
+  std::fflush(stderr);
+  TerminateProcess(GetCurrentProcess(), 0);
+  return TRUE;
+}
+void install() { SetConsoleCtrlHandler(on_console_event, TRUE); }
+#else
+void install() {}
+#endif
+} // namespace leaving
 
 } // namespace cpux
