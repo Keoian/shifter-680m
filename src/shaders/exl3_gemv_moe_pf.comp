@@ -13,6 +13,7 @@ layout(local_size_x = 128) in;
 layout(constant_id = 0) const uint BITS = 3;   // 3 or 4
 layout(constant_id = 1) const uint MAX_N = 5;  // most tokens in one pass, 2..5 (more tokens, more registers)
 
+
 layout(push_constant, scalar) uniform P {
   uint64_t trellis, a_rec, svh, out_, actExp, cntBuf, offBuf;
   uint K, N, expertStrideBytes, aStrideB, outStride, outColOff, T;
@@ -34,6 +35,7 @@ void main() {
   uint64_t tBase = exl3_expert_base(p.trellis, expert, p.expertStrideBytes);
   if (nTok == 0u) return;
 
+  exl3_zero = p.K >> 24u;
   uint KT = p.K >> 4u;
   uint NT = p.N >> 4u;
   uint m = lane & 3u;

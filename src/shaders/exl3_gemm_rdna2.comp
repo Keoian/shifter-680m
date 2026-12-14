@@ -60,6 +60,7 @@ void store_i8_quads(uint b0, uint b1, uint b2, uint b3,
 }
 
 void main() {
+  exl3_zero = p.K >> 24u;  // see mul1_hash_at
   uint tid = gl_LocalInvocationID.x;
   uint sg = gl_SubgroupID;
   uint lane = gl_SubgroupInvocationID;

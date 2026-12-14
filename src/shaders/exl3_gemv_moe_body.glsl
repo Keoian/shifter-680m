@@ -5,6 +5,14 @@
   [[unroll]] for (uint t = 0u; t < TN; ++t)
     [[unroll]] for (uint ni = 0u; ni < TILES_W; ++ni) acc[t][ni] = ivec2(0);
 
+  uint nhi[TILES_W], nlo[TILES_W];  // the next tile row, loaded a step ahead
+  {
+    U32 T = U32(tBase + uint64_t((sg * NT + nb0) * TILE_U32 * 4u));
+    [[unroll]] for (uint ni = 0u; ni < TILES_W; ++ni) {
+      nhi[ni] = T.v[ni * TILE_U32 + wHi];
+      nlo[ni] = T.v[ni * TILE_U32 + wLo];
+    }
+  }
   for (uint kt = sg; kt < KT; kt += 4u) {
     int s[TN][4];
     [[unroll]] for (uint t = 0u; t < TN; ++t) {
@@ -15,23 +23,27 @@
       s[t][2] = int(splat_u8(b23));
       s[t][3] = int(splat_u8(b23 >> 8u));
     }
-    U32 T = U32(tBase + uint64_t((kt * NT + nb0) * TILE_U32 * 4u));
     uint hi[TILES_W], lo[TILES_W];
+    uint kn = min(kt + 4u, KT - 4u + sg);
+    U32 T = U32(tBase + uint64_t((kn * NT + nb0) * TILE_U32 * 4u));
     [[unroll]] for (uint ni = 0u; ni < TILES_W; ++ni) {
-      hi[ni] = T.v[ni * TILE_U32 + wHi];
-      lo[ni] = T.v[ni * TILE_U32 + wLo];
+      hi[ni] = nhi[ni];
+      lo[ni] = nlo[ni];
+      nhi[ni] = T.v[ni * TILE_U32 + wHi];
+      nlo[ni] = T.v[ni * TILE_U32 + wLo];
     }
     [[unroll]] for (uint ni = 0u; ni < TILES_W; ++ni) {
       uint t3, t7;  // the lane's eight codes: 0..2 from t3, 3..7 from t7
       if (BITS == 3u) {
         uint64_t m64 = (uint64_t(hi[ni]) << 32ul) | uint64_t(lo[ni]);
-        t7 = uint(m64 >> sh);
-        t3 = uint(m64 >> (sh + 9u));
+        uvec2 x = unpackUint2x32(m64 >> sh);
+        t7 = x.x;
+        t3 = (x.y << 23u) | (x.x >> 9u);
       } else {
         t7 = lo[ni];
         t3 = (lo[ni] >> 16u) | (hi[ni] << 16u);
       }
-      int p0 = int(mul1_hash_at(t3, BITS == 3u ? 12u : 12u) ^ 0x80808080u);
+      int p0 = int(mul1_hash_at(t3, 12u) ^ 0x80808080u);
       int p1 = int(mul1_hash_at(t3, BITS == 3u ? 9u : 8u) ^ 0x80808080u);
       int p2 = int(mul1_hash_at(t3, BITS == 3u ? 6u : 4u) ^ 0x80808080u);
       int p3 = int(mul1_hash_at(t7, BITS * 4u) ^ 0x80808080u);
@@ -46,17 +58,19 @@
     }
   }
 
-  [[unroll]] for (uint t = 0u; t < TN; ++t) {
-    float q1s = F32(aBase + uint64_t(t * p.aStrideB)).v[0];
+  [[unroll]] for (uint t = 0u; t < TN; ++t)
     [[unroll]] for (uint ni = 0u; ni < TILES_W; ++ni) {
-      ivec2 a = acc[t][ni];
-      a += subgroupShuffleXor(a, 1u);
-      a += subgroupShuffleXor(a, 2u);
-      if (m == 0u) {
-        vec2 val = MUL1_K_INV * (q1s * vec2(a));
+      acc[t][ni] += subgroupShuffleXor(acc[t][ni], 1u);
+      acc[t][ni] += subgroupShuffleXor(acc[t][ni], 2u);
+    }
+  float q1s[TN];
+  [[unroll]] for (uint t = 0u; t < TN; ++t) q1s[t] = F32(aBase + uint64_t(t * p.aStrideB)).v[0];
+  if (m == 0u) {
+    [[unroll]] for (uint t = 0u; t < TN; ++t)
+      [[unroll]] for (uint ni = 0u; ni < TILES_W; ++ni) {
+        vec2 val = MUL1_K_INV * (q1s[t] * vec2(acc[t][ni]));
         s_red[t][sg][ni * 16u + col0] = val.x;
         s_red[t][sg][ni * 16u + col0 + 8u] = val.y;
       }
-    }
   }
 }

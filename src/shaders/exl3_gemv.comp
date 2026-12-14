@@ -52,6 +52,7 @@ void acc_tile_dp4a(uint h0, uint h1, uint h2, uint h3,
 }
 
 void main() {
+  exl3_zero = p.K >> 24u;  // see mul1_hash_at
   uint sg = gl_SubgroupID;
   uint lane = gl_SubgroupInvocationID;
   uint nWave = sg & (N_WAVES - 1u);

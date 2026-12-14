@@ -64,6 +64,7 @@ void decode_b5_i8(uint sg, uint baseOff, uint k5_idx0, uint k5_idx1, uint k5_idx
 }
 
 void main() {
+  exl3_zero = p.K >> 24u;  // see mul1_hash_at
   uint sg = gl_SubgroupID;
   uint lane = gl_SubgroupInvocationID;
   uint nWave = sg & (N_WAVES - 1u);

@@ -27,16 +27,20 @@ uint mul1_hash(uint w) {
 }
 
 // mul1_hash((t >> at) & 0xFFFF). A 32-bit multiply runs at a quarter of the rate
-// of other instructions on RDNA1, a 24-bit one at full rate, so on AMD's own
-// driver (DOT_ACCSAT, see common.glsl) the product is put together from the
+// of other instructions on RDNA1, 16- and 24-bit ones at full rate, so on AMD's
+// own driver (DOT_ACCSAT, see common.glsl) the product is put together from the
 // constant's low 24 bits and its top byte: w * 0x83DCD12D = w * 0xDCD12D +
-// ((w * 0x83) << 24) mod 2^32, checked for all 65,536 codes. Only with at > 0:
-// the compiler (23.9.3) does not see that t & 0xFFFF fits 24 bits and would
-// make two slow multiplies of it.
+// ((w * 0x8300 mod 2^16) << 16), checked for all 65,536 codes. That compiles to
+// v_bfe, v_pk_mul_lo_u16 and v_mad_u32_u24.
+// The compiler (23.9.3) does not see that t & 0xFFFF fits 24 bits and makes a
+// slow multiply of it, but it does see it for a shift by an unknown amount: a
+// kernel that sets exl3_zero to a 0 the compiler cannot predict gets the fast
+// form for at = 0 too.
+uint exl3_zero = 0u;
 uint mul1_hash_at(uint t, uint at) {
-  uint w = (t >> at) & 0xFFFFu;
-  if (DOT_ACCSAT != 0u && at > 0u)
-    return w * 0xDCD12Du + ((w * 0x83u) << 24u);
+  uint w = (at == 0u ? t >> exl3_zero : t >> at) & 0xFFFFu;
+  if (DOT_ACCSAT != 0u)
+    return w * 0xDCD12Du + packUint2x16(u16vec2(uint16_t(w)) * u16vec2(uint16_t(0), uint16_t(0x8300)));
   return w * 0x83DCD12Du;
 }
 
