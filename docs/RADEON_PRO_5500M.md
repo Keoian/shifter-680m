@@ -19,14 +19,14 @@ started at 74 C GPU or cooler. Reading = prompt tokens / time to first token.
 |---|---:|---:|---:|---:|
 | reading, 1K | **405 tok/s** (391-428) | 248 | 146 (102-169) | 88 |
 | reading, 6K | **515** (513-522) | 286 | 210 (203-238) | 58 |
-| reading, 27K | **510** (501-510) | 279 | 213 (200-214) | about 35 (not finished) |
-| reading, 61K | **479** (466-480) | 267 | 183 | not run |
+| reading, 27K | **510** (501-510) | 279 | 213 (200-214) | 27.6 |
+| reading, 61K | **479** (466-480) | 267 | 213 (183-219) | 17.2 |
 | writing, 1K | **37.9 tok/s** (33.4-38.2) | 25.8 | 29.0 (25.4-29.6) | 12.8 |
 | writing, 6K | **35.5** (35.0-36.0) | 22.4 | 24.2 (22.0-24.8) | 11.8 |
-| writing, 27K | **31.5** (30.8-31.8) | 19.9 | 24.0 (21.3-24.1) | not run |
-| writing, 61K | **29.1** (27.9-30.5) | 18.5 | 18.7 | not run |
+| writing, 27K | **31.5** (30.8-31.8) | 19.9 | 24.0 (21.3-24.1) | 11.2 |
+| writing, 61K | **29.1** (27.9-30.5) | 18.5 | 19.5 (18.7-19.6) | 9.0 |
 | time to first token, 1K / 6K | **2.6 s / 12.1 s** | 4.4 s / 22.0 s | 7.3 s / 29.1 s | 13.3 s / 115 s |
-| time to first token, 27K / 61K | **51 s / 128 s** | 93 s / 230 s | 121 s / 335 s | over 9 min / not run |
+| time to first token, 27K / 61K | **51 s / 128 s** | 93 s / 230 s | 121 s / 282 s | 938 s / 3,559 s |
 | coding test (24 tasks) | 23 passed, **40.4 tok/s** per whole request | 23 passed, 32.6 | 23 passed at 29.9, then 21 passed at 27.7 | not run |
 | perplexity (24 chunks of 512) | 3.610 batched, 3.609 speculative path | the same | not measured on this text | 3.535 +/- 0.100 (CPU) |
 | RAM free while serving | 15.1-15.8 GB (14.2 after a long context) | 15.9-17.2 GB | 11.2-12.9 GB | 8.4-11.0 GB |
@@ -37,13 +37,10 @@ What the rows are, and are not:
 
 - Every engine got the same prompts (`--fixed`), 300 output tokens, temperature 0. "shifter
   now" is capacity 131,072, chunk 2048, the settings of section 4, three requests at each
-  size (median and range). PolyStrata: three requests at 1K, 6K and 27K, one at 61K
-  (183 tok/s read, 18.7 write; an earlier request on other text gave 209 and 21.3; three
-  more 27K and 61K requests failed with `save rows: invalid argument`). Its coding test was
-  run twice, hours apart: 23 of 24 and 21 of 24. llama.cpp: two requests at 1K and 6K, left
-  to choose its own offload; on the 27K prompt (32K context) it had read 18,445 tokens in
-  533 s, 34.6 tok/s and falling, when the client's 9 minutes ran out, so it has no writing
-  figure there, and 61K was not attempted.
+  size (median and range). PolyStrata: three requests at each size; two more of its long
+  requests failed with `save rows: invalid argument`. Its coding test was run twice, hours
+  apart: 23 of 24 and 21 of 24. llama.cpp: two requests at 1K and 6K with a 16K context,
+  one at 27K (32K context) and one at 61K (70K context), left to choose its own offload.
 - Two runs of the same shifter build on the same prompts differ by up to 2 tok/s in writing
   (the card's temperature, and what else the CPU is doing).
 - The coding test gives the same 5,573 tokens as on the first port (the same task fails);
