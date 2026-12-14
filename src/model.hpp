@@ -323,7 +323,7 @@ private:
   void qwen4_alloc_kv();
   void qwen4_trim_kv();
   std::vector<GuestSlot> expertGuest_;
-  struct BatchLend { uint64_t off, bytes, rowBytes; };
+  struct BatchLend { uint64_t off, bytes, rowBytes; uint32_t firstRow; };
   std::vector<BatchLend> batchLend_; // scratch regions indexed by token row, whose tails can hold guests
   void qwen4_guests_fill();
   // storeToo: the prefill store and stage are about to be used; batchRows: so

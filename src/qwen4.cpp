@@ -256,12 +256,15 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   } else {
     // RDNA2: one Wave32 dp4a kernel (TN = 128, TM = 64) serves both the 128-wide
     // and the 32-row-format call sites; SW only affects L2 tile locality.
-    pipe_["gemm_i8_128"] = mk("gemm_i8_rdna2", sizeof(GemmPush), {4u, 0u, Rec4k});
-    pipe_["gemm_i8_128_h"] = mk("gemm_i8_rdna2", sizeof(GemmPush), {4u, 1u, Rec4k});
-    pipe_["gemm_i8_128_8k"] = mk("gemm_i8_rdna2", sizeof(GemmPush), {4u, 0u, Rec8k});
-    pipe_["gemm8_32"] = mk("gemm_i8_rdna2", sizeof(GemmPush), {4u, 0u, Rec4k});
-    pipe_["gemm8_32_h"] = mk("gemm_i8_rdna2", sizeof(GemmPush), {4u, 1u, Rec4k});
-    pipe_["gemm8_32_8k"] = mk("gemm_i8_rdna2", sizeof(GemmPush), {4u, 0u, Rec8k});
+    // Tile order: groups of 2 columns of workgroups on AMD's own driver (the
+    // 2,048-row shapes run 10% faster than with 4, the larger ones the same).
+    const uint32_t sw = gpu_.info().amdProprietary ? 2u : 4u;
+    pipe_["gemm_i8_128"] = mk("gemm_i8_rdna2", sizeof(GemmPush), {sw, 0u, Rec4k});
+    pipe_["gemm_i8_128_h"] = mk("gemm_i8_rdna2", sizeof(GemmPush), {sw, 1u, Rec4k});
+    pipe_["gemm_i8_128_8k"] = mk("gemm_i8_rdna2", sizeof(GemmPush), {sw, 0u, Rec8k});
+    pipe_["gemm8_32"] = mk("gemm_i8_rdna2", sizeof(GemmPush), {sw, 0u, Rec4k});
+    pipe_["gemm8_32_h"] = mk("gemm_i8_rdna2", sizeof(GemmPush), {sw, 1u, Rec4k});
+    pipe_["gemm8_32_8k"] = mk("gemm_i8_rdna2", sizeof(GemmPush), {sw, 0u, Rec8k});
   }
 
   // GDN (Qwen4: tiled kh = h % 16, sigmoid gate)
@@ -1069,7 +1072,7 @@ void Model::qwen4_place_experts() {
     // The scratch tails: from 64 token rows in (verify uses MaxVerify = 8).
     if (!(std::getenv("ENGINE_EXPERT_GUESTS") && std::getenv("ENGINE_EXPERT_GUESTS")[0] == '1'))
       for (const BatchLend &r : batchLend_)
-        qwen4_guest_slots_add(batch_, r.off + 64 * r.rowBytes, r.off + r.bytes, true, r.off, r.rowBytes, -1);
+        qwen4_guest_slots_add(batch_, r.off + uint64_t(r.firstRow) * r.rowBytes, r.off + r.bytes, true, r.off, r.rowBytes, -1);
     const uint64_t unitMax = expertUnitMax_;
     qwen4_guests_fill();
     if (std::getenv("ENGINE_PLACEMENT_LOG"))
@@ -1216,7 +1219,7 @@ bool Model::qwen4_shrink_prefill() {
     qwen4_alloc_batch();
     qwen4_prefill_slot_geometry();
     for (const BatchLend &r : batchLend_)
-      qwen4_guest_slots_add(batch_, r.off + 64 * r.rowBytes, r.off + r.bytes, true, r.off, r.rowBytes, -1);
+      qwen4_guest_slots_add(batch_, r.off + uint64_t(r.firstRow) * r.rowBytes, r.off + r.bytes, true, r.off, r.rowBytes, -1);
     if (opt_.verbose)
       std::fprintf(stderr, "prefill: chunk down to %u tokens to make room for the KV cache\n", opt_.chunk);
   };
@@ -1254,7 +1257,7 @@ void Model::qwen4_restore_prefill() {
       qwen4_alloc_batch();
       qwen4_prefill_slot_geometry();
       for (const BatchLend &r : batchLend_)
-        qwen4_guest_slots_add(batch_, r.off + 64 * r.rowBytes, r.off + r.bytes, true, r.off, r.rowBytes, -1);
+        qwen4_guest_slots_add(batch_, r.off + uint64_t(r.firstRow) * r.rowBytes, r.off + r.bytes, true, r.off, r.rowBytes, -1);
       if (opt_.verbose)
         std::fprintf(stderr, "prefill: chunk back to %u tokens\n", opt_.chunk);
     }
@@ -1633,9 +1636,11 @@ void Model::qwen4_alloc_batch() {
   // steps and reports any that something wrote over.
   batchLend_.clear();
   if (batch_.deviceLocal)
-    // Not "conv": qwen4_verify_commit replays the GDN layers into its first 30 * MaxVerify rows.
+    // "conv" is lent from row 256 only: qwen4_verify_commit replays the GDN
+    // layers into its first 30 * MaxVerify rows (the others from row 64).
     for (const char *nm : {"res", "xn", "hc_gate", "ple_key", "ple_gated", "ple_norm", "big", "gu", "yd",
-                           "mtp_cat", "q", "attn_o", "z", "gated", "qh", "rece"}) {
+                           "mtp_cat", "q", "attn_o", "z", "gated", "qh", "rece", "conv",
+                           "cur", "xrot", "tmp", "gus", "ys", "ple_val"}) {
       auto it = boff_.find(nm);
       auto nx = std::next(it);
       uint64_t end = at;
@@ -1643,7 +1648,7 @@ void Model::qwen4_alloc_batch() {
         if (kv.second > it->second && kv.second < end) end = kv.second;
       (void)nx;
       const uint64_t bytes = end - it->second;
-      batchLend_.push_back({it->second, bytes, bytes / B});
+      batchLend_.push_back({it->second, bytes, bytes / B, std::strcmp(nm, "conv") == 0 ? 256u : 64u});
       if (std::getenv("ENGINE_PLACEMENT_LOG"))
         std::fprintf(stderr, "  scratch region %-10s at %llu, %llu bytes a row\n", nm,
                      (unsigned long long)it->second, (unsigned long long)(bytes / B));
