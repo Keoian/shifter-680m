@@ -315,6 +315,28 @@ the experts that are *missing* are the rare ones. Five points at 71 tokens are 5
 ms of 551. For the 5 tokens of a verify step one guess in four would be right, so the
 copies would cost more than they save.
 
+Open, and a choice rather than tuning: **fewer bits for the dense weights.** A verify step
+reads all of them, and the large ones at close to what the memory gives. Simulated at load
+(codes rounded, the best clip for each row; 24 chunks, against 8 bits):
+
+| | perplexity | nats a token |
+|---|---:|---:|
+| all at 7 bits | 3.627 | +0.0046 +/- 0.0037 |
+| all at 6 | 3.669 | +0.0162 +/- 0.0064 |
+| all at 5 | 4.920 | +0.3097 +/- 0.0410 |
+| 6 for the delta net only (960 MiB) | 3.629 | +0.0053 +/- 0.0037 |
+| 6 for the delta net and attention | 3.649 | +0.0107 +/- 0.0040 |
+| 6 for the hyper-connection mixes only | 3.646 | +0.0099 +/- 0.0043 |
+| 6 for the shared experts only | 3.595 | -0.0042 +/- 0.0034 |
+
+The delta net at 6 bits would save 240 MiB of reads a step and as much VRAM for experts: an
+estimated 4-5% in writing, for a loss this test cannot tell from noise. It needs 6-bit
+versions of three kernels (verify step, single token, reading). Not built.
+
+The CPU's experts at other contexts: at most 3 a layer is also best with a cold cache (verify
+step 61.3 ms; 62.5 with 5, 63.5 with 2, 69.5 without a limit) and at 27K (62.7 with 3 and
+with 4, 64.3 with 2, 69.2 without the CPU).
+
 Measured, and not worth the change:
 
 - **Dense weights as stored in the checkpoint.** They are requantised to INT8 at load. The
