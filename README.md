@@ -158,6 +158,8 @@ can exercise the RDNA2 fallbacks on real hardware with `ENGINE_NO_WMMA=1`.
   verdict and caveats (deployed-stack comparison, not a same-weights engine A/B).
 - **[`SERVING.md`](SERVING.md)** — full `serve.py` / `build/engine` CLI reference, SSE
   extensions, tool calling, and OpenCode configuration.
+- **[`BRANCHES.md`](BRANCHES.md)** — every branch in this fork and upstream, which PR each
+  one feeds, and the upstream PRs that touch the same files.
 - **[`docs/qwen4.md`](docs/qwen4.md)**, [`docs/inkling2.md`](docs/inkling2.md),
   [`docs/qwen36.md`](docs/qwen36.md) — per-model technical details (only Qwen4 is verified on
   680M).
