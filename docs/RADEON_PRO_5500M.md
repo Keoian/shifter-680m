@@ -19,14 +19,14 @@ started at 74 C GPU or cooler. Reading = prompt tokens / time to first token.
 |---|---:|---:|---:|---:|
 | reading, 1K | **404 tok/s** (388-421) | 248 | 146 (102-169) | 88 |
 | reading, 6K | **510** (510-520) | 286 | 210 (203-238) | 58 |
-| reading, 27K | **508** (492-510) | 279 | 200 | not run |
+| reading, 27K | **508** (492-510) | 279 | 213 (200-214) | not run |
 | reading, 61K | **478** (475-479) | 267 | 209 | not run |
 | writing, 1K | **34.6 tok/s** (31.1-34.8) | 25.8 | 29.0 (25.4-29.6) | 12.8 |
 | writing, 6K | **32.2** (31.8-32.9) | 22.4 | 24.2 (22.0-24.8) | 11.8 |
-| writing, 27K | **28.4** (27.7-28.8) | 19.9 | 24.1 | not run |
+| writing, 27K | **28.4** (27.7-28.8) | 19.9 | 24.0 (21.3-24.1) | not run |
 | writing, 61K | **27.4** (25.8-29.0) | 18.5 | 21.3 | not run |
 | time to first token, 1K / 6K | **2.7 s / 12.2 s** | 4.4 s / 22.0 s | 7.3 s / 29.1 s | 13.3 s / 115 s |
-| time to first token, 27K / 61K | **51 s / 128 s** | 93 s / 230 s | 130 s / 294 s | not run |
+| time to first token, 27K / 61K | **51 s / 128 s** | 93 s / 230 s | 121 s / 294 s | not run |
 | coding test (24 tasks) | 23 passed, **39.0 tok/s** per whole request | 23 passed, 32.6 | 23 passed, 29.9 | not run |
 | perplexity (24 chunks of 512) | 3.610 batched, 3.609 speculative path | the same | not measured on this text | 3.535 +/- 0.100 (CPU) |
 | RAM free while serving | 15.1-15.8 GB (14.2 after a long context) | 15.9-17.2 GB | 11.2-12.9 GB | 8.4-11.0 GB |
@@ -37,10 +37,12 @@ What the rows are, and are not:
 
 - Every engine got the same prompts (`--fixed`), 300 output tokens, temperature 0. "shifter
   now" is capacity 131,072, chunk 2048, the settings of section 4, three requests at each
-  size (median and range). PolyStrata: three requests at 1K and 6K, one at 27K; its 61K
-  request failed twice with `save rows: invalid argument`, so that row is the one request
-  that succeeded earlier in the day with a different tag. llama.cpp: two requests at 1K and
-  6K, left to choose its own offload, 16K context.
+  size (median and range). PolyStrata: three requests at 1K, 6K and 27K (a fourth 27K
+  request and both 61K requests failed with `save rows: invalid argument`, so the 61K row
+  is the one request that succeeded earlier in the day with a different tag). llama.cpp:
+  two requests at 1K and 6K, left to choose its own offload, 16K context; it was not run on
+  longer prompts, where its Vulkan backend has hung this card's driver before (11.5K to
+  18.5K tokens, another project's notes) and a hang here needs a cold boot.
 - Two runs of the same shifter build on the same prompts differ by up to 2 tok/s in writing
   with the card's temperature.
 - The coding test gives the same 5,573 tokens as on the first port (the same task fails);
@@ -179,21 +181,18 @@ Arithmetic says not worth it:
   rest is a rewrite of the staging for single-digit gains (the Bonsai 2 notes for this card
   found 3-7% a step).
 
-A trade, for the owner to choose:
+Measured, and not worth the change:
 
-- **Dense weights in their 3-4 bit form.** They are requantised to INT8 at load: about 1.7
-  GiB of VRAM. Kept as stored they would free about 0.8 GiB for experts, and VRAM is worth a
-  lot (taking 0.8 GiB from the experts costs 9-11% of writing speed on the fixed prompts;
-  giving 0.8 GiB returns less than that, say 5-7%). The cheap way keeps INT8 copies in host
-  memory for the prefill and stages them like the experts: 1.7 GiB more over PCIe per pass,
-  0.27 s, and 1.7 GB less RAM free. A 1K-token prompt with a 300-token answer then takes
-  11.1 s instead of 11.3: nothing; only long answers gain. The way that only gains needs an
-  EXL3 kernel for every dense tensor in all three paths (the expert GEMM shows the trellis
-  costs no speed when its tiles are full).
-- **An 8-bit KV cache** would halve the 25 KiB a position. Nothing below about 20K tokens;
-  by interpolation of the writing speeds above, 1-2 tok/s at 27K to 61K; contexts to about
-  230K. It changes every attention kernel and the numbers they compute. PolyStrata serves
-  262K today.
+- **Dense weights as stored in the checkpoint.** They are requantised to INT8 at load. The
+  checkpoint holds them at 7 bits a weight (trellis width 112; 1.18 GiB for the text model),
+  not the 3-4 bits of the experts, so keeping them as stored would free an eighth of their
+  VRAM, about 170 MiB, and would need a 7-bit kernel family that does not exist. (An earlier
+  version of this report assumed 3-4 bits and 0.8 GiB.)
+- **An 8-bit KV cache** would halve the 25 KiB a position. What that VRAM is worth was
+  measured by taking it from the experts instead: 334 MiB less at 27K (the amount an 8-bit
+  cache would free there) wrote 28.0 tok/s against 28.4 on the same three prompts, inside
+  the noise. It would also allow contexts to about 230K, which PolyStrata serves today, and
+  would change every attention kernel and the numbers they compute.
 - **One softmax rescale a pool in sparse attention**: 9% of that kernel, 2% of a long
   prefill, at the price of bit-exact results. It is there as `ENGINE_QSA_BATCH_SOFTMAX=1`,
   off by default.
