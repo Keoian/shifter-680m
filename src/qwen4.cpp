@@ -1526,7 +1526,7 @@ void Model::qwen4_expert_cache_tick(bool beside, bool countOnly) {
       const bool served = expert_served(expertUnit_[u]);
       (served ? expertHits_ : expertMisses_) += times;
       if (!served && !(filling && expertUnit_[u].guest >= 0)) // (else: on its way in)
-        wanted.push_back(uint32_t(u));
+        (l >= c.layers ? draftWanted_ : wanted).push_back(uint32_t(u));
       picks += times;
     };
     if (kind == 1) {
@@ -1540,6 +1540,14 @@ void Model::qwen4_expert_cache_tick(bool beside, bool countOnly) {
           use(e, row[e]);
     }
     tokens = std::max<uint32_t>(tokens, uint32_t(picks / std::max(1u, E)));
+  }
+  // Drafts are counted one by one (each overwrites the picks of the one before);
+  // what they missed is swapped in by the next tick that moves anything.
+  if (!beside && !countOnly && !draftWanted_.empty()) {
+    for (uint32_t u : draftWanted_)
+      if (!expert_served(expertUnit_[u])) wanted.push_back(u);
+    draftWanted_.clear();
+    tokens = std::max(tokens, 1u);
   }
   if (!tokens)
     return;
@@ -3195,6 +3203,9 @@ void Model::qwen4_mtp_draft_forward(uint32_t token, uint32_t mtpPos, bool useCha
   if (pleTable_) pleTable_->prefetch(token, prefPrev);
   gpu_.wait();
   collect_timing();
+  static const bool countEach = !(std::getenv("ENGINE_DRAFT_COUNT") && std::getenv("ENGINE_DRAFT_COUNT")[0] == '0');
+  if (countEach)
+    qwen4_expert_cache_tick(false, true);
 }
 
 std::vector<float> Model::qwen4_step(uint32_t token, int stopAfter) {

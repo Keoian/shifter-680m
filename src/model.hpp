@@ -344,6 +344,7 @@ private:
   void qwen4_guests_fill(bool later = false);
   void qwen4_guests_fill_step(size_t units); // publish the batch that is done, send the next
   void qwen4_guests_fill_end();              // publish what is in flight, forget the rest
+  std::vector<uint32_t> draftWanted_; // draft-head units the round's drafts read from host memory
   std::vector<uint32_t> fillQueue_, fillNow_; // guest slots: waiting (last = most used), in flight
   // storeToo: the prefill store and stage are about to be used; batchRows: so
   // are the first batchRows token rows of every scratch region.
