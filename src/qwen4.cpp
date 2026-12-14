@@ -91,6 +91,7 @@ constexpr uint32_t Rec8k = 8704; // 512 header + 8192 codes
 constexpr uint32_t Exl3Rec2k = 2304;  // 16 header + 2048 codes (half of Rec4k: fits gate+up in rece!)
 constexpr uint32_t Exl3Rec512 = 768;  // 16 header + 512 codes (compact prefill SwiGLU down record)
 constexpr uint32_t A8Slots = 18;      // holds 2*E + 1 slots (gate + up + shared_gate)
+static inline uint64_t pad64(uint64_t b) { return (b + 63) & ~uint64_t(63); }
 constexpr uint32_t AttnChunk = 128;
 constexpr uint32_t AttnGroup = 32; // tokens per batched split-K attention dispatch (prefill)
 constexpr uint32_t QsaBatch = 128; // baseline score buffer capacity at max context
@@ -866,6 +867,9 @@ bool Model::qwen4_alloc_prefill_store(uint32_t slots) {
     return false;
   }
   prefillSlots_ = slots;
+  if (gpu_.has_dma() && !expertStageB_.buffer &&
+      !(std::getenv("ENGINE_STAGE_BESIDE") && std::getenv("ENGINE_STAGE_BESIDE")[0] == '0'))
+    expertStageB_ = gpu_.alloc_local(expertStageBytes_, "expert stage B (VRAM)", vramReserve_); // may fail: one stage then
   const uint64_t tblBytes = uint64_t(expertUnit_.size() ? expertUnit_.size() : size_t(X)) * 3 * 8 * 2;
   if (!expertStageTbl_.buffer && !expertUnit_.empty())
     expertStageTbl_ = gpu_.alloc_host(tblBytes, "expert table (staged rows)");
@@ -1074,8 +1078,8 @@ void Model::qwen4_place_experts() {
   }
   if (expertTblStage_.buffer && prefillStore_.buffer && !(std::getenv("ENGINE_EXPERT_GUESTS") &&
                                                            std::getenv("ENGINE_EXPERT_GUESTS")[0] == '0')) {
-    for (const vk::Buffer *b : {&expertStage_, &prefillStore_})
-      qwen4_guest_slots_add(*b, 0, b->size, false, 0, 0, -1);
+    for (const vk::Buffer *b : {&expertStage_, &expertStageB_, &prefillStore_})
+      if (b->buffer) qwen4_guest_slots_add(*b, 0, b->size, false, 0, 0, -1);
     const size_t nStore = expertGuest_.size();
     // The scratch tails: from 64 token rows in (verify uses MaxVerify = 8).
     if (!(std::getenv("ENGINE_EXPERT_GUESTS") && std::getenv("ENGINE_EXPERT_GUESTS")[0] == '1'))
@@ -1137,7 +1141,6 @@ bool Model::qwen4_demote_experts() {
 }
 
 // Copy a unit from its host arena into a guest slot (recorded) and return the slot's addresses.
-static inline uint64_t pad64(uint64_t b) { return (b + 63) & ~uint64_t(63); }
 
 // Guest slots of expertUnitMax_ bytes in [from, to) of a VRAM buffer. Entries
 // whose memory went away are reused.
@@ -1155,14 +1158,15 @@ void Model::qwen4_guest_slots_add(const vk::Buffer &b, uint64_t from, uint64_t t
 }
 
 // The memory under these slots is going away: rows back to host memory, units released.
-size_t Model::qwen4_guests_drop(bool store, bool batch, int32_t arena) {
+size_t Model::qwen4_guests_drop(bool store, bool batch, int32_t arena, const vk::Buffer *only) {
   const uint32_t X = ck_.config().experts;
   uint64_t *tbl = expertGuest_.empty() ? nullptr : static_cast<uint64_t *>(expertTblStage_.map);
   size_t n = 0, rows = 0;
   for (GuestSlot &g : expertGuest_) {
     if (g.dead)
       continue;
-    const bool hit = g.arena >= 0 ? (g.arena == arena) : (g.inBatch ? batch : store);
+    const bool hit = only ? g.buf.buffer == only->buffer
+                          : g.arena >= 0 ? (g.arena == arena) : (g.inBatch ? batch : store);
     if (!hit)
       continue;
     if (g.unit >= 0) {
@@ -1239,6 +1243,13 @@ bool Model::qwen4_shrink_prefill(uint64_t need) {
   // 126K prompt reads at 400 tok/s layer by layer and 310 without.
   if (need <= vramReserve_)
     return false;
+  if (expertStageB_.buffer) { // then the second stage (staging waits its turn again)
+    qwen4_guests_drop(false, false, -2, &expertStageB_);
+    gpu_.free(expertStageB_);
+    if (opt_.verbose)
+      std::fprintf(stderr, "prefill: gave the second expert stage to the KV cache\n");
+    return true;
+  }
   if (prefillStore_.buffer || expertStage_.buffer) { // then the layer-major store and stage
     qwen4_guests_drop(true, false, -2);
     gpu_.free(prefillStore_);
@@ -1275,10 +1286,15 @@ void Model::qwen4_restore_prefill() {
     }
   }
   if (slotsWanted_ && !prefillStore_.buffer && opt_.chunk == chunkWanted_ && qwen4_alloc_prefill_store(slotsWanted_)) {
-    for (const vk::Buffer *b : {&expertStage_, &prefillStore_})
-      qwen4_guest_slots_add(*b, 0, b->size, false, 0, 0, -1);
+    for (const vk::Buffer *b : {&expertStage_, &expertStageB_, &prefillStore_})
+      if (b->buffer) qwen4_guest_slots_add(*b, 0, b->size, false, 0, 0, -1);
     if (opt_.verbose)
       std::fprintf(stderr, "prefill: layer-major store and stage are back\n");
+  }
+  if (gpu_.has_dma() && prefillStore_.buffer && !expertStageB_.buffer &&
+      !(std::getenv("ENGINE_STAGE_BESIDE") && std::getenv("ENGINE_STAGE_BESIDE")[0] == '0')) {
+    expertStageB_ = gpu_.alloc_local(expertStageBytes_, "expert stage B (VRAM)", vramReserve_);
+    if (expertStageB_.buffer) qwen4_guest_slots_add(expertStageB_, 0, expertStageB_.size, false, 0, 0, -1);
   }
 }
 
@@ -1368,12 +1384,13 @@ void Model::qwen4_guests_check(const char *when) {
 }
 
 // Point the guests' table rows back at host memory: their slots are about to be used.
-void Model::qwen4_guests_evict(bool storeToo, uint32_t batchRows) {
+void Model::qwen4_guests_evict(bool storeToo, uint32_t batchRows, uint64_t storeBytes) {
   const uint32_t X = ck_.config().experts;
   uint64_t *tbl = expertGuest_.empty() ? nullptr : static_cast<uint64_t *>(expertTblStage_.map);
   size_t n = 0;
   for (GuestSlot &g : expertGuest_) {
-    if (!g.live || !(g.inBatch ? g.row0 < batchRows : storeToo))
+    if (!g.live || !(g.inBatch ? g.row0 < batchRows
+                               : storeToo && (g.buf.buffer != prefillStore_.buffer || g.off < storeBytes)))
       continue;
     g.live = false;
     ++n;
@@ -3197,11 +3214,18 @@ std::vector<float> Model::qwen4_step(uint32_t token, int stopAfter) {
 // Copy layer `layer`'s host-memory experts into the VRAM stage and point its
 // table rows there (recorded into the open command buffer). The true rows are
 // kept beside the staged ones for qwen4_unstage_layer().
-void Model::qwen4_stage_layer(uint32_t layer) {
+void Model::qwen4_stage_copies(uint32_t layer, const vk::Buffer &into, bool beside) {
   const uint32_t X = ck_.config().experts;
-  const size_t row0 = size_t(layer) * 3 * X, nRows = size_t(3) * X, tblRows = expertTblHost_.size();
+  const size_t tblRows = expertTblHost_.size();
   uint64_t *st = static_cast<uint64_t *>(expertStageTbl_.map);
   uint64_t at = 0;
+  // A unit's three tensors lie one behind the other on both sides: one copy.
+  const vk::Buffer *from = nullptr;
+  uint64_t so = 0, dof = 0, len = 0;
+  auto flush = [&] {
+    if (len) beside ? gpu_.dma_copy(*from, so, into, dof, len) : gpu_.copy(*from, so, into, dof, len);
+    len = 0;
+  };
   for (uint32_t e = 0; e < X; ++e) {
     const ExpertUnit &eu = expertUnit_[size_t(layer) * X + e];
     for (uint32_t t = 0; t < 3; ++t) {
@@ -3210,13 +3234,27 @@ void Model::qwen4_stage_layer(uint32_t layer) {
       if (eu.vram) {
         st[row] = expertTblHost_[row];
       } else {
-        const uint64_t bytes = (uint64_t(eu.bytes[t]) + 63) & ~uint64_t(63);
-        gpu_.copy(expertHost_[eu.arena], eu.off[t], expertStage_, at, bytes);
-        st[row] = expertStage_.address + at;
+        const uint64_t bytes = pad64(eu.bytes[t]);
+        const vk::Buffer &hb = expertHost_[eu.arena];
+        if (!len || from->buffer != hb.buffer || so + len != eu.off[t]) {
+          flush();
+          from = &hb;
+          so = eu.off[t];
+          dof = at;
+        }
+        len += bytes;
+        st[row] = into.address + at;
         at += bytes;
       }
     }
   }
+  flush();
+}
+
+// Point the layer's table rows at what qwen4_stage_copies() prepared (recorded).
+void Model::qwen4_stage_rows(uint32_t layer) {
+  const uint32_t X = ck_.config().experts;
+  const size_t row0 = size_t(layer) * 3 * X, nRows = size_t(3) * X;
   gpu_.copy(expertStageTbl_, row0 * 8, expertTbl_, row0 * 8, nRows * 8);
   gpu_.barrier();
 }
@@ -3245,7 +3283,25 @@ void Model::qwen4_prefill_layer_major(const std::vector<uint32_t> &ids, uint32_t
   const bool lastRange = (c0 + n == nAll);
   const uint32_t posBase = pos_;
   const uint64_t BA = batch_.address;
-  qwen4_guests_evict(true, ~0u); // the store, the stage and the scratch are needed for what they were made for
+  // The stages, the store's slots and the scratch rows of these chunks are
+  // needed for what they were made for.
+  qwen4_guests_evict(true, std::min(B, n), uint64_t(nCh) * prefillSlotBytes_);
+  // With a copy queue and a second stage, layer i + 1's experts cross the bus
+  // while layer i runs.
+  const bool beside = gpu_.has_dma() && expertStageB_.buffer;
+  const vk::Buffer *const stages[2] = {&expertStage_, beside ? &expertStageB_ : &expertStage_};
+  struct HoldEnd {
+    vk::Gpu &g;
+    ~HoldEnd() { g.dma_hold(false); }
+  } holdEnd{gpu_};
+  auto stage_beside = [&](uint32_t layer) {
+    gpu_.dma_begin();
+    qwen4_stage_copies(layer, *stages[layer & 1u], true);
+    gpu_.dma_submit();
+    gpu_.dma_hold(true); // what is submitted before that layer starts need not wait
+  };
+  if (beside)
+    stage_beside(0);
   static const char *const names[6] = {"res", "xn", "recd", "hc_inj", "ple_emb", "mtp_emb"};
   struct Restore {
     std::map<std::string, uint64_t> &m;
@@ -3319,7 +3375,9 @@ void Model::qwen4_prefill_layer_major(const std::vector<uint32_t> &ids, uint32_t
       gpu_.barrier();
       pleUploaded = true;
     }
-    qwen4_stage_layer(i);
+    if (!beside)
+      qwen4_stage_copies(i, expertStage_, false), gpu_.barrier();
+    qwen4_stage_rows(i);
     stamp("moe.stage");
     bool nextIsPle = usePle && (i + 1 < c.layers) &&
                      (std::find(c.pleLayers.begin(), c.pleLayers.end(), i + 1) != c.pleLayers.end());
@@ -3337,7 +3395,15 @@ void Model::qwen4_prefill_layer_major(const std::vector<uint32_t> &ids, uint32_t
                   traceOff + uint64_t(i) * H * 4, H * 4);
         gpu_.host_barrier();
       }
-      gpu_.submit_wait();
+      if (beside && s == 0) {
+        gpu_.dma_hold(false);
+        gpu_.submit(); // waits for this layer's experts
+        if (i + 1 < c.layers)
+          stage_beside(i + 1);
+        gpu_.wait();
+      } else {
+        gpu_.submit_wait();
+      }
       collect_timing();
       if (s + 1 < nCh) {
         gpu_.begin();
@@ -3355,10 +3421,6 @@ void Model::qwen4_prefill_layer_major(const std::vector<uint32_t> &ids, uint32_t
   gpu_.begin();
   stamps_.clear();
   stamp("start");
-  if (mtpEnabled_) {
-    qwen4_stage_layer(c.layers);
-    stamp("moe.stage");
-  }
   for (uint32_t s = 0; s < nCh; ++s) {
     const uint32_t Tn = chunk_tokens(s), pos0 = posBase + s * B;
     const bool lastChunk = lastRange && (s + 1 == nCh);
@@ -3379,7 +3441,6 @@ void Model::qwen4_prefill_layer_major(const std::vector<uint32_t> &ids, uint32_t
       stamp("head");
       gpu_.host_barrier();
     }
-    if (mtpEnabled_ && s + 1 == nCh) qwen4_unstage_layer(c.layers);
     gpu_.submit_wait();
     collect_timing();
     if (lastChunk) {
@@ -3519,10 +3580,19 @@ void Model::qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<Im
     qwen4_expert_cache_tick();
     // From three chunks up: below that, staging every expert of every layer
     // costs as much as the chunks' own reads of the experts they use.
-    if (layerMajor && nAll - c0 >= 3 * opt_.chunk) {
+    // With the second stage the copies hide behind the layers' own work, and
+    // it pays from about 800 tokens (600: 1.68 s against 1.41 chunk by chunk;
+    // 1,024: 1.75 against 1.99). ENGINE_PREFILL_LM_MIN overrides.
+    static const uint32_t lmMin = [] {
+      const char *e = std::getenv("ENGINE_PREFILL_LM_MIN");
+      return (e && e[0]) ? uint32_t(std::strtoul(e, nullptr, 10)) : 0u;
+    }();
+    const uint32_t lmFrom = lmMin ? lmMin : (gpu_.has_dma() && expertStageB_.buffer) ? 800u : 3 * opt_.chunk;
+    if (layerMajor && nAll - c0 >= std::max(2u, lmFrom)) {
       const uint32_t n = std::min(nAll - c0, prefillSlots_ * opt_.chunk);
       qwen4_prefill_layer_major(ids, c0, n);
-      c0 += n - opt_.chunk; // the loop adds the last chunk
+      c0 += n;
+      c0 -= opt_.chunk; // the loop adds a chunk (c0 may wrap below zero in between)
       continue;
     }
     const uint32_t Tn = std::min(opt_.chunk, nAll - c0);

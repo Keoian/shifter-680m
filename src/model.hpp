@@ -256,7 +256,10 @@ private:
   std::vector<float> qwen4_step(uint32_t token, int stopAfter);
   void qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<ImageSpan> *images = nullptr);
   void qwen4_prefill_layer_major(const std::vector<uint32_t> &ids, uint32_t c0, uint32_t n);
-  void qwen4_stage_layer(uint32_t layer);
+  // Stage a layer's host-memory experts: copies and staged table rows, into
+  // expertStage_ on the compute queue or, beside it, into `into` on the copy queue.
+  void qwen4_stage_copies(uint32_t layer, const vk::Buffer &into, bool beside);
+  void qwen4_stage_rows(uint32_t layer);
   void qwen4_unstage_layer(uint32_t layer);
   void qwen4_verify_forward(const std::vector<uint32_t> &tokens,
                             std::vector<std::vector<float>> &outLogits);
@@ -323,7 +326,7 @@ private:
   uint32_t chunkWanted_ = 0, slotsWanted_ = 0;
   void qwen4_guest_slots_add(const vk::Buffer &b, uint64_t from, uint64_t to, bool inBatch,
                              uint64_t regionOff, uint64_t rowBytes, int32_t arena);
-  size_t qwen4_guests_drop(bool store, bool batch, int32_t arena);
+  size_t qwen4_guests_drop(bool store, bool batch, int32_t arena, const vk::Buffer *only = nullptr);
   bool qwen4_guest_arena_free_one();
   void qwen4_guest_arenas_grow();
   bool qwen4_shrink_prefill(uint64_t need);
@@ -338,7 +341,7 @@ private:
   void qwen4_guests_fill();
   // storeToo: the prefill store and stage are about to be used; batchRows: so
   // are the first batchRows token rows of every scratch region.
-  void qwen4_guests_evict(bool storeToo, uint32_t batchRows);
+  void qwen4_guests_evict(bool storeToo, uint32_t batchRows, uint64_t storeBytes = ~0ull);
   void qwen4_guests_check(const char *when);
   bool expert_served(const ExpertUnit &eu) const {
     return eu.vram || (eu.guest >= 0 && expertGuest_[size_t(eu.guest)].live);
@@ -354,6 +357,7 @@ private:
   // Layer-major prefill (discrete GPUs): a layer runs over several chunks before
   // the next layer, with its host-memory experts copied to VRAM once for all of them.
   vk::Buffer expertStage_;             // VRAM: one layer's experts
+  vk::Buffer expertStageB_;            // the same again, filled by the copy queue while a layer runs from the other
   vk::Buffer expertStageTbl_;          // host: staged rows, then the true rows, of the whole table
   vk::Buffer prefillStore_;            // VRAM: per chunk, the regions that live from layer to layer
   vk::Buffer prefillPleHost_;          // host: n-gram rows of all the chunks
