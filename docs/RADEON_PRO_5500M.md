@@ -27,7 +27,7 @@ started at 74 C GPU or cooler. Reading = prompt tokens / time to first token.
 | writing, 61K | **29.2** (28.8-32.7) | 18.5 | 19.5 (18.7-19.6) | 9.0 |
 | time to first token, 1K / 6K | **2.3 s / 10.7 s** | 4.4 s / 22.0 s | 7.3 s / 29.1 s | 13.3 s / 115 s |
 | time to first token, 27K / 61K | **45 s / 114 s** | 93 s / 230 s | 121 s / 282 s | 938 s / 3,559 s |
-| coding test (24 tasks) | 23 passed, **42.0 tok/s** per whole request | 23 passed, 32.6 | 23 passed at 29.9, then 21 passed at 27.7 | not run |
+| coding test (24 tasks) | 23 passed, **42.4 tok/s** per whole request | 23 passed, 32.6 | 23 passed at 29.9, then 21 passed at 27.7 | not run |
 | perplexity (24 chunks of 512) | 3.610 batched, 3.609 speculative path | the same | not measured on this text | 3.535 +/- 0.100 (CPU) |
 | RAM free while serving | 15.1-15.8 GB (14.2 after a long context) | 15.9-17.2 GB | 11.2-12.9 GB | 8.4-11.0 GB |
 | CPU while answering | 3-9% (one busy core while writing) | 2-3% | 10-27% | 13-36% |
@@ -44,7 +44,7 @@ What the rows are, and are not:
 - Two runs of the same shifter build on the same prompts differ by up to 2 tok/s in writing
   (the card's temperature, and what else the CPU is doing).
 - The coding test gives the same 5,573 tokens as on the first port (the same task fails);
-  the writing alone went from 39.0 to 49.8 tok/s. PolyStrata's coding test was not re-run.
+  the writing alone went from 39.0 to 49.9 tok/s. PolyStrata's coding test was not re-run.
 - Perplexity was re-run on the tuned build: 3.6100 and 3.6092, as before.
 - At temperature 0.7 writing is about 2-3 tok/s lower than greedy (more drafts rejected).
 - Past the old ceiling, on the command line: 98,304 tokens read at 418 tok/s and wrote at
@@ -105,7 +105,9 @@ tracking: `all` after a header change), shaders with `sh src/shaders/build.sh bu
 | Expert GEMM skips 16-token tiles that hold no token of the expert's tile | expert GEMM -20% |
 | Sparse attention pipelined: next pool prefetched, one barrier a pool, half-floats as packed pairs in 16-byte LDS reads | sparse attention -19% |
 | Delta-net recurrence pipelined: next token's inputs prefetched, one barrier a token instead of three | recurrence -31% |
-| The next layer's experts cross the bus on the card's copy queue (a transfer-only DMA queue) while the current layer runs, into a second stage; layer by layer now from 800 tokens instead of three chunks | 6K 555 -> 624 tok/s, 27K 517 -> 558, 1K 515 -> 585 |
+| The next layer's experts cross the bus on the card's copy queue (a transfer-only DMA queue) while the current layer runs, into a second stage; layer by layer now from 64 tokens instead of three chunks | 6K 555 -> 624 tok/s, 27K 517 -> 558, 1K 515 -> 585 |
+| Short prompts copy ahead only the experts a layer is missing and most likely to use (5 + 0.15 a token, by heat), and a one-chunk pass leaves the store's guests alone | 100 tokens 0.54 -> 0.51 s, 300 0.91 -> 0.78, 600 1.37 -> 1.10, 1,024 1.55 -> 1.50 |
+| A reset after a long context no longer refills guests that the next prompt evicts | the 1K prompt after a 61K one: 335 -> 399 tok/s |
 | The spare VRAM is refilled with experts beside the first rounds of the answer instead of before it, the most used first | first token 0.2 s (1K) and 0.34 s (6K) sooner; reading plus 200 tokens 0.3-1% |
 | n-gram rows read in parallel, small uploads batched | load 166 s -> 22 s |
 

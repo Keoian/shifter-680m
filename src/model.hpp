@@ -258,7 +258,8 @@ private:
   void qwen4_prefill_layer_major(const std::vector<uint32_t> &ids, uint32_t c0, uint32_t n);
   // Stage a layer's host-memory experts: copies and staged table rows, into
   // expertStage_ on the compute queue or, beside it, into `into` on the copy queue.
-  void qwen4_stage_copies(uint32_t layer, const vk::Buffer &into, bool beside);
+  // At most `units` of them, the most used first; the rest are read where they are.
+  void qwen4_stage_copies(uint32_t layer, const vk::Buffer &into, bool beside, uint32_t units = ~0u);
   void qwen4_stage_rows(uint32_t layer);
   void qwen4_unstage_layer(uint32_t layer);
   void qwen4_verify_forward(const std::vector<uint32_t> &tokens,
@@ -346,7 +347,7 @@ private:
   std::vector<uint32_t> fillQueue_, fillNow_; // guest slots: waiting (last = most used), in flight
   // storeToo: the prefill store and stage are about to be used; batchRows: so
   // are the first batchRows token rows of every scratch region.
-  void qwen4_guests_evict(bool storeToo, uint32_t batchRows, uint64_t storeBytes = ~0ull);
+  void qwen4_guests_evict(bool storeToo, uint32_t batchRows, uint64_t storeBytes = ~0ull, uint64_t stageBytes = ~0ull);
   void qwen4_guests_check(const char *when);
   bool expert_served(const ExpertUnit &eu) const {
     return eu.vram || (eu.guest >= 0 && expertGuest_[size_t(eu.guest)].live);
