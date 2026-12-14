@@ -197,7 +197,7 @@ performance page):
 - **MTP `K=4`** keeps the measured 2.33× ratio only on bandwidth-bound parts; on an ALU-bound part
   the verify step reads less but computes more, so the gain shrinks (assume ~1.5–2×).
 
-**All rows below: Qwen4-35B-A3B EXL3 3.17 bpw + `IQ4_NL` engram; `pp` = 3.5K-token prefill, `tg` = 1K-prompt `--gen 256`.**
+**All rows below: Qwen4-35B-A3B EXL3 3.17 bpw + `IQ4_NL` engram; `pp` = 3.5K-token prefill, `tg` = 1K-prompt `--gen 256`. `tg`/`pp` assume the checkpoint is fully resident — see §3 for the spilled case.**
 
 | GPU | Class | gfx | CUs | boost | mem BW | est. `pp` 3.5K | est. `tg` 1-tok | est. `tg` MTP `K=4` | Verified checkpoint fits? |
 |---|---|---|---:|---:|---:|---:|---:|---:|---|
@@ -205,10 +205,10 @@ performance page):
 | Radeon 660M | iGPU | `gfx1035` | 6 | 1.9 GHz | 38.4 GB/s | ≈ 226 | ≈ 11 | ≈ 26 | Only a 32 GB laptop with a ≥4 GB carve; most 660M boxes are 16 GB → no |
 | Radeon 610M (Ryzen 7000 desktop) | iGPU | `gfx1036` | 2 | 2.2 GHz | 89.6 GB/s | ≈ 87 | ≈ 5–10 ‡ | ≈ 10–20 ‡ | Yes on a 32–64 GB desktop (large carve possible), but very slow |
 | Van Gogh / Steam Deck | iGPU | `gfx1033` | 8 | 1.6 GHz | 88 GB/s | ≈ 253 | ≈ 25 † | ≈ 58 † | No — 16 GB shared, weights alone are ~16.6 GiB |
-| RX 6600 XT | dGPU | `gfx1032` | 32 | 2.6 GHz | 256 GB/s | ≈ 1,640 | ≈ 73 | ≈ 170 | No — 8 GB VRAM; the overflow goes over PCIe |
-| RX 6700 XT | dGPU | `gfx1031` | 40 | 2.4 GHz | 384 GB/s | ≈ 1,920 | ≈ 110 | ≈ 255 | No — 12 GB VRAM; still spills |
-| RX 6800 XT | dGPU | `gfx1030` | 72 | 2.25 GHz | 512 GB/s | ≈ 3,200 | ≈ 146 | ≈ 340 | Marginal — 16 GB, ~6 GB spills to host |
-| RX 6900 XT | dGPU | `gfx1030` | 80 | 2.25 GHz | 512 GB/s | ≈ 3,560 | ≈ 146 | ≈ 340 | Marginal — 16 GB, same spill |
+| RX 6600 XT | dGPU | `gfx1032` | 32 | 2.6 GHz | 256 GB/s | ≈ 1,640 | ≈ 73 ‡‡ | ≈ 170 ‡‡ | No — 8 GB, ~11 GB spills; real decode ≈ 7–12 tok/s (PCIe x8) |
+| RX 6700 XT | dGPU | `gfx1031` | 40 | 2.4 GHz | 384 GB/s | ≈ 1,920 | ≈ 110 ‡‡ | ≈ 255 ‡‡ | No — 12 GB, ~7 GB spills; real decode ≈ 15–20 tok/s |
+| RX 6800 XT | dGPU | `gfx1030` | 72 | 2.25 GHz | 512 GB/s | ≈ 3,200 | ≈ 146 ‡‡ | ≈ 340 ‡‡ | Marginal — 16 GB, ~3–6 GB spills; real decode ≈ 20–35 tok/s |
+| RX 6900 XT | dGPU | `gfx1030` | 80 | 2.25 GHz | 512 GB/s | ≈ 3,560 | ≈ 146 ‡‡ | ≈ 340 ‡‡ | Marginal — 16 GB, same spill; same ≈ 20–35 tok/s |
 | **Radeon Pro W6800** | dGPU | `gfx1030` | 60 | 2.24 GHz | 512 GB/s | ≈ 2,660 | ≈ 146 | ≈ 340 | **Yes** — 32 GB; the only RDNA2 dGPU with room for the checkpoint |
 
 † Bandwidth term only, and an upper bound for this part: Van Gogh sustains well below its 1.6 GHz
@@ -220,25 +220,59 @@ the least reliable row in the table: at 2 CUs the whole proportional model is at
 MTP's 2.33× does not carry over. The `pp` figure is the same kind of compute scaling, and at 2 CUs
 per-layer submission overhead is no longer negligible, so treat it as optimistic too.
 
+‡‡ **Full VRAM residency only.** This figure is what the card does if the 3.17 bpw checkpoint
+fits; the fit column gives the spill-adjusted reality, and §3 explains why. `pp` survives spilling
+much better than `tg`, because a 4,096-token chunk amortises one weight read (`≈ 0.7 s` of PCIe at
+20 GB/s against `≈ 1.3 s` of compute on a 72-CU card) while decode pays per token.
+
 How much to trust these: expect **±25 %** on `pp` and **±30 %** on `tg`, and treat every number as
 conditional on the same 3.17 bpw checkpoint, context and batch shape. Two cross-checks: the model
 predicts ~640 tok/s of Wave32 prefill for a 780M-class clock, and upstream measures 1,005–1,205
 tok/s with WMMA (a 1.6–1.9× WMMA advantage — the documented RDNA3-vs-RDNA2 gap rather than a
 contradiction); and on the 680M the model reduces to the measured numbers by construction.
 
-### 3. The memory reality for dGPUs
+### 3. What happens when the checkpoint does not fit
 
-`Gpu::alloc()` falls back from device-local to `HOST_VISIBLE` when VRAM is exhausted, and on an APU
-that fallback is the same DRAM (that is what the VRAM-first fix in §3 of the architecture page
-exploits). On a **dGPU** the same fallback becomes host memory behind PCIe, so any part of the
-checkpoint that does not fit in VRAM is read over the bus on every token instead of at 512 GB/s.
-At 512 GB/s and ~2.56 GB read per token, a fully resident card is ~150 tok/s; a 16 GB card
-spilling ~6 GB moves roughly a quarter of that traffic (≈0.7 GB/token) across PCIe 4.0 x16
-(~20 GB/s practical), which lands in the same low-tens-of-tok/s range as the 680M rather than the
-~150 tok/s its VRAM bandwidth suggests — and MTP gains shrink as the verify steps re-read the
-spilled weights. The 32 GB Radeon Pro W6800 is the only RDNA2 dGPU where the verified checkpoint is
-plausibly fully resident at 131K context (~22 GB total). Loading it also crosses PCIe, which is
-slower than the APU's in-band copy.
+**The engine has no expert cache and no CPU compute path.** What it has is a static two-tier
+placement decided once at load (`qwen4_upload_weights`, `!cooperativeMatrix` branch):
+
+1. **Tier 1** — every always-read tensor (attention/GDN/HC/shared/router/head, `moe.experts.`
+   excluded by name) is placed first, largest-first, so it claims the first arenas;
+2. **Tier 2** — the routed `moe.experts.*` cores, largest-first, so only they spill.
+
+Arenas are 1 GiB first-fit-decreasing, and `Gpu::alloc()` prefers device-local then falls back to
+`HOST_VISIBLE | COHERENT`. So overflow is **automatic, zero-copy, and permanent**: spilled tensors
+live in host-visible memory and the shaders read them directly through `buffer_device_address` —
+the GPU never copies them back, and nothing runs on the CPU. On an APU that memory is the same DRAM
+(which is why the VRAM-first ordering works); on a **dGPU** it is system RAM behind PCIe, paid on
+every access.
+
+What is missing relative to a llama.cpp-style MoE offloader: **no** capacity-bounded expert cache,
+**no** LRU/hot-set tracking (all 256 experts of every layer stay resident and addressable — some
+just sit in host memory), **no** promotion on reuse, **no** prefetch, **no** CPU-side GEMM. The only
+true streamer in the engine is the PLE **engram**: SSD → CPU ring cache → a small GPU scratch region
+per token (`ple::EngramTable::prefetch`), i.e. I/O prefetch of a 22 GB embedding table, not weights.
+
+**Consequence for the table above: the `tg`/`pp` estimates assume full VRAM residency and are not
+reachable on a card whose checkpoint spills.** Spill is favourable in one respect — the tiering puts
+the cold routed experts in host memory, and only ~3 of 256 experts per layer are read per token, so
+per-token PCIe traffic is roughly `spill fraction × 2.4 GB`:
+
+| VRAM | spilled expert weights | PCIe traffic / token | est. 1-token decode |
+|---:|---:|---:|---:|
+| 32 GB (W6800) | 0 | 0 | ≈ 146 tok/s (the table figure) |
+| 16 GB (6800/6900 XT) | ~3–6 GB | ~0.5–0.9 GB | ≈ **20–35 tok/s** |
+| 12 GB (6700 XT) | ~7 GB | ~1.1 GB | ≈ **15–20 tok/s** |
+| 8 GB (6600 XT, PCIe 4.0 **x8**) | ~11 GB | ~1.7 GB | ≈ **7–12 tok/s** |
+
+Assumes ~20 GB/s practical over PCIe 4.0 x16 (halve it for x8) and a uniform spill fraction; treat
+these as order-of-magnitude, not the ±30 % of the table. The point is the shape: a 16 GB card lands
+near the 680M's 14.6 tok/s rather than the 146 tok/s its VRAM bandwidth suggests, and MTP gains
+shrink as each verify step re-reads spilled experts. On a dGPU, watch the split directly with
+`mem_info_vram_used` vs `mem_info_gtt_used` while it runs.
+
+Loading any of this onto a dGPU also crosses PCIe once (~17 GB), which is slower than the APU's
+in-band copy.
 
 ### 4. Choosing the device and validating a new part
 

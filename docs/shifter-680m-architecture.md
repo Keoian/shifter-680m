@@ -187,5 +187,13 @@ inspection) plus the default-inert list above — not a 780M benchmark run.
 - **Only Qwen4-35B-A3B (EXL3 3.17bpw + IQ4_NL engram) is verified** on 680M. SHI4 and 4.17bpw
   checkpoints, Inkling-2, and Qwen3.6 are untested there.
 - **No HSA/HIP add-in.** RDNA2 uses the pure-Vulkan build only.
+- **No expert cache and no CPU compute path.** What looks like "offloading" is static tiering at
+  load: Tier-1 tensors claim device-local arenas first, cold routed `moe.experts.*` cores spill to
+  `HOST_VISIBLE` memory, and the shaders read them in place through buffer device addresses. All
+  256 experts per layer stay resident and addressable; there is no capacity-bounded cache, no LRU or
+  hot-set tracking, no promotion on reuse, no prefetch, and no CPU-side GEMM. On an APU the spilled
+  memory is the same DRAM; on a dGPU it is system RAM behind PCIe, paid on every token (see the
+  README's §3 spill table). The only streamer in the engine is the PLE engram (SSD → CPU ring cache
+  → small GPU region per token), which is I/O prefetch of an embedding table, not weights.
 - Decode is DRAM-bandwidth-bound and shares the platform's LPDDR5 wire limit with every other
   client; see [`shifter-680m-performance.md`](shifter-680m-performance.md) §4.
