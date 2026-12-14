@@ -191,7 +191,7 @@ memory is.
 | Radeon 660M | iGPU | `gfx1035` | 6 | 1.9 GHz | 38.4 GB/s | ≈ 226 | ≈ 11 | ≈ 26 | Only a 32 GB laptop with a ≥4 GB carve; most 660M boxes are 16 GB → no |
 | Radeon 610M (Ryzen 7000 desktop) | iGPU | `gfx1036` | 2 | 2.2 GHz | 89.6 GB/s | ≈ 87 | ≈ 5–10 ‡ | ≈ 10–20 ‡ | Yes on a 32–64 GB desktop (large carve possible), but very slow |
 | Van Gogh / Steam Deck | iGPU | `gfx1033` | 8 | 1.6 GHz | 88 GB/s | ≈ 253 | ≈ 25 † | ≈ 58 † | No — 16 GB shared, weights alone are ~16.6 GiB |
-| RX 6600 XT | dGPU | `gfx1032` | 32 | 2.6 GHz | 256 GB/s | ≈ 1,640 | ≈ 73 ‡‡ | ≈ 170 ‡‡ | No — 8 GB, ~11 GB spills; real decode ≈ 7–12 tok/s (PCIe x8) |
+| RX 6600 XT | dGPU | `gfx1032` | 32 | 2.6 GHz | 256 GB/s | ≈ 1,640 | ≈ 73 ‡‡ | ≈ 170 ‡‡ | No — 8 GB, ~11 GB spills; real decode ≈ 5–9 tok/s (PCIe x8) |
 | RX 6700 XT | dGPU | `gfx1031` | 40 | 2.4 GHz | 384 GB/s | ≈ 1,920 | ≈ 110 ‡‡ | ≈ 255 ‡‡ | No — 12 GB, ~7 GB spills; real decode ≈ 15–20 tok/s |
 | RX 6800 XT | dGPU | `gfx1030` | 72 | 2.25 GHz | 512 GB/s | ≈ 3,200 | ≈ 146 ‡‡ | ≈ 340 ‡‡ | Marginal — 16 GB, ~3–6 GB spills; real decode ≈ 20–35 tok/s |
 | RX 6900 XT | dGPU | `gfx1030` | 80 | 2.25 GHz | 512 GB/s | ≈ 3,560 | ≈ 146 ‡‡ | ≈ 340 ‡‡ | Marginal — 16 GB, same spill; same ≈ 20–35 tok/s |
@@ -200,8 +200,9 @@ memory is.
 † Van Gogh: bandwidth term only; sustained clocks sit under the 1.6 GHz boost.
 ‡ 610M: ALU-bound (see the derivation) — the 25.5 tok/s bandwidth term is unreachable, and `pp` is
 optimistic too since per-layer submission overhead matters at 2 CUs.
-‡‡ dGPU: full-VRAM-residency figure. The fit column gives the spill result; `pp` survives spilling far
-better than `tg` (a 4,096-token chunk amortises one weight read).
+‡‡ dGPU: full-VRAM-residency figure. The fit column and §3 give the spill result; `pp` survives
+spilling much better than `tg` only at long chunks (a 4,096-token chunk amortises one weight read —
+1K prefills lose far more).
 
 Expect ±25 % on `pp`, ±30 % on `tg`. Cross-check: the model predicts ≈640 tok/s of Wave32 prefill at
 780M clocks, and upstream measures 1,005–1,205 tok/s with WMMA.
@@ -216,18 +217,23 @@ per layer remain addressable, with no LRU, hot-set tracking, prefetch or promoti
 memory is the same DRAM; on a dGPU it is system RAM behind PCIe. The PLE **engram** (SSD → CPU ring
 cache → per-token GPU region) is the only streamer, and it streams an embedding table, not weights.
 
-So the table above is a full-residency figure. With spill, per-token PCIe traffic ≈
-`spill fraction × 2.4 GB` (only ~3 of 256 experts are active per token):
+So the table above is a full-residency figure. Spill is paid per read, and a 4,096-token prefill
+chunk reads each weight once while a decode token reads only the active experts (~3 of 256 per
+layer), so `pp` degrades far less than `tg` — but only at long chunks:
 
-| VRAM | spilled experts | PCIe/token | est. 1-token decode |
-|---:|---:|---:|---:|
-| 32 GB (W6800) | 0 | 0 | ≈ 146 tok/s (the table figure) |
-| 16 GB (6800/6900 XT) | ~3–6 GB | ~0.5–0.9 GB | ≈ **20–35 tok/s** |
-| 12 GB (6700 XT) | ~7 GB | ~1.1 GB | ≈ **15–20 tok/s** |
-| 8 GB (6600 XT, PCIe 4.0 **x8**) | ~11 GB | ~1.7 GB | ≈ **7–12 tok/s** |
+| VRAM | spilled experts | `pp`, 4K chunk | `pp`, 1K chunk | `tg` 1-tok | `tg` MTP |
+|---:|---:|---:|---:|---:|---:|
+| 32 GB (W6800) | 0 | ≈ 2,660 | ≈ 2,660 | ≈ 146 | ≈ 340 |
+| 16 GB (6800/6900 XT, x16) | ~3–6 GB | −10…−12 % | −33…−36 % | ≈ 20–36 | ≈ 2× (unverified) |
+| 12 GB (6700 XT, x16) | ~7 GB | −14 % | −40 % | ≈ 15–20 | ≈ 2× (unverified) |
+| 8 GB (6600 XT, **x8**) | ~11 GB | −31 % | −64 % | ≈ 5–9 | ≈ 2× (unverified) |
 
-Order-of-magnitude only, at ~20 GB/s over PCIe 4.0 x16 (halve for x8); loading the checkpoint also
-crosses PCIe once. Watch the split on a dGPU with `mem_info_vram_used` vs `mem_info_gtt_used`.
+Two caveats on top of the table's ±30 %: the dominant unknown is **effective PCIe read bandwidth**
+(assumed ~20 GB/s coalesced on 4.0 x16, half on x8, and scattered expert reads can halve it again),
+and the exact split is only known after a run (`mem_info_vram_used` vs `mem_info_gtt_used`). Treat
+these as **±50 %** — enough to conclude "a spilling card will not beat the 680M", not to predict a
+number. MTP is the least certain cell: a verify round reads the active set once, so its amortisation
+is bandwidth-side and should roughly carry over, but no spilling card has measured it.
 
 ### 4. Choosing the device and validating a new part
 
