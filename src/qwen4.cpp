@@ -3318,6 +3318,8 @@ void Model::qwen4_stage_copies(uint32_t layer, const vk::Buffer &into, bool besi
     std::partial_sort(host.begin(), host.begin() + long(k), host.end(),
                       [&](uint32_t a, uint32_t b) { return heat[a] > heat[b]; });
     for (size_t i = 0; i < k; ++i) take[host[i]] = 1;
+    if (stagedMark_.size() != expertUnit_.size()) stagedMark_.assign(expertUnit_.size(), 0);
+    for (uint32_t e = 0; e < X; ++e) stagedMark_[size_t(layer) * X + e] = take[e];
   }
   const size_t tblRows = expertTblHost_.size();
   uint64_t *st = static_cast<uint64_t *>(expertStageTbl_.map);
@@ -3395,9 +3397,10 @@ void Model::qwen4_prefill_layer_major(const std::vector<uint32_t> &ids, uint32_t
     const char *e = std::getenv("ENGINE_STAGE_UNITS");
     return (e && e[0]) ? uint32_t(std::atoi(e)) : 0u;
   }();
-  // Fastest of 24 / 48 / 80 / 120 / all: 24 to 48 at 150 tokens, 48 at 300, 80 to
-  // 120 at 600, 120 or more at 1,024.
-  const uint32_t stageUnits = !beside ? ~0u : unitsEnv ? unitsEnv : n >= 1200u ? ~0u : 5u + n * 3u / 20u;
+  // Fastest of 24 / 48 / 80 / 120 / all on fresh prompts: 24 to 48 at 150 tokens,
+  // 48 at 300, 80 to 120 at 600, 120 or more at 1,024; of 25 / 40 / 55 / 75 / 100
+  // inside a chat: 25 at 71, 40 at 124, 55 to 75 at 238, 100 at 396.
+  const uint32_t stageUnits = !beside ? ~0u : unitsEnv ? unitsEnv : n >= 1200u ? ~0u : 14u + n * 31u / 200u;
   // The stages, the store's slots and the scratch rows of these chunks are
   // needed for what they were made for. One chunk alone stays in the scratch.
   const bool inStore = nCh > 1;
@@ -3935,6 +3938,23 @@ void Model::qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<Im
       pleTokenRing_[1] = int32_t(ids[c0]);
     }
     pos_ += Tn;
+  }
+  if (std::getenv("ENGINE_BUS_LOG") && expertLog_.buffer && nAll <= opt_.chunk) { // what one pass had to bring across the bus
+    const uint32_t X = c.experts;
+    const uint32_t *log = static_cast<const uint32_t *>(expertLog_.map);
+    uint64_t used = 0, missed = 0, bytes = 0, right = 0, ahead = 0;
+    for (size_t u = 0; u < stagedMark_.size() && u < size_t(c.layers) * X; ++u) ahead += stagedMark_[u];
+    for (uint32_t l = 0; l < c.layers; ++l)
+      if (expertLogKind_[l] == 2)
+        for (uint32_t e = 0; e < X; ++e)
+          if (log[size_t(l) * 256u + e]) {
+            const ExpertUnit &eu = expertUnit_[size_t(l) * X + e];
+            ++used;
+            if (!stagedMark_.empty() && stagedMark_[size_t(l) * X + e]) ++right;
+            if (!expert_served(eu)) ++missed, bytes += uint64_t(eu.bytes[0]) + eu.bytes[1] + eu.bytes[2];
+          }
+    std::fprintf(stderr, "bus: %u tokens used %llu units, %llu not in VRAM: %.0f MiB to bring in; copied ahead %llu, %llu of them used\n", nAll,
+                 (unsigned long long)used, (unsigned long long)missed, bytes / 1048576.0, (unsigned long long)ahead, (unsigned long long)right);
   }
   if (refillLater)
     qwen4_expert_cache_tick(false, true);

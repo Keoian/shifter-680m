@@ -369,6 +369,7 @@ private:
   vk::Buffer prefillPleHost_;          // host: n-gram rows of all the chunks
   uint32_t prefillSlots_ = 0;
   uint64_t expertStageBytes_ = 0;
+  std::vector<uint8_t> stagedMark_; // units the last short pass copied ahead (ENGINE_BUS_LOG)
   uint64_t prefillSlotBytes_ = 0;
   uint64_t prefillSlotOff_[6] = {};    // res, xn, recd, hc_inj, ple_emb, mtp_emb
   uint64_t expertSwaps_ = 0, expertHits_ = 0, expertMisses_ = 0, expertTicks_ = 0;

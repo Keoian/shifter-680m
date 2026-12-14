@@ -114,7 +114,7 @@ tracking: `all` after a header change), shaders with `sh src/shaders/build.sh bu
 | Sparse attention pipelined: next pool prefetched, one barrier a pool, half-floats as packed pairs in 16-byte LDS reads | sparse attention -19% |
 | Delta-net recurrence pipelined: next token's inputs prefetched, one barrier a token instead of three | recurrence -31% |
 | The next layer's experts cross the bus on the card's copy queue (a transfer-only DMA queue) while the current layer runs, into a second stage; layer by layer now from 64 tokens instead of three chunks | 6K 555 -> 624 tok/s, 27K 517 -> 558, 1K 515 -> 585 |
-| Short prompts copy ahead only the experts a layer is missing and most likely to use (5 + 0.15 a token, by heat), and a one-chunk pass leaves the store's guests alone | 100 tokens 0.54 -> 0.51 s, 300 0.91 -> 0.78, 600 1.37 -> 1.10, 1,024 1.55 -> 1.50 |
+| Short prompts copy ahead only the experts a layer is missing and most likely to use (14 + 0.155 a token, by heat), and a one-chunk pass leaves the store's guests alone | 100 tokens 0.54 -> 0.51 s, 300 0.91 -> 0.78, 600 1.37 -> 1.10, 1,024 1.55 -> 1.50 |
 | The last few tokens of a prompt (the server feeds them separately, after a snapshot) go through the verify step, not a 40-layer pass; no swaps with the GPU waiting after a prompt | 280-350 ms -> 100-155 ms on every request |
 | A reset after a long context no longer refills guests that the next prompt evicts | the 1K prompt after a 61K one: 335 -> 399 tok/s |
 | The spare VRAM is refilled with experts beside the first rounds of the answer instead of before it, the most used first | first token 0.2 s (1K) and 0.34 s (6K) sooner; reading plus 200 tokens 0.3-1% |
@@ -171,6 +171,33 @@ traffic itself; the rest is in the small kernels (the low-rank mixes, the 2,048-
 and the router read their weights at 25-75 GB/s where the large ones reach 115), not in
 dispatch overhead. A draft is 1.07 ms of GPU work in 2.9 ms: 0.6 ms of CPU and 1.2 ms
 between submit and the result that the timestamps do not account for.
+
+### How far from the limits
+
+Measured on this machine, so that "hardware limit" means something:
+
+- **The bus moves 6.85 GB/s into VRAM**, on either copy queue, on the compute queue, or on
+  all of them at once (`bench/bench_bus.cpp`, separate data that changes every time; with
+  shared data two queues seem to reach 13.7, which is a cache). There is no second lane.
+- **Power.** The driver's power reading is about 8 idle and about 50 both while reading and
+  while writing (taken as watts; the card is rated at 50 W). Writing does not run at
+  lowered clocks: both modes are at the card's budget. The driver reports no clock speeds.
+- **Follow-up turns in a chat** (`ENGINE_BUS_LOG=1`): the experts they use that are not in
+  VRAM need at least this long on the bus, against what the pass takes:
+
+  | new tokens | to bring in | bus floor | pass | floor / pass |
+  |---:|---:|---:|---:|---:|
+  | 71 | 2,631 MiB | 403 ms | 551 ms | 73% |
+  | 124 | 3,513 MiB | 538 ms | 705 ms | 76% |
+  | 238 | 4,421 MiB | 677 ms | 885 ms | 76% |
+  | 396 | 5,144 MiB | 787 ms | 1,075 ms | 73% |
+
+  The rest is bus time lost while the attention and delta-net layers run, because which
+  experts come next is a guess: of the units copied ahead, two thirds are used at 71
+  tokens and over 90% from 400. Fixed counts of 25 to 100 a layer were tried at every
+  length; the rule is within a few percent of the best of each.
+- **Long prompts** keep the GPU busy all the time (9.2 of 9.5 s at 6K) with the bus copies
+  beside it; the GEMMs reach 65-70% of what the ALUs could do with their instruction mix.
 
 ## 6. What was looked at and left
 
