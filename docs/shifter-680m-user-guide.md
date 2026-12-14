@@ -37,12 +37,13 @@ python3 -m venv .venv
 
 | Model | Format | Resident Size | Radeon 680M Status |
 |---|---|---:|---|
-| **Qwen4-35B-A3B** + IQ4_NL engram | EXL3 `3.17bpw` + `.gguf_file` engram | **~16.6 GiB** | **Verified (Recommended)** — 4K–131K text + MTP `K=4` |
-| **Qwen4 Vision (`--mmproj`)** | `mmproj-F16.gguf` | **+~889 MiB** | **Verified** (UI/OCR, charts, photos; prompts up to ~2K tokens) |
-| Qwen4-35B-A3B | EXL3 `4.17bpw` / `SHI4` | ~20.9–22.9 GiB | Tight on 32 GB systems; untested on 680M |
+| **[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** + IQ4_NL engram | [EXL3 `3.17bpw`](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3) + [`IQ4_NL` engram](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | **~16.6 GiB** | **Verified (Recommended)** — 4K–131K text + MTP `K=4` |
+| **Qwen4 Vision (`--mmproj`)** | [`mmproj-F16.gguf`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | **+~889 MiB** | **Verified** (UI/OCR, charts, photos; prompts up to ~2K tokens) |
+| Qwen4-35B-A3B | EXL3 [`4.17bpw`](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3) | ~20.9 GiB | Same kernels; **untested** on 680M, tight on 32 GB |
+| Qwen4-35B-A3B | [`SHI4`](https://huggingface.co/chrisjaustin/Qwen4-35B-A3B-SHI4-GGUF) | ~22.9 GiB | **RDNA3 only** — SHI4 prefill GEMMs are WMMA |
 | Qwen4-35B-A3B | EXL3 `2.17bpw_h3` / `2.65bpw_h4` | ~13.1 GiB (est.) | **Not loadable** — 2-bit trellis has no kernel (see below) |
-| Qwen3.6-35B-A3B | `SQ4` | ~21.8 GiB | RDNA3 only — SQ4 prefill GEMMs are WMMA |
-| Inkling-2-Mini | `SHI4` + DSpark | ~16.7 GiB | RDNA3 only — SHI4 prefill GEMMs are WMMA |
+| [Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B) | [`SQ4`](https://huggingface.co/hif1000/Qwen3.6-35B-A3B-SQ4-GGUF) | ~21.8 GiB | **RDNA3 only** — SQ4 prefill GEMMs are WMMA |
+| [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | [`SHI4`](https://huggingface.co/chrisjaustin/Inkling-2-Mini-SHI4-GGUF) + [DSpark](https://huggingface.co/intuit/Inkling-2-Mini-dspark) | ~16.7 GiB | **RDNA3 only** — SHI4 prefill GEMMs are WMMA |
 
 **Format × GPU (important):** only **EXL3** (plus the `int8`/`bf16` dense paths) has RDNA2 kernels.
 The SHI4 / SQ4 / SQ6 GEMMs are WMMA-only — `gemm*`/`gemm_sq128` pipelines are created inside
