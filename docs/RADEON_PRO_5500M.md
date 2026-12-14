@@ -17,17 +17,18 @@ started at 74 C GPU or cooler. Reading = prompt tokens / time to first token.
 
 | | shifter now | shifter, first working port | PolyStrata (UD-Q3_K_XL) | llama.cpp b12974 Vulkan |
 |---|---:|---:|---:|---:|
-| reading, 1K | **486 tok/s** (434-504) | 248 | 146 (102-169) | 88 |
-| reading, 6K | **590** (581-595) | 286 | 210 (203-238) | 58 |
-| reading, 27K | **570** (557-572) | 279 | 213 (200-214) | 27.6 |
-| reading, 61K | **536** (518-536) | 267 | 213 (183-219) | 17.2 |
-| writing, 1K | **40.3 tok/s** (34.6-40.4) | 25.8 | 29.0 (25.4-29.6) | 12.8 |
-| writing, 6K | **37.0** (35.9-37.4) | 22.4 | 24.2 (22.0-24.8) | 11.8 |
-| writing, 27K | **33.2** (32.2-33.5) | 19.9 | 24.0 (21.3-24.1) | 11.2 |
-| writing, 61K | **29.2** (28.8-32.7) | 18.5 | 19.5 (18.7-19.6) | 9.0 |
-| time to first token, 1K / 6K | **2.3 s / 10.7 s** | 4.4 s / 22.0 s | 7.3 s / 29.1 s | 13.3 s / 115 s |
-| time to first token, 27K / 61K | **45 s / 114 s** | 93 s / 230 s | 121 s / 282 s | 938 s / 3,559 s |
-| coding test (24 tasks) | 23 passed, **42.4 tok/s** per whole request | 23 passed, 32.6 | 23 passed at 29.9, then 21 passed at 27.7 | not run |
+| reading, 1K | **561 tok/s** (509-582) | 248 | 146 (102-169) | 88 |
+| reading, 6K | **605** (594-614) | 286 | 210 (203-238) | 58 |
+| reading, 27K | **575** (562-575) | 279 | 213 (200-214) | 27.6 |
+| reading, 61K | **530** (519-536) | 267 | 213 (183-219) | 17.2 |
+| writing, 1K | **37.3 tok/s** (32.9-41.0) | 25.8 | 29.0 (25.4-29.6) | 12.8 |
+| writing, 6K | **36.7** (35.2-37.5) | 22.4 | 24.2 (22.0-24.8) | 11.8 |
+| writing, 27K | **30.5** (29.7-32.7) | 19.9 | 24.0 (21.3-24.1) | 11.2 |
+| writing, 61K | **28.6** (27.4-29.1) | 18.5 | 19.5 (18.7-19.6) | 9.0 |
+| time to first token, 1K / 6K | **1.9 s / 10.5 s** | 4.4 s / 22.0 s | 7.3 s / 29.1 s | 13.3 s / 115 s |
+| time to first token, 27K / 61K | **45 s / 116 s** | 93 s / 230 s | 121 s / 282 s | 938 s / 3,559 s |
+| six-turn coding chat, first-token times summed | **10.5 s** (4.5 + 0.85 to 1.8 a turn) | not run | 33.7 s (18.8 + 1.5 to 6.1) | not run |
+| coding test (24 tasks) | 22 passed, **44.0 tok/s** per whole request (see below) | 23 passed, 32.6 | 23 passed at 29.9, then 21 passed at 27.7 | not run |
 | perplexity (24 chunks of 512) | 3.610 batched, 3.609 speculative path | the same | not measured on this text | 3.535 +/- 0.100 (CPU) |
 | RAM free while serving | 15.1-15.8 GB (14.2 after a long context) | 15.9-17.2 GB | 11.2-12.9 GB | 8.4-11.0 GB |
 | CPU while answering | 3-9% (one busy core while writing) | 2-3% | 10-27% | 13-36% |
@@ -43,8 +44,15 @@ What the rows are, and are not:
   one at 27K (32K context) and one at 61K (70K context), left to choose its own offload.
 - Two runs of the same shifter build on the same prompts differ by up to 2 tok/s in writing
   (the card's temperature, and what else the CPU is doing).
-- The coding test gives the same 5,573 tokens as on the first port (the same task fails);
-  the writing alone went from 39.0 to 49.9 tok/s. PolyStrata's coding test was not re-run.
+- Coding test: 23 of 24 with the same 5,573 tokens on every build up to the one that feeds
+  the last 5 tokens of a prompt through the verify step; that one writes other text at a
+  near tie and gets 22 (`calc` fails too). Sampled at temperature 0.7 over 96 answers each:
+  86 passed before that change, 84 after, within chance (+/- 4). The two paths are equally
+  close to token-by-token decoding.
+- The writing medians at 27K and 61K were 33.2 and 29.2 on the build before, on other text;
+  on identical text a round is 1 to 3 ms shorter now. Reading plus writing is faster.
+- The chat (`tools/win/chat_turns.py`): a file of 2.7K tokens, then five turns adding 76 to
+  772 tokens, 80 tokens of answer each.
 - Perplexity was re-run on the tuned build: 3.6100 and 3.6092, as before.
 - At temperature 0.7 writing is about 2-3 tok/s lower than greedy (more drafts rejected).
 - Past the old ceiling, on the command line: 98,304 tokens read at 418 tok/s and wrote at
@@ -107,6 +115,7 @@ tracking: `all` after a header change), shaders with `sh src/shaders/build.sh bu
 | Delta-net recurrence pipelined: next token's inputs prefetched, one barrier a token instead of three | recurrence -31% |
 | The next layer's experts cross the bus on the card's copy queue (a transfer-only DMA queue) while the current layer runs, into a second stage; layer by layer now from 64 tokens instead of three chunks | 6K 555 -> 624 tok/s, 27K 517 -> 558, 1K 515 -> 585 |
 | Short prompts copy ahead only the experts a layer is missing and most likely to use (5 + 0.15 a token, by heat), and a one-chunk pass leaves the store's guests alone | 100 tokens 0.54 -> 0.51 s, 300 0.91 -> 0.78, 600 1.37 -> 1.10, 1,024 1.55 -> 1.50 |
+| The last few tokens of a prompt (the server feeds them separately, after a snapshot) go through the verify step, not a 40-layer pass; no swaps with the GPU waiting after a prompt | 280-350 ms -> 100-155 ms on every request |
 | A reset after a long context no longer refills guests that the next prompt evicts | the 1K prompt after a 61K one: 335 -> 399 tok/s |
 | The spare VRAM is refilled with experts beside the first rounds of the answer instead of before it, the most used first | first token 0.2 s (1K) and 0.34 s (6K) sooner; reading plus 200 tokens 0.3-1% |
 | n-gram rows read in parallel, small uploads batched | load 166 s -> 22 s |
