@@ -163,6 +163,14 @@ between submit and the result that the timestamps do not account for.
 
 Measured not to pay:
 
+- **The small kernels of the writing path** (the low-rank mixes, the 2,048-row outputs and
+  the dense INT8 mat-vec they share). Three restructurings, each giving the same tokens:
+  the LDS-tiled mat-vec for the mix's down projection (2.49 -> 3.68 ms a round, and not the
+  same bits); four rows a subgroup, so that a subgroup reads each activation word once for
+  four rows (the delta-net input 7.0 -> 9.9 ms a round, 52.1 -> 48.4 tok/s); the mix's
+  outlier columns and values staged in LDS (no change). One row a subgroup, as it is, is
+  the fastest of what was tried. The 2 ms a round once booked to the n-gram layer was the
+  GPU waiting while the rest of the step was recorded, and went with the segmented submit.
 - **Opting out of Windows power throttling** (`ENGINE_QOS`): no difference by itself; it is
   the sleeping thread, not the process class, that loses the clock.
 - **Other settings.** Cache half-life 80 / 150 / 1,000 / 3,000 tokens against 300; 8, 24,
