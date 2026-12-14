@@ -41,15 +41,11 @@ void acc_tile_dp4a(uint w0, uint w1, uint w2, uint w3,
   int p6 = int(mul1_hash(w6) ^ 0x80808080u);
   int p7 = int(mul1_hash(w7) ^ 0x80808080u);
 
-  a1.x += dotPacked4x8EXT(p0, s1_0) + dotPacked4x8EXT(p1, s1_1)
-        + dotPacked4x8EXT(p2, s1_2) + dotPacked4x8EXT(p3, s1_3);
-  a1.y += dotPacked4x8EXT(p4, s1_0) + dotPacked4x8EXT(p5, s1_1)
-        + dotPacked4x8EXT(p6, s1_2) + dotPacked4x8EXT(p7, s1_3);
+  a1.x = dpa4(a1.x, p0, s1_0, p1, s1_1, p2, s1_2, p3, s1_3);
+  a1.y = dpa4(a1.y, p4, s1_0, p5, s1_1, p6, s1_2, p7, s1_3);
   if (RESIDUAL != 0u) {
-    a2.x += dotPacked4x8EXT(p0, s2_0) + dotPacked4x8EXT(p1, s2_1)
-          + dotPacked4x8EXT(p2, s2_2) + dotPacked4x8EXT(p3, s2_3);
-    a2.y += dotPacked4x8EXT(p4, s2_0) + dotPacked4x8EXT(p5, s2_1)
-          + dotPacked4x8EXT(p6, s2_2) + dotPacked4x8EXT(p7, s2_3);
+    a2.x = dpa4(a2.x, p0, s2_0, p1, s2_1, p2, s2_2, p3, s2_3);
+    a2.y = dpa4(a2.y, p4, s2_0, p5, s2_1, p6, s2_2, p7, s2_3);
   }
 }
 

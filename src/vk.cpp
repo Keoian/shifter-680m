@@ -65,8 +65,9 @@ Gpu::Gpu(bool verbose) {
   if (wantDev && wantDev[0] && !foundDev)
     throw Error(std::string("no Vulkan device named like ENGINE_GPU_DEVICE=") + wantDev);
 
+  VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
   VkPhysicalDeviceShaderIntegerDotProductProperties dotp{
-      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_PROPERTIES};
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_PROPERTIES, &drv};
   VkPhysicalDeviceMaintenance4Properties m4{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES, &dotp};
   VkPhysicalDeviceMaintenance3Properties m3{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES, &m4};
   VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &m3};
@@ -77,6 +78,12 @@ Gpu::Gpu(bool verbose) {
     info_.maxBufferBytes = std::min<uint64_t>(info_.maxBufferBytes, m3.maxMemoryAllocationSize);
   info_.name = props.properties.deviceName;
   info_.discrete = props.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+  info_.amdProprietary = drv.driverID == VK_DRIVER_ID_AMD_PROPRIETARY;
+  // The accumulating INT8 dot (common.glsl, DOT_ACCSAT): on for AMD's own
+  // compiler, where it was measured; ENGINE_DOT_ACCSAT=0/1 overrides.
+  dotAccSat_ = info_.amdProprietary;
+  if (const char *e = std::getenv("ENGINE_DOT_ACCSAT"); e && e[0])
+    dotAccSat_ = e[0] != '0';
   info_.maxPush = props.properties.limits.maxPushConstantsSize;
   info_.integerDot4x8Accelerated = dotp.integerDotProduct4x8BitPackedSignedAccelerated;
   tsPeriod_ = props.properties.limits.timestampPeriod;
@@ -864,11 +871,17 @@ Pipeline Gpu::pipeline(const std::filesystem::path &spv, uint32_t pushBytes,
   if (bucket == 5 || !layouts_[bucket])
     throw Error("push constants too large for " + spv.string());
 
+  // Constant 31 is common.glsl's DOT_ACCSAT; a shader without it ignores the entry.
+  std::vector<uint32_t> specData(specialization);
   std::vector<VkSpecializationMapEntry> entries;
   for (uint32_t i = 0; i < specialization.size(); ++i)
     entries.push_back({i, i * 4, 4});
+  if (dotAccSat_) {
+    entries.push_back({31u, uint32_t(specData.size() * 4), 4});
+    specData.push_back(1u);
+  }
   VkSpecializationInfo spec{uint32_t(entries.size()), entries.data(),
-                            specialization.size() * 4, specialization.data()};
+                            specData.size() * 4, specData.data()};
 
   VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sub{
       VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};

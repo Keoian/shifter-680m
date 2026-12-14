@@ -29,8 +29,7 @@ void main() {
   int acc = 0;
   for (uint i = l; i < words; i += LANES) {
     uvec4 w = W.v[i], x = X.v[i];
-    acc += dotPacked4x8EXT(int(w.x), int(x.x)) + dotPacked4x8EXT(int(w.y), int(x.y)) +
-           dotPacked4x8EXT(int(w.z), int(x.z)) + dotPacked4x8EXT(int(w.w), int(x.w));
+    acc = dpa4(acc, int(w.x), int(x.x), int(w.y), int(x.y), int(w.z), int(x.z), int(w.w), int(x.w));
   }
   acc = (LANES == 16u) ? subgroupClusteredAdd(acc, 16u) : subgroupAdd(acc);
   uint n = U32(a8).v[1];

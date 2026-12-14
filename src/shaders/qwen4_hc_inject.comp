@@ -44,14 +44,10 @@ void main() {
     [[unroll]] for (uint b = 0u; b < 4u; ++b) {
       if (b < cnt) {
         uvec4 x = V4(aBase[b] + A8_CODES).v[i];
-        acc0[b] += dotPacked4x8EXT(int(w0.x), int(x.x)) + dotPacked4x8EXT(int(w0.y), int(x.y)) +
-                   dotPacked4x8EXT(int(w0.z), int(x.z)) + dotPacked4x8EXT(int(w0.w), int(x.w));
-        acc1[b] += dotPacked4x8EXT(int(w1.x), int(x.x)) + dotPacked4x8EXT(int(w1.y), int(x.y)) +
-                   dotPacked4x8EXT(int(w1.z), int(x.z)) + dotPacked4x8EXT(int(w1.w), int(x.w));
-        acc2[b] += dotPacked4x8EXT(int(w2.x), int(x.x)) + dotPacked4x8EXT(int(w2.y), int(x.y)) +
-                   dotPacked4x8EXT(int(w2.z), int(x.z)) + dotPacked4x8EXT(int(w2.w), int(x.w));
-        acc3[b] += dotPacked4x8EXT(int(w3.x), int(x.x)) + dotPacked4x8EXT(int(w3.y), int(x.y)) +
-                   dotPacked4x8EXT(int(w3.z), int(x.z)) + dotPacked4x8EXT(int(w3.w), int(x.w));
+        acc0[b] = dpa4(acc0[b], int(w0.x), int(x.x), int(w0.y), int(x.y), int(w0.z), int(x.z), int(w0.w), int(x.w));
+        acc1[b] = dpa4(acc1[b], int(w1.x), int(x.x), int(w1.y), int(x.y), int(w1.z), int(x.z), int(w1.w), int(x.w));
+        acc2[b] = dpa4(acc2[b], int(w2.x), int(x.x), int(w2.y), int(x.y), int(w2.z), int(x.z), int(w2.w), int(x.w));
+        acc3[b] = dpa4(acc3[b], int(w3.x), int(x.x), int(w3.y), int(x.y), int(w3.z), int(x.z), int(w3.w), int(x.w));
       }
     }
   }

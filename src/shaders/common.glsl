@@ -9,6 +9,35 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_ballot : require
 
+// INT8 dot products that add into an accumulator. With DOT_ACCSAT = 1 they use
+// the accumulating form (one v_dot4c per term). AMD's Windows compiler turns
+// "acc + dot" into a dot and a separate add and then runs out of registers in
+// the GEMM kernels (256 VGPRs and scratch; 81 with the accumulating form, and
+// twice the speed on a Radeon Pro 5500M). The sums are the same unless an
+// accumulator passes 2^31, which no caller's sizes allow (127 * 127 * K).
+// The engine sets constant 31 on every pipeline (ENGINE_DOT_ACCSAT).
+layout(constant_id = 31) const uint DOT_ACCSAT = 0;
+int dpa(int acc, int a, int b) {
+  if (DOT_ACCSAT != 0u) return dotPacked4x8AccSatEXT(a, b, acc);
+  return acc + dotPacked4x8EXT(a, b);
+}
+int dpa4(int acc, int a0, int b0, int a1, int b1, int a2, int b2, int a3, int b3) {
+  if (DOT_ACCSAT != 0u)
+    return dotPacked4x8AccSatEXT(a3, b3, dotPacked4x8AccSatEXT(a2, b2,
+           dotPacked4x8AccSatEXT(a1, b1, dotPacked4x8AccSatEXT(a0, b0, acc))));
+  return acc + (dotPacked4x8EXT(a0, b0) + dotPacked4x8EXT(a1, b1) +
+                dotPacked4x8EXT(a2, b2) + dotPacked4x8EXT(a3, b3));
+}
+int dpa8(int acc, int a0, int b0, int a1, int b1, int a2, int b2, int a3, int b3,
+         int a4, int b4, int a5, int b5, int a6, int b6, int a7, int b7) {
+  if (DOT_ACCSAT != 0u)
+    return dpa4(dpa4(acc, a0, b0, a1, b1, a2, b2, a3, b3), a4, b4, a5, b5, a6, b6, a7, b7);
+  return acc + (dotPacked4x8EXT(a0, b0) + dotPacked4x8EXT(a1, b1) +
+                dotPacked4x8EXT(a2, b2) + dotPacked4x8EXT(a3, b3) +
+                dotPacked4x8EXT(a4, b4) + dotPacked4x8EXT(a5, b5) +
+                dotPacked4x8EXT(a6, b6) + dotPacked4x8EXT(a7, b7));
+}
+
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32 { float v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer U32 { uint v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer I32 { int v[]; };

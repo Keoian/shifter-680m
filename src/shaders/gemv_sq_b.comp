@@ -141,14 +141,7 @@ void main() {
         V4 X4 = V4(p.a8 + uint64_t(base + t) * p.a8Stride + A8_CODES);
         uvec4 x0 = X4.v[b * 2u];
         uvec4 x1 = X4.v[b * 2u + 1u];
-        acc[t] += dotPacked4x8EXT(int(q0), int(x0.x))
-                + dotPacked4x8EXT(int(q1), int(x0.y))
-                + dotPacked4x8EXT(int(q2), int(x0.z))
-                + dotPacked4x8EXT(int(q3), int(x0.w))
-                + dotPacked4x8EXT(int(q4), int(x1.x))
-                + dotPacked4x8EXT(int(q5), int(x1.y))
-                + dotPacked4x8EXT(int(q6), int(x1.z))
-                + dotPacked4x8EXT(int(q7), int(x1.w));
+        acc[t] = dpa8(acc[t], int(q0), int(x0.x), int(q1), int(x0.y), int(q2), int(x0.z), int(q3), int(x0.w), int(q4), int(x1.x), int(q5), int(x1.y), int(q6), int(x1.z), int(q7), int(x1.w));
       }
     }
   }

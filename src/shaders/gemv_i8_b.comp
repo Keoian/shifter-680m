@@ -28,8 +28,7 @@ void main() {
     uvec4 w = W.v[i];
     [[unroll]] for (uint t = 0; t < BT; ++t) {
       uvec4 x = V4(p.a8 + uint64_t(t) * p.a8Stride + A8_CODES).v[i];
-      acc[t] += dotPacked4x8EXT(int(w.x), int(x.x)) + dotPacked4x8EXT(int(w.y), int(x.y)) +
-                dotPacked4x8EXT(int(w.z), int(x.z)) + dotPacked4x8EXT(int(w.w), int(x.w));
+      acc[t] = dpa4(acc[t], int(w.x), int(x.x), int(w.y), int(x.y), int(w.z), int(x.z), int(w.w), int(x.w));
     }
   }
 

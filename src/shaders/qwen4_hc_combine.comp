@@ -186,10 +186,10 @@ void main() {
       uint w1 = U32(p.nextInjW + uint64_t(1u) * K8).v[qidx];
       uint w2 = U32(p.nextInjW + uint64_t(2u) * K8).v[qidx];
       uint w3 = U32(p.nextInjW + uint64_t(3u) * K8).v[qidx];
-      injAcc0 += dotPacked4x8EXT(int(w0), int(pk));
-      injAcc1 += dotPacked4x8EXT(int(w1), int(pk));
-      injAcc2 += dotPacked4x8EXT(int(w2), int(pk));
-      injAcc3 += dotPacked4x8EXT(int(w3), int(pk));
+      injAcc0 = dpa(injAcc0, int(w0), int(pk));
+      injAcc1 = dpa(injAcc1, int(w1), int(pk));
+      injAcc2 = dpa(injAcc2, int(w2), int(pk));
+      injAcc3 = dpa(injAcc3, int(w3), int(pk));
       if (totalOut > 0u && any(isOut)) {
         if (isOut.x) {
           injSp0 = fma(float(bitfieldExtract(int(w0),  0, 8)), a.x, injSp0);

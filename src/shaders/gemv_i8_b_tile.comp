@@ -47,10 +47,8 @@ void main() {
       [[unroll]] for (uint t = 0u; t < BT; ++t) {
         uvec4 x0 = sX[t][l];
         uvec4 x1 = sX[t][l + 16u];
-        acc[t] += dotPacked4x8EXT(int(w0.x), int(x0.x)) + dotPacked4x8EXT(int(w0.y), int(x0.y)) +
-                  dotPacked4x8EXT(int(w0.z), int(x0.z)) + dotPacked4x8EXT(int(w0.w), int(x0.w));
-        acc[t] += dotPacked4x8EXT(int(w1.x), int(x1.x)) + dotPacked4x8EXT(int(w1.y), int(x1.y)) +
-                  dotPacked4x8EXT(int(w1.z), int(x1.z)) + dotPacked4x8EXT(int(w1.w), int(x1.w));
+        acc[t] = dpa4(acc[t], int(w0.x), int(x0.x), int(w0.y), int(x0.y), int(w0.z), int(x0.z), int(w0.w), int(x0.w));
+        acc[t] = dpa4(acc[t], int(w1.x), int(x1.x), int(w1.y), int(x1.y), int(w1.z), int(x1.z), int(w1.w), int(x1.w));
       }
     }
     barrier();
@@ -71,13 +69,11 @@ void main() {
       [[unroll]] for (uint t = 0u; t < BT; ++t) {
         if (l < rem) {
           uvec4 x0 = sX[t][l];
-          acc[t] += dotPacked4x8EXT(int(w0.x), int(x0.x)) + dotPacked4x8EXT(int(w0.y), int(x0.y)) +
-                    dotPacked4x8EXT(int(w0.z), int(x0.z)) + dotPacked4x8EXT(int(w0.w), int(x0.w));
+          acc[t] = dpa4(acc[t], int(w0.x), int(x0.x), int(w0.y), int(x0.y), int(w0.z), int(x0.z), int(w0.w), int(x0.w));
         }
         if (l + 16u < rem) {
           uvec4 x1 = sX[t][l + 16u];
-          acc[t] += dotPacked4x8EXT(int(w1.x), int(x1.x)) + dotPacked4x8EXT(int(w1.y), int(x1.y)) +
-                    dotPacked4x8EXT(int(w1.z), int(x1.z)) + dotPacked4x8EXT(int(w1.w), int(x1.w));
+          acc[t] = dpa4(acc[t], int(w1.x), int(x1.x), int(w1.y), int(x1.y), int(w1.z), int(x1.z), int(w1.w), int(x1.w));
         }
       }
     }

@@ -56,8 +56,7 @@ void main() {
 
     [[unroll]] for (uint t = 0u; t < BT; ++t) {
       uvec4 x = sX[t][l];
-      int acc = dotPacked4x8EXT(int(w.x), int(x.x)) + dotPacked4x8EXT(int(w.y), int(x.y)) +
-                dotPacked4x8EXT(int(w.z), int(x.z)) + dotPacked4x8EXT(int(w.w), int(x.w));
+      int acc = dpa4(0, int(w.x), int(x.x), int(w.y), int(x.y), int(w.z), int(x.z), int(w.w), int(x.w));
       acc = subgroupClusteredAdd(acc, 16u);
 
       // Up to A8_MAX_OUT = 32 outliers, two a lane. Written without a loop and

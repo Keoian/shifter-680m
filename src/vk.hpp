@@ -51,6 +51,7 @@ struct Info {
   bool sparseBuffer = false;
   uint64_t maxBufferBytes = ~0ull; // the smaller of maxBufferSize and maxMemoryAllocationSize
   bool discrete = false; // a card with its own VRAM: host memory is across the bus
+  bool amdProprietary = false; // AMD's own driver (Windows, or amdgpu-pro), not Mesa
   uint32_t maxPush = 0;
 };
 
@@ -161,6 +162,7 @@ private:
   bool hasExecProps_ = false;
   bool dumpStats_ = false;
   std::string dumpIsaFilter_;
+  bool dotAccSat_ = false; // set spec constant 31 (DOT_ACCSAT) on every pipeline
   PFN_vkGetPipelineExecutablePropertiesKHR getExecProps_ = nullptr;
   PFN_vkGetPipelineExecutableStatisticsKHR getExecStats_ = nullptr;
   PFN_vkGetPipelineExecutableInternalRepresentationsKHR getExecIRs_ = nullptr;
