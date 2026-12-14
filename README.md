@@ -169,24 +169,38 @@ that binds it in the measured profile (§4 of the performance page):
 
 - **prefill** is compute/attention-bound, not DRAM-bound (weight streaming during prefill runs at
   only 0.2–7 GB/s), so `pp ≈ 522.4 × (CU/12) × (boost/2.2 GHz)`;
-- **1-token decode** is DRAM-bound at ~73 % of the wire limit, so `tg ≈ 14.60 × (BW/51.2 GB/s)`;
-- **MTP `K=4`** keeps the measured 2.33× ratio over 1-token decode (same weights, so the same
-  draft acceptance rate is assumed).
+- **1-token decode** is DRAM-bound at ~73 % of the wire limit, so `tg ≈ 14.60 × (BW/51.2 GB/s)` —
+  **but only where that value stays under the ALU bound**;
+- **the ALU bound**: at 3.17 bpw a token touches ~6.5 G weights (2.56 GB ÷ 3.17 bits), and EXL3
+  trellis decode + `dp4a` costs roughly 2–4 32-bit ALU ops per weight, i.e. 13–26 G ops/token. A
+  part sustains `CU × 64 lanes × clock` ops/s, so **2 CU @ 2.2 GHz tops out at ~11–22 tok/s even
+  with zero memory stalls** — below the 25.5 tok/s its bandwidth implies. The 680M is unaffected:
+  its ALU ceiling is 65–131 tok/s against 14.6 measured (4–9× headroom), which is exactly why its
+  decode is bandwidth-bound and why decode on a 2-CU part can land near the 680M's number despite
+  1/6 the CUs;
+- **MTP `K=4`** keeps the measured 2.33× ratio only on bandwidth-bound parts; on an ALU-bound part
+  the verify step reads less but computes more, so the gain shrinks (assume ~1.5–2×).
 
 | GPU | Class | gfx | CUs | boost | mem BW | est. `pp` 3.5K | est. `tg` 1-tok | est. `tg` MTP `K=4` | Verified checkpoint fits? |
 |---|---|---|---:|---:|---:|---:|---:|---:|---|
 | **Radeon 680M** | iGPU | `gfx1035` | 12 | 2.2 GHz | 51.2 GB/s | **522** *(measured)* | **14.6** *(measured)* | **34.0** *(measured)* | **Yes** — verified on 8 GB carve + 32 GB RAM |
 | Radeon 660M | iGPU | `gfx1035` | 6 | 1.9 GHz | 38.4 GB/s | ≈ 226 | ≈ 11 | ≈ 26 | Only a 32 GB laptop with a ≥4 GB carve; most 660M boxes are 16 GB → no |
-| Radeon 610M (Ryzen 7000 desktop) | iGPU | `gfx1036` | 2 | 2.2 GHz | 89.6 GB/s | ≈ 87 | ≤ 26 † | ≤ 60 † | Yes on a 32–64 GB desktop (large carve possible), but very slow |
-| Van Gogh / Steam Deck | iGPU | `gfx1033` | 8 | 1.6 GHz | 88 GB/s | ≈ 253 | ≈ 25 | ≈ 58 | No — 16 GB shared, weights alone are ~16.6 GiB |
+| Radeon 610M (Ryzen 7000 desktop) | iGPU | `gfx1036` | 2 | 2.2 GHz | 89.6 GB/s | ≈ 87 | ≈ 5–10 ‡ | ≈ 10–20 ‡ | Yes on a 32–64 GB desktop (large carve possible), but very slow |
+| Van Gogh / Steam Deck | iGPU | `gfx1033` | 8 | 1.6 GHz | 88 GB/s | ≈ 253 | ≈ 25 † | ≈ 58 † | No — 16 GB shared, weights alone are ~16.6 GiB |
 | RX 6600 XT | dGPU | `gfx1032` | 32 | 2.6 GHz | 256 GB/s | ≈ 1,640 | ≈ 73 | ≈ 170 | No — 8 GB VRAM; the overflow goes over PCIe |
 | RX 6700 XT | dGPU | `gfx1031` | 40 | 2.4 GHz | 384 GB/s | ≈ 1,920 | ≈ 110 | ≈ 255 | No — 12 GB VRAM; still spills |
 | RX 6800 XT | dGPU | `gfx1030` | 72 | 2.25 GHz | 512 GB/s | ≈ 3,200 | ≈ 146 | ≈ 340 | Marginal — 16 GB, ~6 GB spills to host |
 | RX 6900 XT | dGPU | `gfx1030` | 80 | 2.25 GHz | 512 GB/s | ≈ 3,560 | ≈ 146 | ≈ 340 | Marginal — 16 GB, same spill |
 | **Radeon Pro W6800** | dGPU | `gfx1030` | 60 | 2.24 GHz | 512 GB/s | ≈ 2,660 | ≈ 146 | ≈ 340 | **Yes** — 32 GB; the only RDNA2 dGPU with room for the checkpoint |
 
-† On a 2-CU part, 1-token decode stops being bandwidth-bound and becomes dequant/ALU-bound, so the
-bandwidth-scaled value is an **upper bound**; expect materially less.
+† Bandwidth term only, and an upper bound for this part: Van Gogh sustains well below its 1.6 GHz
+boost under continuous GPU load, which pushes it toward the ALU bound.
+‡ **ALU-bound, not bandwidth-bound.** The bandwidth term is 25.5 tok/s, but the ALU ceiling is only
+~11–22 tok/s before any stall, so the realistic figure is single digits to low teens — a 2-CU part
+decodes at roughly the 680M's measured rate, not 1.75× it, even though its memory is faster. This is
+the least reliable row in the table: at 2 CUs the whole proportional model is at its weakest, and
+MTP's 2.33× does not carry over. The `pp` figure is the same kind of compute scaling, and at 2 CUs
+per-layer submission overhead is no longer negligible, so treat it as optimistic too.
 
 How much to trust these: expect **±25 %** on `pp` and **±30 %** on `tg`, and treat every number as
 conditional on the same 3.17 bpw checkpoint, context and batch shape. Two cross-checks: the model
