@@ -2836,7 +2836,39 @@ void Model::qwen4_mtp_kv(uint64_t embAddr, uint64_t hidAddr, uint32_t T, uint32_
 
 void Model::qwen4_mtp_draft_forward(uint32_t token, uint32_t mtpPos, bool useChainHidden,
                                     bool useShortlist, bool gpuArgmax) {
-  qwen4_expert_cache_tick();
+  // ENGINE_DRAFT_TIMES=1: where a draft's wall time goes, every 64 drafts.
+  static const bool draftTimes = std::getenv("ENGINE_DRAFT_TIMES") != nullptr;
+  struct DraftTimer {
+    bool on;
+    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now(), t1 = t0;
+    Model *m;
+    ~DraftTimer() {
+      if (!on) return;
+      static double tick = 0, all = 0, in = 0, moe = 0, head = 0;
+      static uint32_t n = 0;
+      const auto t2 = std::chrono::steady_clock::now();
+      tick += std::chrono::duration<double>(t1 - t0).count();
+      all += std::chrono::duration<double>(t2 - t0).count();
+      for (auto &[k, v] : m->last_timing()) {
+        if (k == "mtp.in") in += v;
+        else if (k == "mtp.moe") moe += v;
+        else if (k == "mtp.head") head += v;
+      }
+      if ((++n & 63u) == 0) {
+        std::fprintf(stderr, "drafts: %.2f ms each = cache tick %.2f + GPU (in %.2f, layer %.2f, head %.2f) + the rest %.2f\n",
+                     1e3 * all / 64, 1e3 * tick / 64, in / 64, moe / 64, head / 64,
+                     1e3 * (all - tick) / 64 - (in + moe + head) / 64);
+        tick = all = in = moe = head = 0;
+      }
+    }
+  } draftTimer{draftTimes, std::chrono::steady_clock::now(), std::chrono::steady_clock::now(), this};
+  // The cache is brought up to date once a round, before the verify step; a
+  // tick before every draft too cost 1.8 ms each for the same swaps
+  // (ENGINE_EXPERT_TICK_DRAFTS=1 puts it back).
+  static const bool tickDrafts = std::getenv("ENGINE_EXPERT_TICK_DRAFTS") != nullptr;
+  if (tickDrafts)
+    qwen4_expert_cache_tick();
+  draftTimer.t1 = std::chrono::steady_clock::now();
   if (!mtpEnabled_) throw sq::Error("mtp_draft called with MTP disabled");
   if (mtpPos >= opt_.capacity) throw sq::Error("mtp context capacity exhausted");
   const auto &c = ck_.config();
@@ -3734,7 +3766,8 @@ void Model::qwen4_verify_forward(const std::vector<uint32_t> &tokens,
   collect_timing();
 
   lastVerifyT_ = Tn;
-  outLogits.resize(Tn);
+  if (outLogits.size() < Tn) // grow only: the callers keep these 1 MB vectors from round to round
+    outLogits.resize(Tn);
   const float *src = reinterpret_cast<const float *>(static_cast<const char *>(io_.map) + ioLogitsOff_);
   for (uint32_t t = 0; t < Tn; ++t) {
     outLogits[t].resize(c.vocab);

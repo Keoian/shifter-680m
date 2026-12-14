@@ -319,7 +319,8 @@ int serve_stdio(Model &m) {
         }
 
         // Verify all tokens in one GPU submission.
-        std::vector<std::vector<float>> tlogits;
+        // Kept from round to round: a new 5 MB of pages for every round cost about 2 ms.
+        static std::vector<std::vector<float>> tlogits;
         const auto r1 = now();
         m.verify_forward(batch, tlogits);
         const auto r2 = now();

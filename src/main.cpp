@@ -580,7 +580,8 @@ int main(int argc, char **argv) try {
         ++rounds;
         continue;
       }
-      std::vector<std::vector<float>> tlogits;
+      // Kept from round to round: a new 5 MB of pages for every round cost about 2 ms.
+      static std::vector<std::vector<float>> tlogits;
       auto vt0 = std::chrono::steady_clock::now();
       m.verify_forward(batch, tlogits);
       verifySec += std::chrono::duration<double>(std::chrono::steady_clock::now() - vt0).count();
