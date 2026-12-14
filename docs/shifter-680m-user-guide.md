@@ -41,8 +41,8 @@ python3 -m venv .venv
 | **Qwen4 Vision (`--mmproj`)** | `mmproj-F16.gguf` | **+~889 MiB** | **Verified** (UI/OCR, charts, photos; prompts up to ~2K tokens) |
 | Qwen4-35B-A3B | EXL3 `4.17bpw` / `SHI4` | ~20.9–22.9 GiB | Tight on 32 GB systems; untested on 680M |
 | Qwen4-35B-A3B | EXL3 `2.17bpw_h3` / `2.65bpw_h4` | ~13.1 GiB (est.) | **Not loadable** — 2-bit trellis has no kernel (see below) |
-| Qwen3.6-35B-A3B | `SQ4` | ~21.8 GiB | Gated; untested on 680M |
-| Inkling-2-Mini | `SHI4` + DSpark | ~16.7 GiB | Untested on 680M |
+| Qwen3.6-35B-A3B | `SQ4` | ~21.8 GiB | RDNA3 only — SQ4 prefill GEMMs are WMMA |
+| Inkling-2-Mini | `SHI4` + DSpark | ~16.7 GiB | RDNA3 only — SHI4 prefill GEMMs are WMMA |
 
 **Format × GPU (important):** only **EXL3** (plus the `int8`/`bf16` dense paths) has RDNA2 kernels.
 The SHI4 / SQ4 / SQ6 GEMMs are WMMA-only — `gemm*`/`gemm_sq128` pipelines are created inside

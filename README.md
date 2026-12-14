@@ -71,6 +71,31 @@ comparison is "best daily-driver config each", not an equal-algorithm benchmark.
 ranges, memory envelopes and reproduction commands:
 [`docs/shifter-680m-performance.md`](docs/shifter-680m-performance.md).
 
+## Models
+
+**Verified running here (Radeon 680M, measured):**
+
+| Model | Checkpoint | Resident | Evidence |
+|---|---|---:|---|
+| **Qwen4-35B-A3B** | EXL3 `3.17bpw_h4_ng8` + `IQ4_NL` engram | ~16.6 GiB | text 4K–131K, MTP `K=4`, 3-rep `pp`/`tg` gates, `--check-decode` / `--check-verify` |
+| **Qwen4-35B-A3B + vision** | the above + `mmproj-F16.gguf` | +~889 MiB | UI/OCR, chart, photo; prompts up to ~2K tokens, 5/5 HTTP 200 |
+
+**Loadable, not yet verified on the 680M:**
+
+| Model | Checkpoint | Resident | Why it should work |
+|---|---|---:|---|
+| Qwen4-35B-A3B | EXL3 `4.17bpw_h5_ng8` | ~20.9 GiB | same 4-bit expert / 5-bit head kernels; measured on a 780M, untouched here; tight on 32 GB |
+
+**Not loadable on RDNA2:**
+
+- Qwen4 `SHI4` GGUF, Qwen3.6 `SQ4`, Inkling-2-Mini `SHI4`+DSpark — the SQ/SHI **prefill** GEMMs are
+  WMMA-only, so these are RDNA3 checkpoints.
+- EXL3 `2.17bpw_h3` / `2.65bpw_h4` — 2-bit trellis, no kernel (3/4/5 only).
+
+**Anything else** — Llama, MiniCPM, Gemma, … — has no loader at all: the graph code is per family
+(`qwen4.cpp`, the Qwen3.6 path in `model.cpp`, `inkling.cpp`). Porting an architecture is a code
+project (loader + quant path + kernels + numerics gates), not a download.
+
 ## Quick Start (Radeon 680M)
 
 Prerequisites: Linux with **Mesa RADV**, `g++` (C++20), `glslc` ≥ 1.4.x (Vulkan SDK), Python
