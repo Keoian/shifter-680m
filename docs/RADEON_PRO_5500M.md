@@ -19,15 +19,15 @@ started at 74 C GPU or cooler. Reading = prompt tokens / time to first token.
 |---|---:|---:|---:|---:|
 | reading, 1K | **404 tok/s** (388-421) | 248 | 146 (102-169) | 88 |
 | reading, 6K | **510** (510-520) | 286 | 210 (203-238) | 58 |
-| reading, 27K | **508** (492-510) | 279 | 213 (200-214) | not run |
-| reading, 61K | **478** (475-479) | 267 | 209 | not run |
+| reading, 27K | **508** (492-510) | 279 | 213 (200-214) | about 35 (not finished) |
+| reading, 61K | **478** (475-479) | 267 | 183 | not run |
 | writing, 1K | **34.6 tok/s** (31.1-34.8) | 25.8 | 29.0 (25.4-29.6) | 12.8 |
 | writing, 6K | **32.2** (31.8-32.9) | 22.4 | 24.2 (22.0-24.8) | 11.8 |
 | writing, 27K | **28.4** (27.7-28.8) | 19.9 | 24.0 (21.3-24.1) | not run |
-| writing, 61K | **27.4** (25.8-29.0) | 18.5 | 21.3 | not run |
+| writing, 61K | **27.4** (25.8-29.0) | 18.5 | 18.7 | not run |
 | time to first token, 1K / 6K | **2.7 s / 12.2 s** | 4.4 s / 22.0 s | 7.3 s / 29.1 s | 13.3 s / 115 s |
-| time to first token, 27K / 61K | **51 s / 128 s** | 93 s / 230 s | 121 s / 294 s | not run |
-| coding test (24 tasks) | 23 passed, **39.0 tok/s** per whole request | 23 passed, 32.6 | 23 passed, 29.9 | not run |
+| time to first token, 27K / 61K | **51 s / 128 s** | 93 s / 230 s | 121 s / 335 s | over 9 min / not run |
+| coding test (24 tasks) | 23 passed, **39.0 tok/s** per whole request | 23 passed, 32.6 | 23 passed at 29.9, then 21 passed at 27.7 | not run |
 | perplexity (24 chunks of 512) | 3.610 batched, 3.609 speculative path | the same | not measured on this text | 3.535 +/- 0.100 (CPU) |
 | RAM free while serving | 15.1-15.8 GB (14.2 after a long context) | 15.9-17.2 GB | 11.2-12.9 GB | 8.4-11.0 GB |
 | CPU while answering | 2-3% | 2-3% | 10-27% | 13-36% |
@@ -37,12 +37,13 @@ What the rows are, and are not:
 
 - Every engine got the same prompts (`--fixed`), 300 output tokens, temperature 0. "shifter
   now" is capacity 131,072, chunk 2048, the settings of section 4, three requests at each
-  size (median and range). PolyStrata: three requests at 1K, 6K and 27K (a fourth 27K
-  request and both 61K requests failed with `save rows: invalid argument`, so the 61K row
-  is the one request that succeeded earlier in the day with a different tag). llama.cpp:
-  two requests at 1K and 6K, left to choose its own offload, 16K context; it was not run on
-  longer prompts, where its Vulkan backend has hung this card's driver before (11.5K to
-  18.5K tokens, another project's notes) and a hang here needs a cold boot.
+  size (median and range). PolyStrata: three requests at 1K, 6K and 27K, one at 61K
+  (183 tok/s read, 18.7 write; an earlier request on other text gave 209 and 21.3; three
+  more 27K and 61K requests failed with `save rows: invalid argument`). Its coding test was
+  run twice, hours apart: 23 of 24 and 21 of 24. llama.cpp: two requests at 1K and 6K, left
+  to choose its own offload; on the 27K prompt (32K context) it had read 18,445 tokens in
+  533 s, 34.6 tok/s and falling, when the client's 9 minutes ran out, so it has no writing
+  figure there, and 61K was not attempted.
 - Two runs of the same shifter build on the same prompts differ by up to 2 tok/s in writing
   with the card's temperature.
 - The coding test gives the same 5,573 tokens as on the first port (the same task fails);
@@ -157,8 +158,8 @@ ones reach 115), not in dispatch overhead.
 
 Measured not to pay:
 
-- **Other settings.** Cache half-life 80 / 150 / 1,000 / 3,000 tokens against 300; 8, 24
-  and 64 swaps a step against 48; draft confidence thresholds stricter (0.55, 0.25, 0.40) and
+- **Other settings.** Cache half-life 80 / 150 / 1,000 / 3,000 tokens against 300; 8, 24,
+  64 and 96 swaps a step against 48; a profile prior of 100 tokens against 300; draft confidence thresholds stricter (0.55, 0.25, 0.40) and
   looser (0.30, 0.10, 0.15) than (0.40, 0.15, 0.25); draft depth 6 against 4; chunks of 512
   and 1,024 against 2,048; passes of 4, 8 and 16 chunks. The defaults are the best of each
   on the fixed prompts.
