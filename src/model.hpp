@@ -316,7 +316,7 @@ private:
   size_t qwen4_guests_drop(bool store, bool batch, int32_t arena);
   bool qwen4_guest_arena_free_one();
   void qwen4_guest_arenas_grow();
-  bool qwen4_shrink_prefill();
+  bool qwen4_shrink_prefill(uint64_t need);
   void qwen4_restore_prefill();
   bool qwen4_alloc_prefill_store(uint32_t slots);
   void qwen4_prefill_slot_geometry();

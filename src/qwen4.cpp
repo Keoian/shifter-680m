@@ -1081,8 +1081,8 @@ void Model::qwen4_place_experts() {
   }
   // From here on VRAM keeps `reserve` free: other buffers go to host memory,
   // and a KV commit that needs VRAM takes it back from the least used experts.
-  gpu_.set_local_reserve(reserve, [this](uint64_t) {
-    return qwen4_guest_arena_free_one() || qwen4_demote_experts() || qwen4_shrink_prefill();
+  gpu_.set_local_reserve(reserve, [this](uint64_t need) {
+    return qwen4_guest_arena_free_one() || qwen4_demote_experts() || qwen4_shrink_prefill(need);
   });
   if (opt_.verbose) {
     std::fprintf(stderr, "experts: %zu of %zu in VRAM (%.2f of %.2f GiB), the rest in host memory",
@@ -1209,7 +1209,7 @@ void Model::qwen4_guest_arenas_grow() {
 // The KV cache needs VRAM and no expert arena is left to give: first the
 // layer-major store and stage go (prefill falls back to chunk by chunk), then
 // the scratch is made again for half the chunk, down to 512 tokens.
-bool Model::qwen4_shrink_prefill() {
+bool Model::qwen4_shrink_prefill(uint64_t need) {
   if (!expertTblStage_.buffer)
     return false;
   auto halve = [&]() {
@@ -1227,6 +1227,10 @@ bool Model::qwen4_shrink_prefill() {
     halve();
     return true;
   }
+  // From here on only if the request does not fit even with the reserve: a
+  // 126K prompt reads at 400 tok/s layer by layer and 310 without.
+  if (need <= vramReserve_)
+    return false;
   if (prefillStore_.buffer || expertStage_.buffer) { // then the layer-major store and stage
     qwen4_guests_drop(true, false, -2);
     gpu_.free(prefillStore_);
@@ -3345,7 +3349,7 @@ void Model::qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<Im
   if (pos_ + ids.size() > opt_.capacity) throw sq::Error("context capacity exhausted");
   ensure_kv(pos_ + uint32_t(ids.size()));
   if (const char *fs = std::getenv("ENGINE_FORCE_SHRINK"); fs && pos_ == 0) // test hook: as if the KV cache had asked
-    for (int i = 0; i < std::atoi(fs); ++i) qwen4_shrink_prefill();
+    for (int i = 0; i < std::atoi(fs); ++i) qwen4_shrink_prefill(~0ull);
 
   const uint32_t nAll = uint32_t(ids.size());
   const bool hasImages = images && !images->empty();
