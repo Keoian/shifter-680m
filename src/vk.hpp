@@ -3,6 +3,7 @@
 // there are no descriptor sets), pipelines compiled from SPIR-V files.
 #pragma once
 
+#include <array>
 #include <vulkan/vulkan.h>
 
 #include <cstddef>
@@ -114,6 +115,7 @@ public:
   void begin_aux();  // start auxiliary cmdbuf (submitted without CPU wait via submit_aux)
   void submit_aux(); // end & submit auxiliary cmdbuf without waiting; pair with begin_cont()
   void begin_cont(); // resume recording in main cmdbuf after submit_aux() (keeps timestamps)
+  void submit_continue(); // submit what is recorded, keep recording (see vk.cpp)
   void dispatch(const Pipeline &p, const void *push, uint32_t gx, uint32_t gy = 1,
                 uint32_t gz = 1);
   void dispatch_indirect(const Pipeline &p, const void *push, const Buffer &buf, std::size_t off);
@@ -177,6 +179,8 @@ private:
   uint32_t family_ = 0;
   VkCommandPool pool_ = VK_NULL_HANDLE;
   VkCommandBuffer cmdMain_ = VK_NULL_HANDLE;
+  std::array<VkCommandBuffer, 24> cmdRing_{};
+  size_t ringNext_ = 0;
   VkCommandBuffer cmdAux_ = VK_NULL_HANDLE;
   VkCommandBuffer cmd_ = VK_NULL_HANDLE;
   VkFence fence_ = VK_NULL_HANDLE;

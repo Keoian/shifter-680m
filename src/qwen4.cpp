@@ -3748,6 +3748,14 @@ void Model::qwen4_verify_forward(const std::vector<uint32_t> &tokens,
     normDone = (nextNormW != 0);
     if (c.fullAttention[i]) ++attnIdx;
     else ++gdnIdx;
+    // Every few layers go to the GPU while the next ones are recorded
+    // (ENGINE_VERIFY_SEGMENT layers a submission, 0 = one submission as before).
+    static const uint32_t seg = [] {
+      const char *e = std::getenv("ENGINE_VERIFY_SEGMENT");
+      return (e && e[0]) ? uint32_t(std::atoi(e)) : 2u;
+    }();
+    if (seg && i > 0 && i + 1 < c.layers && (i % seg) == 0)
+      gpu_.submit_continue();
     if (overlapPle && i == 0) {
       gpu_.submit_aux();
       pleTable_->gather(tokens.data(), Tn, pleTokenRing_, pleHost);

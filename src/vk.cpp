@@ -271,6 +271,8 @@ Gpu::Gpu(bool verbose) {
   cmdMain_ = cbs[0];
   cmdAux_ = cbs[1];
   cmd_ = cmdMain_;
+  cai.commandBufferCount = uint32_t(cmdRing_.size()); // for submit_continue()
+  check(vkAllocateCommandBuffers(device_, &cai, cmdRing_.data()), "vkAllocateCommandBuffers(ring)");
   VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
   check(vkCreateFence(device_, &fci, nullptr, &fence_), "vkCreateFence");
 
@@ -700,6 +702,30 @@ void Gpu::submit_aux() {
   check(vkQueueSubmit(queue_, 1, &si, VK_NULL_HANDLE), "vkQueueSubmit(aux)");
 }
 
+// Hand what is recorded so far to the GPU without waiting and keep recording
+// in another command buffer: the GPU works while the CPU records the rest
+// (recording 1,100 dispatches of a verify step takes about 5 ms). The final
+// submit() / submit_wait() covers everything, since a queue runs its
+// submissions in order. At most cmdRing_.size() times between two waits;
+// after that it does nothing and recording simply goes on.
+void Gpu::submit_continue() {
+  if (!recording_)
+    throw Error("submit_continue() while not recording");
+  if (ringNext_ >= cmdRing_.size())
+    return;
+  check(vkEndCommandBuffer(cmd_), "vkEndCommandBuffer");
+  VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+  si.commandBufferCount = 1;
+  si.pCommandBuffers = &cmd_;
+  check(vkQueueSubmit(queue_, 1, &si, VK_NULL_HANDLE), "vkQueueSubmit(continue)");
+  cmd_ = cmdRing_[ringNext_++];
+  check(vkResetCommandBuffer(cmd_, 0), "vkResetCommandBuffer");
+  VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+  bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  check(vkBeginCommandBuffer(cmd_, &bi), "vkBeginCommandBuffer");
+  barrier();
+}
+
 void Gpu::begin_cont() {
   if (recording_)
     throw Error("begin_cont() while recording");
@@ -746,6 +772,7 @@ void Gpu::wait() {
   }
   check(r, "vkWaitForFences");
   check(vkResetFences(device_, 1, &fence_), "vkResetFences");
+  ringNext_ = 0; // every earlier submission of this queue is done too
 }
 
 void Gpu::submit_wait() {
