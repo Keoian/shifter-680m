@@ -131,6 +131,7 @@ tracking: `all` after a header change), shaders with `sh src/shaders/build.sh bu
 | One cache tick a round (it ran before every draft too, 1.8 ms each for the same swaps); the verify step's logits buffers kept between rounds (5 MB of new pages each round) | 6K prompt, code: 46.4 -> 51.2 tok/s |
 | Verify step submitted in segments: two layers at a time go to the GPU while the CPU records the next (recording 1,100 dispatches took 2.5 ms with the GPU idle) | +3% (ABBA) |
 | Expert swaps on the copy queue, beside sampling, the commit and the drafts (they took 4-10 ms of every round with the GPU idle) | 6K 52.7 -> 55.0 tok/s, 27K 41.6 -> 43.8 (code) |
+| Every draft's expert picks count in the cache (each draft overwrote the one before, so the draft head's experts earned a third of their heat) | server, same text: drafts 9.4 -> 7.4 ms a round, answers +1.5% (after the table in section 1) |
 | The fence is polled, not slept on, while writing: a thread that sleeps through each verify step wakes on a core that has dropped its clock, and sampling, drafts and commit ran 2-3 times slower | server +6% for one busy core while tokens are generated |
 
 ### Context
@@ -169,8 +170,10 @@ percentage point of misses (a missed unit is 1.15 MiB over PCIe), the swaps that
 misses down no time of their own any more, and the dense weights about 31 ms, of which roughly half is the memory
 traffic itself; the rest is in the small kernels (the low-rank mixes, the 2,048-row outputs
 and the router read their weights at 25-75 GB/s where the large ones reach 115), not in
-dispatch overhead. A draft is 1.07 ms of GPU work in 2.9 ms: 0.6 ms of CPU and 1.2 ms
-between submit and the result that the timestamps do not account for.
+dispatch overhead. A draft is 1.1 ms of GPU work in 1.9
+ms; the rest is 0.3 ms of CPU, 0.2 ms for the submission itself (the same empty, and the
+same in a process with no memory allocated) and the experts it misses. In the verify step
+the GPU works 58.0 of 59.8 ms.
 
 ### How far from the limits
 
