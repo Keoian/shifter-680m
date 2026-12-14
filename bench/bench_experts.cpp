@@ -132,6 +132,7 @@ int main(int argc, char **argv) {
     const auto *v = static_cast<const uint64_t *>(ck.map);
     return double(v[2] - v[0]) / double(v[3] - v[1]) * 100.0;
   };
+  if (std::getenv("BENCH_CHECK_ONLY")) return 0;
   for (uint32_t tok = 1; tok <= 5; ++tok) {
     n = 0;
     fill(cnt, E * 4, [&] { return tok; });

@@ -15,6 +15,11 @@ rem Prefill chunk: 2048 reads fastest; the engine halves it by itself when the K
 if "%SHIFTER_CHUNK%"=="" set "SHIFTER_CHUNK=2048"
 if "%SHIFTER_PORT%"=="" set "SHIFTER_PORT=8081"
 set "ENGINE_GPU_DEVICE=Radeon"
+rem CPU threads that compute experts which are not in VRAM, instead of the card fetching them over
+rem the bus: 8-10% faster writing, same text, four busy threads while it writes. 0 turns it off.
+if "%ENGINE_CPU_EXPERTS%"=="" set "ENGINE_CPU_EXPERTS=4"
+rem At most this many experts a layer; the rest still crosses the bus (best with 4 threads: 3).
+if "%ENGINE_CPU_MAX%"=="" set "ENGINE_CPU_MAX=3"
 if exist api-key.txt set /p SHIFTER_API_KEY=<api-key.txt
 set "SHIFTER_HOST=127.0.0.1"
 if not "%SHIFTER_API_KEY%"=="" set "SHIFTER_HOST=0.0.0.0"

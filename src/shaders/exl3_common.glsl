@@ -96,6 +96,20 @@ void had128_wave(inout vec4 v, uint lane) {
   v *= 0.08838834764831845; // 1 / sqrt(128)
 }
 
+// An integer sum times q1 and MUL1_K_INV, for column `col` of a block of 128.
+// AMD's compiler (23.9.3) is free to group the three factors, and in exl3_gemv_b
+// it takes (x * q1) * K for the last value of a tile row, columns 120 to 127, and
+// x * (K * q1) for all others. Written out here (precise), so that the kernels
+// that take exl3_gemv_b's place give its result to the bit: bench_experts must
+// show differences of exactly 0 (all 16 places were tried; only this one does).
+float exl3_scale(int x, float q1, uint col) {
+  precise float kq = MUL1_K_INV * q1;
+  precise float xq = float(x) * q1;
+  precise float a = xq * MUL1_K_INV;
+  precise float b = float(x) * kq;
+  return col >= 120u ? a : b;
+}
+
 // had128_wave and the output scale, every step in a fixed order (precise): for
 // results that two shaders must agree on to the bit, the card's expert kernel
 // and the finish of the CPU's experts.

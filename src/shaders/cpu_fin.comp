@@ -21,9 +21,7 @@ void main() {
   uint64_t rec = p.a_rec + uint64_t(slot) * uint64_t(p.aStrideB);
   float q1 = F32(rec).v[0], sumTot = F32(rec).v[2];
   ivec4 a = I4(p.sums + uint64_t(r * p.rowWords + sg * p.phaseWords + nb) * 4u).v[lane];
-  precise float scale = MUL1_K_INV * q1;
-  precise vec4 f = vec4(a) * scale;
-  [[unroll]] for (uint i = 0u; i < 4u; ++i) s_red[sg][base4 + i] = floatBitsToUint(f[i]);
+  [[unroll]] for (uint i = 0u; i < 4u; ++i) s_red[sg][base4 + i] = floatBitsToUint(exl3_scale(a[i], q1, base4 + i));
   barrier();
   if (sg == 0u) {
     uvec2 svp = V2U(p.svh + uint64_t(expert * p.N + nb) * 2u).v[lane];

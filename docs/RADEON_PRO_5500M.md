@@ -5,9 +5,9 @@ AMD driver 23.9.3, hybrid mode with the Intel iGPU driving the display), i9-9980
 Model: Qwen4-35B-A3B, `turboderp/Qwen4-35B-A3B-exl3` revision `3.17bpw_h4_ng8`.
 Branch `radeon-pro-5500m`, local commits only. State of 2026-12-13, late evening.
 
-**Status.** The settings are swept, every kernel on the profile has been looked at, and what
-is left (section 6) is either measured not to pay or is a redesign rather than tuning. The
-server on port 8081 runs this build.
+**Status.** The server on port 8081 runs this build, with four CPU threads computing experts
+that are not in VRAM. Earlier versions of this report said more than once that nothing was left to tune;
+each time something was. Section 6 lists what was tried and did not pay.
 
 ## 1. Numbers
 
@@ -21,17 +21,17 @@ started at 74 C GPU or cooler. Reading = prompt tokens / time to first token.
 | reading, 6K | **605** (594-614) | 286 | 210 (203-238) | 58 |
 | reading, 27K | **575** (562-575) | 279 | 213 (200-214) | 27.6 |
 | reading, 61K | **530** (519-536) | 267 | 213 (183-219) | 17.2 |
-| writing, 1K | **37.3 tok/s** (32.9-41.0) | 25.8 | 29.0 (25.4-29.6) | 12.8 |
-| writing, 6K | **36.7** (35.2-37.5) | 22.4 | 24.2 (22.0-24.8) | 11.8 |
-| writing, 27K | **30.5** (29.7-32.7) | 19.9 | 24.0 (21.3-24.1) | 11.2 |
-| writing, 61K | **28.6** (27.4-29.1) | 18.5 | 19.5 (18.7-19.6) | 9.0 |
+| writing, 1K | **44.2 tok/s** (37.1-51.2) | 25.8 | 29.0 (25.4-29.6) | 12.8 |
+| writing, 6K | **45.4** (44.3-46.6) | 22.4 | 24.2 (22.0-24.8) | 11.8 |
+| writing, 27K | **39.8** (39.0-40.5) | 19.9 | 24.0 (21.3-24.1) | 11.2 |
+| writing, 61K | **33.3** (31.7-34.9) | 18.5 | 19.5 (18.7-19.6) | 9.0 |
 | time to first token, 1K / 6K | **1.9 s / 10.5 s** | 4.4 s / 22.0 s | 7.3 s / 29.1 s | 13.3 s / 115 s |
 | time to first token, 27K / 61K | **45 s / 116 s** | 93 s / 230 s | 121 s / 282 s | 938 s / 3,559 s |
 | six-turn coding chat, first-token times summed | **10.5 s** (4.5 + 0.85 to 1.8 a turn) | not run | 33.7 s (18.8 + 1.5 to 6.1) | not run |
 | coding test (24 tasks) | 22 passed, **44.0 tok/s** per whole request (see below) | 23 passed, 32.6 | 23 passed at 29.9, then 21 passed at 27.7 | not run |
 | perplexity (24 chunks of 512) | 3.610 batched, 3.609 speculative path | the same | not measured on this text | 3.535 +/- 0.100 (CPU) |
 | RAM free while serving | 15.1-15.8 GB (14.2 after a long context) | 15.9-17.2 GB | 11.2-12.9 GB | 8.4-11.0 GB |
-| CPU while answering | 3-9% (one busy core while writing) | 2-3% | 10-27% | 13-36% |
+| CPU while answering | 4-22% of 16 threads (five busy while writing: four of them compute experts) | 2-3% | 10-27% | 13-36% |
 | largest context | **131,072** | 81,920 | 262,144 | 16K as configured |
 
 What the rows are, and are not:
@@ -42,6 +42,11 @@ What the rows are, and are not:
   requests failed with `save rows: invalid argument`. Its coding test was run twice, hours
   apart: 23 of 24 and 21 of 24. llama.cpp: two requests at 1K and 6K with a 16K context,
   one at 27K (32K context) and one at 61K (70K context), left to choose its own offload.
+- The writing rows are newer than the others: two prompts a size, each run twice, in the order
+  off, on, on, off, against the same build without CPU experts: 40.3 / 41.9 / 36.1 / 30.3 tok/s.
+  So the CPU's part is worth 8-10% at every size. Before that day's work on the experts the
+  table said 37.3 / 36.7 / 30.5 / 28.6, over three prompts a size, so that comparison is rough.
+  Reading did not change.
 - Two runs of the same shifter build on the same prompts differ by up to 2 tok/s in writing
   (the card's temperature, and what else the CPU is doing).
 - Coding test: 23 of 24 with the same 5,573 tokens on every build up to the one that feeds
@@ -132,6 +137,10 @@ tracking: `all` after a header change), shaders with `sh src/shaders/build.sh bu
 | Verify step submitted in segments: two layers at a time go to the GPU while the CPU records the next (recording 1,100 dispatches took 2.5 ms with the GPU idle) | +3% (ABBA) |
 | Expert swaps on the copy queue, beside sampling, the commit and the drafts (they took 4-10 ms of every round with the GPU idle) | 6K 52.7 -> 55.0 tok/s, 27K 41.6 -> 43.8 (code) |
 | Every draft's expert picks count in the cache (each draft overwrote the one before, so the draft head's experts earned a third of their heat) | server, same text: drafts 9.4 -> 7.4 ms a round, answers +1.5% (after the table in section 1) |
+| The 3-bit decode in four instructions a weight (a packed 16-bit multiply into a 24-bit multiply-add, no 32-bit multiply), each lane loading both words its codes lie in, the next tile row loaded a step ahead | gate and up about -12%, down -9%, output head -9%, the experts of a reading step -2.5%; same tokens |
+| An expert picked by several tokens is read and decoded once for all of them, not once for every two | gate and up -12%, down -6% |
+| A step's experts grouped with prefix sums instead of a loop over all 256 in one lane | router stage 1.9 -> 0.8 ms a round |
+| **Experts that are not in VRAM computed by the CPU** (`ENGINE_CPU_EXPERTS=4`, at most `ENGINE_CPU_MAX=3` a layer, the ones the fewest tokens picked; the rest crosses the bus). The CPU makes only the integer sums, the card everything that rounds, so the output is the card's to the bit (`ENGINE_CPU_CHECK=1`: 0 of 31.9 million values differ) | +8-10% at every context size, for four busy threads while it writes |
 | The fence is polled, not slept on, while writing: a thread that sleeps through each verify step wakes on a core that has dropped its clock, and sampling, drafts and commit ran 2-3 times slower | server +6% for one busy core while tokens are generated |
 
 ### Context
@@ -183,8 +192,8 @@ Measured on this machine, so that "hardware limit" means something:
   all of them at once (`bench/bench_bus.cpp`, separate data that changes every time; with
   shared data two queues seem to reach 13.7, which is a cache). There is no second lane.
 - **Power.** The driver's power reading is about 8 idle and about 50 both while reading and
-  while writing (taken as watts; the card is rated at 50 W). Writing does not run at
-  lowered clocks: both modes are at the card's budget. The driver reports no clock speeds.
+  while writing (taken as watts; the card is rated at 50 W). Both modes are at the card's budget. The driver reports no clock speeds; shaders can read them
+  (`ENGINE_SHADER_CLOCK=1`), and under dense work the clock does fall, see the experts below.
 - **Follow-up turns in a chat** (`ENGINE_BUS_LOG=1`): the experts they use that are not in
   VRAM need at least this long on the bus, against what the pass takes:
 
@@ -213,15 +222,36 @@ Measured on this machine, so that "hardware limit" means something:
   | router | 40 MiB | 1.6 ms | 26 GB/s |
 
   If every one of them read as fast as the largest, the round would be about 7 ms (10%)
-  shorter: that is all there is in these kernels, and the rewrites of section 6 got none
-  of it. The experts take 19 ms, about what their VRAM reads and bus misses need.
+  shorter. Three rewrites (section 6) got none of it; a fourth, which only issues the loads
+  that depend on nothing before the main loop, got 1.5 ms.
+- **The experts** were said here to take "about what their VRAM reads and bus misses need".
+  That was wrong on both counts. In VRAM they are bound by instructions, at a clock the 50 W
+  set: `bench/bench_experts.cpp` reads the card's own clock counters (1,270-1,340 MHz with few
+  experts in flight, 1,050-1,100 with many, of 1,444), and the kernel's instruction count
+  accounts for all of the time. And the misses cost 5.8 ms of a 63 ms round, measured by
+  running the missing experts in a step of their own (14.0 ms for the others alone, 19.9 ms
+  together): a bus read also holds up the VRAM reads beside it.
 - **Long prompts** keep the GPU busy all the time (9.2 of 9.5 s at 6K) with the bus copies
   beside it; the GEMMs reach 65-70% of what the ALUs could do with their instruction mix.
 
 ## 6. What was looked at and left
 
+Ruled out here by mistake: **expert misses on the CPU**. This section used to say a missed
+expert would take a thread 10 ms, from how long the loader needs to requantise weights. An
+AVX2 kernel written for it takes 0.41 ms, 25 times less, and four threads beat the bus. An
+estimate from other code is not a measurement.
+
 Measured not to pay:
 
+- **The order of a step's experts.** The missing ones first (so that the bus works from the
+  start): gate and up 12.4 -> 14.2 ms a round. Last: 14.5. In order, spread among the others,
+  is best. (`ENGINE_HOST_FIRST=1`)
+- **Column sums of every expert**, which save an instruction a weight: 10% faster on experts in
+  VRAM, but the 63 MiB of table push out 55 of them, and the misses cost as much.
+  (`ENGINE_COLSUM=1`)
+- **Waiting for the CPU between submissions** (a timeline semaphore for each wait) instead of
+  inside one: 60 us a submission, 4.9 ms for the 80 of a step, nearly what the CPU saves. The
+  card's command processor waits for an event instead, 5.5 us a hand-over.
 - **The small kernels of the writing path** (the low-rank mixes, the 2,048-row outputs and
   the dense INT8 mat-vec they share). Three restructurings, each giving the same tokens:
   the LDS-tiled mat-vec for the mix's down projection (2.49 -> 3.68 ms a round, and not the
@@ -307,13 +337,27 @@ Ruled out by arithmetic:
   after the fact: about 1.2 ms saved per chained draft against 0.75 ms of drafts that would
   not have run, under 2% of a round.
 
-- **Expert misses on the CPU** instead of over PCIe (what PolyStrata does with GGUF
-  weights). The loader decodes about 1.7e9 trellis weights in 11 s on 16 threads, some 10 ms
-  of one thread per expert unit; a round's 250 misses would take over 300 ms on 8 threads
-  against 42 ms over the bus.
 - Vision is untested (`--mmproj none`).
 
 ## 7. Things to know
+
+- **Rounding that three shaders must share.** The expert kernel of section 4, the finish of the
+  CPU's experts and the portable `exl3_gemv_b` give the same bits. AMD's compiler groups float
+  factors as it likes: in `exl3_gemv_b` it scales columns 120-127 of every 128 as (x q1) K and
+  the others as x (K q1). `exl3_scale` writes that out. For some hours a build used one order
+  for all columns: perplexity was the same (-0.0003 +/- 0.0030 nats a token), but one coding
+  task (`queens`, sampled) passed 34 of 80 instead of 46 (p = 0.06, or 0.16 without the seeds
+  that raised the question). Nobody will know whether that was chance; the old bits are back,
+  and with them the old answers, one for one. `bench_experts` has to print differences of
+  exactly 0 after a change to these shaders or a new driver.
+- **The card waits for the CPU inside a step** while `ENGINE_CPU_EXPERTS` is on, without a
+  limit. Ctrl+C, the window's X, log-off and shutdown let the step in progress end first (the
+  first two tested in the middle of writing). The engine was also killed once with `taskkill /F`
+  while the card was certain to be waiting: the process was gone after 1.3 s, no driver reset,
+  no hang report, the card worked at once. Putting the machine to sleep in the middle of an
+  answer was not tried.
+- `C:\git\ai\PolyStrata-data\models\qwen4-35b-a3b-UD-Q3_K_XL` is needed here too: the n-gram
+  table is read from its second file.
 
 - **Never create a buffer or sparse buffer above 2 GiB on this driver.** It is created
   without an error and the first write hangs the card until a cold boot. The engine refuses.

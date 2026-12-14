@@ -107,11 +107,14 @@ def main():
     ap.add_argument("--out", default="")
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--first-seed", type=int, default=1)
+    ap.add_argument("--only", default="", help="comma-separated task names (default: all)")
     ap.add_argument("--samples", type=int, default=1, help="answers a task, with seeds 1, 2, ... (needs --temperature)")
     args = ap.parse_args()
+    only = [t for t in args.only.split(",") if t]
+    tasks = [t for t in TASKS if not only or t[0] in only]
     passed, toks, secs, rows = 0, 0, 0.0, []
     for sample in range(args.samples):
-      for name, task, tests in TASKS:
+      for name, task, tests in tasks:
           prompt = task + "\n\nAnswer with one Python code block containing the complete solution and nothing else to run."
           text, usage, dt = ask(args.url, args.key, prompt, args.max_tokens, args.thinking, args.temperature,
                               sample + args.first_seed if args.temperature > 0 else None)
@@ -123,10 +126,10 @@ def main():
           rows.append({"task": name, "pass": bool(ok), "why": why, "tokens": usage.get("completion_tokens", 0), "seconds": dt})
           print("%-14s %s  %4d tok %6.1f s  %s" % (name, "pass" if ok else "FAIL", usage.get("completion_tokens", 0), dt, "" if ok else why), flush=True)
     print("%s: %d of %d passed, %d tokens in %.0f s (%.1f tok/s over whole requests)"
-          % (args.label or "result", passed, len(TASKS) * args.samples, toks, secs, toks / secs if secs else 0))
+          % (args.label or "result", passed, len(tasks) * args.samples, toks, secs, toks / secs if secs else 0))
     if args.out:
         with open(args.out, "a", encoding="utf-8") as f:
-            f.write(json.dumps({"label": args.label, "passed": passed, "of": len(TASKS) * args.samples, "tokens": toks, "seconds": secs, "tasks": rows}) + "\n")
+            f.write(json.dumps({"label": args.label, "passed": passed, "of": len(tasks) * args.samples, "tokens": toks, "seconds": secs, "tasks": rows}) + "\n")
 
 
 if __name__ == "__main__":

@@ -63,22 +63,14 @@
       acc[t][ni] += subgroupShuffleXor(acc[t][ni], 1u);
       acc[t][ni] += subgroupShuffleXor(acc[t][ni], 2u);
     }
-  float scale[TN];
-  [[unroll]] for (uint t = 0u; t < TN; ++t) {
-    precise float k = UNSIGNED_ != 0u ? 0.0 : MUL1_K_INV * F32(aBase + uint64_t(t * p.aStrideB)).v[0];
-    scale[t] = k;
-  }
+  float q1s[TN];
+  [[unroll]] for (uint t = 0u; t < TN; ++t) q1s[t] = UNSIGNED_ != 0u ? 0.0 : F32(aBase + uint64_t(t * p.aStrideB)).v[0];
   if (m == 0u) {
     [[unroll]] for (uint t = 0u; t < TN; ++t)
       [[unroll]] for (uint ni = 0u; ni < TILES_W; ++ni) {
         uvec2 r = acc[t][ni];
-        // Scaled here, a wave at a time. precise: cpu_fin.comp does the same for
-        // sums made by the CPU, and without it the compiler orders the three
-        // factors as it likes, even differently for two values of one shader.
-        if (UNSIGNED_ == 0u) {
-          precise vec2 f = vec2(ivec2(r)) * scale[t];
-          r = floatBitsToUint(f);
-        }
+        if (UNSIGNED_ == 0u) // scaled here, a wave at a time, as exl3_gemv_b and cpu_fin do
+          r = floatBitsToUint(vec2(exl3_scale(int(r.x), q1s[t], ni * 16u), exl3_scale(int(r.y), q1s[t], ni * 16u + 8u)));
         s_red[t][sg][ni * 16u + col0] = r.x;
         s_red[t][sg][ni * 16u + col0 + 8u] = r.y;
       }
