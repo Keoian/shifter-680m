@@ -17,7 +17,20 @@ across the whole upstream repository, which is why the open port PR is **#29**, 
 | Repo | `busterwood/shifter-780m` |
 | Branches | `master` only |
 | `master` tip | **`27a9eda`** — upstream commit the fork is based on |
-| Local remote configured? | **no** — add it if you want to compare directly: `git remote add upstream https://github.com/busterwood/shifter-780m.git && git fetch upstream` |
+| Local remote configured? | **yes** — `upstream` (fetch only; push URL is `no_push`) |
+| Fetch refspecs | `+refs/heads/*:refs/remotes/upstream/*` and `+refs/pull/*/head:refs/remotes/upstream/pr/*` |
+
+Set up with:
+
+```bash
+git remote add upstream https://github.com/busterwood/shifter-780m.git
+git config --add remote.upstream.fetch '+refs/pull/*/head:refs/remotes/upstream/pr/*'
+git remote set-url --push upstream no_push    # structurally cannot push upstream
+git fetch upstream --prune
+```
+
+`upstream/pr/N` is then a plain local ref for any PR, which is what the watch and test
+scripts below use.
 
 ### Upstream PRs from this fork
 
@@ -28,13 +41,30 @@ across the whole upstream repository, which is why the open port PR is **#29**, 
 
 ### Upstream PRs that touch the same files (conflict watch)
 
-These are other contributors' open PRs, not ours — they matter because a rebase or a merge of
-#29 will collide with them:
+Measured 2026-12-14 against `origin/680m-upstream-pr`: of the 12 open upstream PRs from other
+contributors, **5 touch a file this fork also edits**. Only two actually conflict when merged
+on top of the port — the rest merge cleanly despite overlapping files.
 
-| PR | State | Files | Overlap with #29 |
-|---|---|---|---|
-| [#25](https://github.com/busterwood/shifter-780m/pull/25) `fix/vit-submit-split` | OPEN | `src/vision.cpp`, `src/vision.hpp`, `SERVING.md` (+26/−0) | **`src/vision.cpp`** — same file as `95f62bc` ("bound ViT submissions"). Likely textual conflict; both are about keeping the ViT encoder under the `amdgpu` timeout. |
-| [#10](https://github.com/busterwood/shifter-780m/pull/10) `fix-sparse-gtt-fallback` | OPEN | `src/vk.cpp`, `src/vk.hpp` | **`src/vk.cpp` / `vk.hpp`** — same files as `71fd0a1` (capability gating, `ENGINE_NO_WMMA`). Different lines, but the same small file. |
+| PR | Author | Files | Overlap with our surface | Merge with `680m-upstream-pr` |
+|---|---|---:|---|---|
+| [#19](https://github.com/busterwood/shifter-780m/pull/19) `perf-kv-q8` | MikManenti | 14 | `src/model.cpp`, `src/qwen4.cpp`, `src/spec.cpp` | ❌ **conflicts in `src/qwen4.cpp`** |
+| [#25](https://github.com/busterwood/shifter-780m/pull/25) `fix/vit-submit-split` | luispabon | 3 | `src/vision.cpp` | ❌ **conflicts in `src/vision.cpp`** |
+| [#10](https://github.com/busterwood/shifter-780m/pull/10) `fix-sparse-gtt-fallback` | MikManenti | 2 | `src/vk.cpp`, `src/vk.hpp` | ✅ clean |
+| [#13](https://github.com/busterwood/shifter-780m/pull/13) `perf-dense-sq-decode` | MikManenti | 5 | `src/qwen4.cpp` | ✅ clean |
+| [#26](https://github.com/busterwood/shifter-780m/pull/26) `mtp-vocab-file` | MikManenti | 7 | `src/model.cpp`, `src/qwen4.cpp` | ✅ clean |
+
+The other seven open PRs (#12, #17, #20, #22, #23, #27, #28, #30) touch no file of ours.
+
+Why the two hard ones matter:
+
+- **#25** is the same problem as our `95f62bc` from a different angle — both try to keep the
+  ViT encoder inside the `amdgpu` 2 s submission timeout. If it lands first, `95f62bc` needs a
+  one-file rebase; the two fixes are complementary, not duplicates.
+- **#19** (opt-in Q8 KV cache) edits `qwen4.cpp` in the same verify/prefill region our port
+  touches. Expect a real rebase if either side moves.
+
+Regenerate this table with `scripts/upstream-watch.sh`; it also reports `mergeable` and any
+existing `exp/pr-N` checkout.
 
 ---
 
@@ -58,7 +88,7 @@ Default branch: **`master`**.
 ## 3. Local branches
 
 The fork history is **linear — no merge commits.** Every branch is a pointer on one chain, and
-all seven branches are contained in `master` (none is a divergent line):
+all seven non-`exp/*` branches are contained in `master` (none is a divergent line):
 
 ```
 27a9eda  ← upstream master (busterwood/shifter-780m)
@@ -113,15 +143,49 @@ development.
    auto-push, no force-push, and no tag pushes.
 5. **Do not delete `680m-support`** while #11 is referenced from #29's description and
    `CHANGELOG`-style notes.
+6. **`exp/*` never leaves this machine.** Those branches are other people's work checked out
+   for review; never push them, never open a PR from them, and never merge them into
+   `master`/`dev` without a fresh explicit instruction.
 
 ---
 
-## 5. Refresh this document
+## 6. Experimental PR testing (`exp/*`)
+
+Other contributors' open upstream PRs are checked out locally as **`exp/pr-<number>`** so they
+can be reviewed, built and A/B-tested without touching `master`, `dev` or
+`680m-upstream-pr`.
+
+| | |
+|---|---|
+| Namespace | `exp/pr-<N>` = upstream PR #N head. Local only, **never pushed**, safe to reset or delete. |
+| Current | 13 branches: `exp/pr-{10,12,13,17,19,20,22,23,25,26,27,28,30}` |
+| Create/refresh | `scripts/upstream-pr-test.sh N` |
+| Integration check | `scripts/upstream-pr-test.sh N --with-680m` — tries `exp/pr-N` + our port; reports conflicts and aborts the merge so the tree stays usable |
+| Compile only (no tests) | `scripts/upstream-pr-test.sh N --build` |
+| Watch | `scripts/upstream-watch.sh` — open PRs, files, overlap with our surface, mergeability, whether an `exp/` branch exists |
+
+Findings live in the tables above (§1 conflict watch) and in review notes; **nothing under
+`exp/*` is ever pushed or turned into a PR from this fork**.
+
+```bash
+# review loop
+scripts/upstream-watch.sh                       # what is open and what overlaps
+scripts/upstream-pr-test.sh 25                  # check out exp/pr-25
+git diff upstream/master...exp/pr-25            # read the patch
+scripts/upstream-pr-test.sh 25 --with-680m      # does it still work next to our port?
+git checkout master                             # done
+```
+
+---
+
+## 7. Refresh this document
 
 ```bash
 cd shifter-680m
 git fetch --all --prune
+scripts/upstream-watch.sh                        # §1 conflict watch (live)
 git branch -vv                                   # local tips + tracking + ahead/behind
+git branch --list 'exp/*'                        # §6 experimental checkouts
 git log --oneline --graph 27a9eda..master        # ancestry (should stay linear)
 git ls-remote --heads origin                     # fork branches on GitHub
 git ls-remote --heads https://github.com/busterwood/shifter-780m.git   # upstream branches
