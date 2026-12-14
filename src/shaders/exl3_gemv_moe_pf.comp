@@ -3,7 +3,14 @@
 // exl3_gemv_b's dynamic path without the residual pass, with every weight read
 // and decoded once for all the tokens that picked the expert. exl3_gemv_b goes
 // over an expert once for every two tokens, and tests the count in every tile.
-// The sums are the same integers, the results the same floats.
+//
+// UNSIGNED_ = 1 saves the XOR that makes the four bytes of a weight signed: the
+// activations are offset by 128 instead, and the products are unsigned. With
+// s = S - 512 the weight, S its unsigned byte sum, and a the activation:
+//   sum a s = sum (a + 128) S - 128 sum s - 512 sum a - 65536 K
+// where sum s over a column is a constant of the expert (sumCentre + colSum, an
+// int16, made by exl3_colsum.comp at load) and sum a comes from the activation
+// record.
 // Grid: (N / 128, active experts, 1); 4 waves, each a quarter of K.
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_GOOGLE_include_directive : require
@@ -14,15 +21,28 @@ layout(constant_id = 0) const uint BITS = 3;   // 3 or 4
 layout(constant_id = 1) const uint MAX_N = 5;  // most tokens in one pass, 2..5 (more tokens, more registers)
 
 
+layout(constant_id = 2) const uint UNSIGNED_ = 1;
+
 layout(push_constant, scalar) uniform P {
-  uint64_t trellis, a_rec, svh, out_, actExp, cntBuf, offBuf;
-  uint K, N, expertStrideBytes, aStrideB, outStride, outColOff, T;
+  uint64_t trellis, a_rec, svh, out_, actExp, cntBuf, offBuf, colSum;
+  uint K, N, expertStrideBytes, aStrideB, outStride, outColOff;
+  int sumCentre;
 } p;
 
 const uint TILES_W = 8u;
 const uint TILE_U32 = 8u * BITS;
 
-shared float s_red[MAX_N][4][128];
+const uint FLIP_A = UNSIGNED_ != 0u ? 0x80808080u : 0u;
+const uint FLIP_W = UNSIGNED_ != 0u ? 0u : 0x80808080u;
+
+shared uint s_red[MAX_N][4][128];
+
+uint dot4x(uint acc, uint a0, uint b0, uint a1, uint b1, uint a2, uint b2, uint a3, uint b3) {
+  if (UNSIGNED_ != 0u)
+    return dotPacked4x8AccSatEXT(a3, b3, dotPacked4x8AccSatEXT(a2, b2,
+           dotPacked4x8AccSatEXT(a1, b1, dotPacked4x8AccSatEXT(a0, b0, acc))));
+  return uint(dpa4(int(acc), int(a0), int(b0), int(a1), int(b1), int(a2), int(b2), int(a3), int(b3)));
+}
 
 void main() {
   uint sg = gl_SubgroupID;
@@ -81,13 +101,24 @@ void main() {
     // a wave a token
     for (uint t = sg; t < n; t += 4u) {
       uint slot = rec0 + done + t;
-      float biasTerm = (1536.0 * MUL1_K_INV + MUL1_K_BIAS) *
-                       F32(p.a_rec + uint64_t(slot) * uint64_t(p.aStrideB)).v[2];
-      uvec2 svp = V2U(p.svh + uint64_t(expert * p.N + nb0 * 16u) * 2u).v[lane];
+      uint64_t rec = p.a_rec + uint64_t(slot) * uint64_t(p.aStrideB);
+      float q1 = F32(rec).v[0], sumTot = F32(rec).v[2];  // sumTot = q1 * sum(a)
+      uint64_t col = uint64_t(expert * p.N + nb0 * 16u) * 2u;
+      uvec2 svp = V2U(p.svh + col).v[lane];
       uint base4 = lane * 4u;
-      vec4 v = vec4(biasTerm);
-      [[unroll]] for (uint w = 0u; w < 4u; ++w)
-        v += vec4(s_red[t][w][base4], s_red[t][w][base4 + 1u], s_red[t][w][base4 + 2u], s_red[t][w][base4 + 3u]);
+      vec4 v = vec4((1536.0 * MUL1_K_INV + MUL1_K_BIAS) * sumTot);
+      if (UNSIGNED_ != 0u) {
+        ivec4 a = ivec4(0);
+        [[unroll]] for (uint w = 0u; w < 4u; ++w)
+          a += ivec4(s_red[t][w][base4], s_red[t][w][base4 + 1u], s_red[t][w][base4 + 2u], s_red[t][w][base4 + 3u]);
+        uvec2 cs = V2U(p.colSum + col).v[lane];
+        a -= 128 * ivec4(unpackInt2x16(int(cs.x)), unpackInt2x16(int(cs.y)));
+        a -= 512 * int(round(sumTot / q1)) + 65536 * int(p.K) + 128 * p.sumCentre;
+        v += MUL1_K_INV * (q1 * vec4(a));
+      } else {
+        [[unroll]] for (uint w = 0u; w < 4u; ++w)
+          v += uintBitsToFloat(uvec4(s_red[t][w][base4], s_red[t][w][base4 + 1u], s_red[t][w][base4 + 2u], s_red[t][w][base4 + 3u]));
+      }
       had128_wave(v, lane);
       v *= vec4(unpackHalf2x16(svp.x), unpackHalf2x16(svp.y));
       uint64_t outPtr = p.out_ + (uint64_t(slot) * uint64_t(p.outStride) + uint64_t(p.outColOff) + uint64_t(nb0 * 16u)) * 4u;

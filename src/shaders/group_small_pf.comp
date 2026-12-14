@@ -1,0 +1,57 @@
+#version 460
+// group_small.comp for a verify step on a discrete card: groups the picks by
+// expert and lists the active experts in two lists, the ones in host memory
+// (actExp[0..]) and the ones in VRAM (actExp[128..]), each with its indirect
+// dispatch arguments. The engine dispatches the first list first: their weights
+// cross the bus while the others are computed, instead of starting whenever
+// their number comes up. Prefix sums instead of a loop over all experts.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t sel, cnt, off, tok, exp_, pos, actExp, ind, tbl; // tbl: addresses of this layer's gates, bit 0 = host memory
+  uint T, K, E, gxGu, gxDn, split;                          // split = 0: one list, in the second place
+} p;
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer Tbl { uvec2 v[]; };
+shared uint c[256], cur[256], tots[8];
+
+void main() {
+  uint sg = gl_SubgroupID;
+  uint e = sg * 32u + gl_SubgroupInvocationID;
+  c[e] = 0u;
+  barrier();
+  uint n = p.T * p.K;
+  for (uint a = e; a < n; a += 256u) atomicAdd(c[U32(p.sel).v[a]], 1u);
+  barrier();
+  uint ce = c[e];
+  bool host = p.split != 0u && ce > 0u && (Tbl(p.tbl).v[e].x & 1u) != 0u;
+  // three counters in a word: picks, experts in host memory, experts in VRAM
+  uint x = ce | (host ? 1u << 10u : 0u) | (ce > 0u && !host ? 1u << 20u : 0u);
+  uint before = subgroupExclusiveAdd(x), mine = subgroupAdd(x);
+  if (gl_SubgroupInvocationID == 0u) tots[sg] = mine;
+  barrier();
+  uint all = 0u;
+  for (uint i = 0u; i < 8u; ++i) {
+    if (i < sg) before += tots[i];
+    all += tots[i];
+  }
+  uint o = before & 1023u;
+  cur[e] = o;
+  if (ce > 0u) {
+    U32(p.cnt).v[e] = ce;
+    U32(p.off).v[e] = o;
+    U32(p.actExp).v[host ? (before >> 10u) & 1023u : 128u + (before >> 20u)] = e;
+  }
+  if (e < 12u) { // gate/up host, gate/up VRAM, down host, down VRAM
+    uint which = e / 3u, i = e % 3u;
+    uint nAct = (which & 1u) == 0u ? (all >> 10u) & 1023u : all >> 20u;
+    U32(p.ind).v[e] = i == 0u ? (which < 2u ? p.gxGu : p.gxDn) : i == 1u ? nAct : 1u;
+  }
+  barrier();
+  for (uint a = e; a < n; a += 256u) {
+    uint ex = U32(p.sel).v[a];
+    uint r = atomicAdd(cur[ex], 1u);
+    U32(p.tok).v[r] = a / p.K;
+    U32(p.exp_).v[r] = ex;
+    U32(p.pos).v[a] = r;
+  }
+}

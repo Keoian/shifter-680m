@@ -289,6 +289,10 @@ private:
   bool qsaExactPrefill_ = false; // per-token sparse attention in prefill (see qwen4_init)
   bool expertTable_ = false;
   vk::Buffer expertTbl_;
+  vk::Buffer expertColSum_;            // VRAM: int16 column sums of every expert (exl3_colsum.comp)
+  int32_t expertSumCentre_ = 0;        // what was taken off them to fit
+  uint64_t qwen4_col_sum(const sq::Weight &w) const;
+  void qwen4_make_col_sums(uint32_t nLayers);
   std::map<std::string, uint32_t> expertTblRow_; // trellis tensor -> first table row
   std::vector<vk::Buffer> expertVram_, expertHost_;
   std::vector<uint64_t> expertTblHost_; // the table's values

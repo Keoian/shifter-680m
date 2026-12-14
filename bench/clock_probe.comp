@@ -1,0 +1,16 @@
+#version 460
+// Writes the card's two clocks: shader cycles and the constant-rate counter
+// (vkGetCalibratedTimestamps' domain, timestampPeriod). Two of these around a
+// piece of work give the shader clock it ran at. Needs ENGINE_SHADER_CLOCK=1.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_ARB_shader_clock : require
+#extension GL_EXT_shader_realtime_clock : require
+layout(local_size_x = 1) in;
+layout(buffer_reference, scalar) buffer U { uint64_t v[]; };
+layout(push_constant, scalar) uniform P { uint64_t out_; } p;
+void main() {
+  U(p.out_).v[0] = clockARB();
+  U(p.out_).v[1] = clockRealtimeEXT();
+}

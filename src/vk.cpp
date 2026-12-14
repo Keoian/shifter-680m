@@ -125,6 +125,11 @@ Gpu::Gpu(bool verbose) {
     hasExecProps_ = true;
   }
   const char *prioExt = nullptr;
+  // ENGINE_SHADER_CLOCK=1 (benchmarks): lets a shader read the card's own clocks.
+  const char *clkEnv = std::getenv("ENGINE_SHADER_CLOCK");
+  const bool shaderClock = clkEnv && clkEnv[0] == '1' && has_ext(exts, VK_KHR_SHADER_CLOCK_EXTENSION_NAME);
+  if (shaderClock)
+    want.push_back(VK_KHR_SHADER_CLOCK_EXTENSION_NAME);
   if (has_ext(exts, VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME))
     prioExt = VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME;
   else if (has_ext(exts, VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME))
@@ -189,6 +194,10 @@ Gpu::Gpu(bool verbose) {
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
   coop.cooperativeMatrix = VK_TRUE;
   void *tail = nullptr;
+  VkPhysicalDeviceShaderClockFeaturesKHR clk{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CLOCK_FEATURES_KHR};
+  clk.shaderSubgroupClock = clk.shaderDeviceClock = VK_TRUE;
+  if (shaderClock)
+    tail = &clk;
   if (hasExecProps_) {
     execProps.pNext = tail;
     tail = &execProps;

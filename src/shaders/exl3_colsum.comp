@@ -1,0 +1,64 @@
+#version 460
+// Column sums of the EXL3 experts' weights, once at load: for every output
+// column the sum over K of (S - 512), S the sum of a weight's four codebook
+// bytes. int32; the engine centres them and packs them into int16 (see
+// exl3_gemv_moe_pf.comp, which uses them).
+// Grid: (N / 128, experts, 1); 4 waves, each a quarter of K.
+#extension GL_EXT_control_flow_attributes : require
+#include "exl3_common.glsl"
+
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint BITS = 3;   // 3 or 4
+
+layout(push_constant, scalar) uniform P {
+  uint64_t trellis, colSum;
+  uint K, N, expertStrideBytes, pad_;
+} p;
+
+const uint TILE_U32 = 8u * BITS;
+shared uint s_red[4][128];
+
+void main() {
+  exl3_zero = p.K >> 24u;
+  uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+  uint expert = gl_WorkGroupID.y, nb0 = gl_WorkGroupID.x * 8u;
+  uint64_t tBase = exl3_expert_base(p.trellis, expert, p.expertStrideBytes);
+  uint KT = p.K >> 4u, NT = p.N >> 4u;
+  uint wHi, wLo, sh = 0u;
+  if (BITS == 3u) {
+    uint b1 = ((lane << 3u) + 257u) * 3u;
+    wHi = wrap_w((b1 - 16u) >> 5u, 24u);
+    wLo = wrap_w((b1 + 20u) >> 5u, 24u);
+    sh = (0u - (b1 + 21u)) & 31u;
+  } else {
+    wHi = (lane + 31u) & 31u;
+    wLo = lane;
+  }
+  const uint ONES = 0x01010101u;
+  uvec2 acc[8];
+  [[unroll]] for (uint ni = 0u; ni < 8u; ++ni) acc[ni] = uvec2(0);
+  for (uint kt = sg; kt < KT; kt += 4u) {
+    U32 T = U32(tBase + uint64_t((kt * NT + nb0) * TILE_U32 * 4u));
+    [[unroll]] for (uint ni = 0u; ni < 8u; ++ni) {
+      uint hi = T.v[ni * TILE_U32 + wHi], lo = T.v[ni * TILE_U32 + wLo];
+      uint64_t m64 = ((uint64_t(hi) << 32ul) | uint64_t(lo)) >> sh;
+      [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+        acc[ni].x += dotPacked4x8EXT(mul1_hash(uint(m64 >> (BITS * (7u - j)))), ONES);
+        acc[ni].y += dotPacked4x8EXT(mul1_hash(uint(m64 >> (BITS * (3u - j)))), ONES);
+      }
+    }
+  }
+  uint col0 = lane >> 2u;
+  [[unroll]] for (uint ni = 0u; ni < 8u; ++ni) {
+    acc[ni] += subgroupShuffleXor(acc[ni], 1u);
+    acc[ni] += subgroupShuffleXor(acc[ni], 2u);
+    if ((lane & 3u) == 0u) {
+      s_red[sg][ni * 16u + col0] = acc[ni].x;
+      s_red[sg][ni * 16u + col0 + 8u] = acc[ni].y;
+    }
+  }
+  barrier();
+  int v = -512 * int(p.K);
+  [[unroll]] for (uint w = 0u; w < 4u; ++w) v += int(s_red[w][sg * 32u + lane]);
+  I32(p.colSum + uint64_t(expert * p.N + nb0 * 16u) * 4u).v[sg * 32u + lane] = v;
+}

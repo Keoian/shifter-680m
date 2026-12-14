@@ -131,6 +131,9 @@ public:
                 uint32_t gz = 1);
   void dispatch_indirect(const Pipeline &p, const void *push, const Buffer &buf, std::size_t off);
   void barrier(); // compute -> compute/transfer memory barrier
+  // For benchmarks that record what this class has no call for.
+  VkDevice device_handle() const { return device_; }
+  VkCommandBuffer command_buffer() const { return cmd_; }
   void host_barrier(); // make shader/transfer writes visible to host reads
   void copy(const Buffer &src, std::size_t so, const Buffer &dst, std::size_t dof, std::size_t n);
   void submit();      // end & submit main cmdbuf with fence_ (caller must call wait())

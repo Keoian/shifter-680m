@@ -31,6 +31,8 @@ struct GemvShi4BPush { uint64_t w, corr, a8, scaleOut, out, actExp, cntBuf, offB
 struct Exl3QuantPush { uint64_t x, suh, sel, tok, out; uint32_t K, xStride, outStride, pad; };
 struct Exl3QuantGuPush { uint64_t x, suh_g, suh_u, sel, pos_or_tok, out_g, out_u; uint32_t K, E, xStride, outStride; };
 struct Exl3GemvPush { uint64_t trellis, a_rec, svh, out, sel; uint32_t K, N, expertStrideBytes, aStrideB, outStride, outColOff; };
+struct Exl3MoePush { uint64_t trellis, a_rec, svh, out, actExp, cntBuf, offBuf, colSum; uint32_t K, N, expertStrideBytes, aStrideB, outStride, outColOff; int32_t sumCentre; };
+struct Exl3ColSumPush { uint64_t trellis, colSum; uint32_t K, N, expertStrideBytes, pad_; };
 struct Exl3GemvBPush { uint64_t trellis, a_rec, svh, out, actExp, cntBuf, offBuf; uint32_t K, N, expertStrideBytes, aStrideB, outStride, outColOff, T; };
 struct Exl3GemmPush { uint64_t trellis, a_rec, svh, y, cnt, off, tiles; uint32_t K, N, expertStrideBytes, aStrideB, yStride, yColOff; };
 struct Bf16Push { uint64_t w, x, y; uint32_t K, rows; };
@@ -50,6 +52,7 @@ struct TopkPush { uint64_t logits, sel, wts; uint32_t E, K; };
 struct H512Push { uint64_t x, signs, y; uint32_t K; };
 struct QuantMoePush { uint64_t x, signs, scaleIn, sel, scaleMap, pos, out_; uint32_t K, E, outStride; };
 struct GroupPush { uint64_t sel, cnt, off, tok, exp, pos, ind, tiles; uint32_t T, K, E, gxGu, gxDn, tm; };
+struct GroupSmallPfPush { uint64_t sel, cnt, off, tok, exp, pos, actExp, ind, tbl; uint32_t T, K, E, gxGu, gxDn, split; };
 struct GroupSmallPush { uint64_t sel, cnt, off, tok, exp, pos, actExp, ind; uint32_t T, K, E, gxGu, gxDn; };
 struct GemmPush { uint64_t w, a8, scaleOut, y, cnt, off, corr, tiles; uint32_t K, rows, rowsPerExpert, rowBase, T, ldy, yCol, wuStride, wuRow0; };
 struct LogprobPush { uint64_t logits, out; uint32_t n, target, slot; };
@@ -245,8 +248,12 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
       const char *mp = std::getenv("ENGINE_MOE_PASS");
       const uint32_t moePass = (mp && mp[0]) ? uint32_t(std::atoi(mp)) : gpu_.info().amdProprietary ? 5u : 0u;
       pipe_["exl3_gemv_b2_" + sb + "_r0"] =
-          moePass >= 2u ? mk("exl3_gemv_moe_pf", sizeof(Exl3GemvBPush), {b, std::min(moePass, 5u)})
-                        : mk("exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 2u, 0u, 0u, 1u, direct & 1u});
+          mk("exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 2u, 0u, 0u, 1u, direct & 1u});
+      if (moePass >= 2u) {
+        for (uint32_t u = 0; u < 2; ++u) // 1: with the experts' column sums
+          pipe_["exl3_moe_" + sb + (u ? "_u" : "_s")] = mk("exl3_gemv_moe_pf", sizeof(Exl3MoePush), {b, std::min(moePass, 5u), u});
+        pipe_["exl3_colsum_" + sb] = mk("exl3_colsum", sizeof(Exl3ColSumPush), {b});
+      }
       pipe_["exl3_gemv_b2_" + sb + "_r1"] = mk("exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 2u, 1u, 0u, 2u});
       if (hasCoop) {
         pipe_["exl3_gemm_" + sb + "_64_h"] = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 64u, 1u});
@@ -383,6 +390,7 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   pipe_["topk"] = mk("topk", sizeof(TopkPush));
   pipe_["group"] = mk("group", sizeof(GroupPush));
   pipe_["group_small"] = mk("group_small", sizeof(GroupSmallPush));
+  pipe_["group_small_pf"] = mk("group_small_pf", sizeof(GroupSmallPfPush));
   pipe_["logprob"] = mk("logprob", sizeof(LogprobPush));
   pipe_["mtp_argmax_p1"] = mk("mtp_argmax_p1", sizeof(MtpArgmaxP1Push));
   pipe_["mtp_argmax_p2"] = mk("mtp_argmax_p2", sizeof(MtpArgmaxP2Push));
@@ -900,6 +908,59 @@ bool Model::qwen4_alloc_prefill_store(uint32_t slots) {
   return true;
 }
 
+// Address of an expert tensor's column sums (0 without the table).
+uint64_t Model::qwen4_col_sum(const sq::Weight &w) const {
+  if (!expertColSum_.buffer)
+    return 0;
+  const auto &c = ck_.config();
+  const uint32_t ti = expertTblRow_.at(w.core) / c.experts; // three a layer: gate, up, down
+  const uint64_t cols = uint64_t(ti / 3) * (2 * c.expertFf + c.hidden) + uint64_t(ti % 3) * c.expertFf;
+  return expertColSum_.address + cols * c.experts * 2;
+}
+
+// Fills expertColSum_: the card adds up every expert's columns (the ones in host
+// memory cross the bus once for it, about a second in all), the sums are centred
+// and packed into 16 bits here. Frees the table if they span more than that.
+void Model::qwen4_make_col_sums(uint32_t nLayers) {
+  const auto &c = ck_.config();
+  const size_t perLayer = size_t(c.experts) * (2 * c.expertFf + c.hidden);
+  std::vector<int32_t> sums(perLayer * nLayers);
+  vk::Buffer host = gpu_.alloc_host(perLayer * 4, "column sums (a layer)");
+  for (uint32_t l = 0; l < nLayers; ++l) {
+    const std::string lp = l < c.layers ? T4(l) : std::string("mtp.layers.0.");
+    uint64_t at = host.address;
+    gpu_.begin();
+    for (const char *t : {"moe.experts.0.gate", "moe.experts.0.up", "moe.experts.0.down"}) {
+      const sq::Weight &w = ck_.weight(lp + t);
+      const bool down = std::strstr(t, "down") != nullptr;
+      Exl3ColSumPush cs{expertTbl_.address + uint64_t(expertTblRow_.at(w.core)) * 8, at,
+                        down ? c.expertFf : c.hidden, down ? c.hidden : c.expertFf, 0xFFFFFFFFu, 0};
+      gpu_.dispatch(pipe_.at("exl3_colsum_" + std::to_string(w.exl3Bits)), cs, cs.N / 128u, c.experts);
+      at += uint64_t(c.experts) * cs.N * 4;
+    }
+    gpu_.submit_wait();
+    std::memcpy(sums.data() + perLayer * l, host.map, perLayer * 4);
+  }
+  gpu_.free(host);
+  const auto [lo, hi] = std::minmax_element(sums.begin(), sums.end());
+  const int32_t smallest = *lo, largest = *hi;
+  if (int64_t(largest) - smallest > 65535) {
+    std::fprintf(stderr, "exl3: the experts' column sums span %d..%d, more than 16 bits; going without them\n", smallest, largest);
+    gpu_.free(expertColSum_);
+    expertColSum_ = {};
+    return;
+  }
+  expertSumCentre_ = smallest + 32768;
+  std::vector<int16_t> packed(sums.size());
+  for (size_t i = 0; i < sums.size(); ++i)
+    packed[i] = int16_t(sums[i] - expertSumCentre_);
+  const size_t step = size_t(16) << 20, bytes = packed.size() * 2;
+  for (size_t o = 0; o < bytes; o += step)
+    gpu_.upload(expertColSum_, o, reinterpret_cast<const uint8_t *>(packed.data()) + o, std::min(step, bytes - o));
+  if (opt_.verbose)
+    std::fprintf(stderr, "exl3: column sums of %zu expert columns, %d..%d\n", packed.size(), smallest, largest);
+}
+
 void Model::qwen4_place_experts() {
   const auto &m = ck_;
   const auto &c = m.config();
@@ -992,6 +1053,13 @@ void Model::qwen4_place_experts() {
     if (slotsWanted_)
       qwen4_alloc_prefill_store(slotsWanted_);
   }
+  // ENGINE_COLSUM=1: column sums of every expert for exl3_gemv_moe_pf, which
+  // then spends an instruction less on every weight (-10% on experts in VRAM).
+  // Off by default: the 63 MiB push out 55 experts, whose bus reads cost as much.
+  const uint32_t sumCols = 2 * c.expertFf + c.hidden;
+  const char *cse = std::getenv("ENGINE_COLSUM");
+  if (pipe_.count("exl3_colsum_3") && cse && cse[0] == '1')
+    expertColSum_ = gpu_.alloc_local(uint64_t(nLayers) * X * sumCols * 2, "expert column sums", reserve);
   uint64_t budget = gpu_.device_local_free();
   budget = budget > reserve ? budget - reserve : 0;
   if (const char *r = std::getenv("ENGINE_EXPERT_VRAM_MIB"); r && r[0])
@@ -1020,7 +1088,7 @@ void Model::qwen4_place_experts() {
         const size_t ti = size_t(units[u].layer) * 3 + t;
         const sq::Bytes &b = (*tensors[ti].chunks)[units[u].expert];
         std::memcpy(map + at, b.data, b.size);
-        tbl[ti * X + units[u].expert] = dst.address + at;
+        tbl[ti * X + units[u].expert] = (dst.address + at) | (vram ? 0u : 1u); // bit 0: host memory
         eu.off[t] = at;
         eu.bytes[t] = uint32_t(b.size);
         at += padded(b.size);
@@ -1068,6 +1136,8 @@ void Model::qwen4_place_experts() {
     expertStageTbl_ = gpu_.alloc_host(tbl.size() * 8 * 2, "expert table (staged rows)");
   expertTbl_ = gpu_.alloc(tbl.size() * 8, "expert table");
   gpu_.upload(expertTbl_, 0, tbl.data(), tbl.size() * 8);
+  if (expertColSum_.buffer)
+    qwen4_make_col_sums(nLayers);
   // The run-time cache (ENGINE_EXPERT_CACHE=0 keeps the placement fixed).
   // Starting heat: what a unit used at the profile's rate would have settled at.
   // ENGINE_EXPERT_PRIOR: how many tokens of use the profile counts for (default 300).
@@ -1141,7 +1211,7 @@ bool Model::qwen4_demote_experts() {
     eu.vram = false;
     eu.arena = uint32_t(expertHost_.size());
     for (uint32_t t = 0; t < 3; ++t)
-      expertTblHost_[(u / X * 3 + t) * X + u % X] = h.address + eu.off[t];
+      expertTblHost_[(u / X * 3 + t) * X + u % X] = (h.address + eu.off[t]) | 1u;
     ++moved;
   }
   gpu_.upload(expertTbl_, 0, expertTblHost_.data(), expertTblHost_.size() * 8);
@@ -1193,7 +1263,7 @@ size_t Model::qwen4_guests_drop(bool store, bool batch, int32_t arena, const vk:
       if (g.live)
         for (uint32_t t = 0; t < 3; ++t) {
           const size_t row = (u / X * 3 + t) * X + u % X;
-          tbl[row] = expertTblHost_[row] = expertHost_[eu.arena].address + eu.off[t];
+          tbl[row] = expertTblHost_[row] = (expertHost_[eu.arena].address + eu.off[t]) | 1u;
           ++rows;
         }
       eu.guest = -1;
@@ -1502,7 +1572,7 @@ void Model::qwen4_guests_evict(bool storeToo, uint32_t batchRows, uint64_t store
     const ExpertUnit &eu = expertUnit_[u];
     for (uint32_t t = 0; t < 3; ++t) {
       const size_t row = (u / X * 3 + t) * X + u % X;
-      tbl[row] = expertTblHost_[row] = expertHost_[eu.arena].address + eu.off[t];
+      tbl[row] = expertTblHost_[row] = (expertHost_[eu.arena].address + eu.off[t]) | 1u;
     }
   }
   if (n)
@@ -1652,7 +1722,7 @@ void Model::qwen4_expert_cache_tick(bool beside, bool countOnly) {
         copy(expertHost_[h.arena], h.off[t], g.buf, at, pad64(h.bytes[t]));
         const size_t rh = (size_t(hu) / X * 3 + t) * X + hu % X, rv = (size_t(vu) / X * 3 + t) * X + vu % X;
         tbl[rh] = expertTblHost_[rh] = g.buf.address + at;
-        tbl[rv] = expertTblHost_[rv] = expertHost_[v.arena].address + v.off[t];
+        tbl[rv] = expertTblHost_[rv] = (expertHost_[v.arena].address + v.off[t]) | 1u;
         copy(expertTblStage_, rh * 8, expertTbl_, rh * 8, 8);
         copy(expertTblStage_, rv * 8, expertTbl_, rv * 8, 8);
         at += pad64(h.bytes[t]);
@@ -1696,7 +1766,7 @@ void Model::qwen4_expert_cache_tick(bool beside, bool countOnly) {
       std::swap(h.off[t], v.off[t]);
       const size_t rh = (size_t(hu) / X * 3 + t) * X + hu % X, rv = (size_t(vu) / X * 3 + t) * X + vu % X;
       tbl[rh] = expertTblHost_[rh] = expertVram_[h.arena].address + h.off[t];
-      tbl[rv] = expertTblHost_[rv] = expertHost_[v.arena].address + v.off[t];
+      tbl[rv] = expertTblHost_[rv] = (expertHost_[v.arena].address + v.off[t]) | 1u;
       copy(expertTblStage_, rh * 8, expertTbl_, rh * 8, 8);
       copy(expertTblStage_, rv * 8, expertTbl_, rv * 8, 8);
     }
@@ -1771,7 +1841,7 @@ void Model::qwen4_alloc_batch() {
   region("off", c.experts * 4);
   region("actExp", c.experts * 4);
   region("tiles", (c.experts + (B * E) / 64 + 64) * 4);
-  region("ind", 6 * 4);
+  region("ind", 12 * 4);
   region("rtok", B * E * 4);
   region("rexp", B * E * 4);
   region("pos", B * E * 4);
@@ -2766,9 +2836,20 @@ void Model::qwen4_layer_verify(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t 
   gpu_.barrier();
   const uint32_t gxGu = isExl3Moe ? (F / 128u) : ((2 * F) / 4);
   const uint32_t gxDn = isExl3Moe ? (H / 128u) : (H / 8);
-  GroupSmallPush gr{R("sel"), R("cnt"), R("off"), R("rtok"), R("rexp"), R("pos"), R("actExp"),
-                    R("ind"), Tn, E, c.experts, gxGu, gxDn};
-  gpu_.dispatch(pipe_["group_small"], gr, 1);
+  // ENGINE_HOST_FIRST=1: the experts in host memory before the others. Slower
+  // (gate and up 12.4 -> 14.2 ms a round; last is as slow): bus reads hold up the
+  // VRAM reads beside them least when they are spread among them.
+  const bool onePass = isExl3Moe && !exl3_moe_res() && pipe_.count("exl3_moe_" + std::to_string(gw.exl3Bits) + "_s") != 0;
+  if (onePass) {
+    static const bool hostFirst = [] { const char *e = std::getenv("ENGINE_HOST_FIRST"); return e && e[0] == '1'; }();
+    GroupSmallPfPush gr{R("sel"), R("cnt"), R("off"), R("rtok"), R("rexp"), R("pos"), R("actExp"), R("ind"),
+                        addr(gw.core), Tn, E, c.experts, gxGu, gxDn, hostFirst && expertTbl_.buffer ? 1u : 0u};
+    gpu_.dispatch(pipe_["group_small_pf"], gr, 1);
+  } else {
+    GroupSmallPush gr{R("sel"), R("cnt"), R("off"), R("rtok"), R("rexp"), R("pos"), R("actExp"),
+                      R("ind"), Tn, E, c.experts, gxGu, gxDn};
+    gpu_.dispatch(pipe_["group_small"], gr, 1);
+  }
   gpu_.barrier();
   qwen4_log_experts(i, batch_, boff_["sel"], Tn * E, false);
   stamp("router");
@@ -2790,12 +2871,24 @@ void Model::qwen4_layer_verify(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t 
     gpu_.barrier();
     stamp("moe.quant1");
 
-    Exl3GemvBPush gu{addr(gw.core), receG, addr(gw.svh), R("gu"), R("actExp"), R("cnt"), R("off"),
-                     H, F, gStrideB, Rec4k, 2 * F, 0u, Tn};
-    gpu_.dispatch_indirect(pipe_.at(gPipe), gu, batch_, boff_["ind"]);
-    Exl3GemvBPush uu{addr(uw.core), receU, addr(uw.svh), R("gu"), R("actExp"), R("cnt"), R("off"),
-                     H, F, gStrideB, Rec4k, 2 * F, F, Tn};
-    gpu_.dispatch_indirect(pipe_.at(gPipe), uu, batch_, boff_["ind"]);
+    auto experts = [&](const sq::Weight &w, const std::string &portable, uint64_t recs, uint64_t out, uint32_t K, uint32_t N,
+                       uint32_t strideB, uint32_t outStride, uint32_t colOff, bool down, uint32_t list) {
+      if (onePass) { // list 0: the active experts in host memory, 1: those in VRAM (group_small_pf)
+        const uint64_t cs = qwen4_col_sum(w);
+        Exl3MoePush mp{addr(w.core), recs, addr(w.svh), out, R("actExp") + list * 128 * 4, R("cnt"), R("off"), cs,
+                       K, N, strideB, Rec4k, outStride, colOff, expertSumCentre_};
+        gpu_.dispatch_indirect(pipe_.at("exl3_moe_" + std::to_string(w.exl3Bits) + (cs ? "_u" : "_s")), mp, batch_,
+                               boff_["ind"] + (down ? 24 : 0) + list * 12);
+      } else if (list == 0) {
+        Exl3GemvBPush gb{addr(w.core), recs, addr(w.svh), out, R("actExp"), R("cnt"), R("off"),
+                         K, N, strideB, Rec4k, outStride, colOff, Tn};
+        gpu_.dispatch_indirect(pipe_.at(portable), gb, batch_, boff_["ind"] + (down ? 12 : 0));
+      }
+    };
+    for (uint32_t list = 0; list < 2; ++list) {
+      experts(gw, gPipe, receG, R("gu"), H, F, gStrideB, 2 * F, 0u, false, list);
+      experts(uw, gPipe, receU, R("gu"), H, F, gStrideB, 2 * F, F, false, list);
+    }
     GemvI8BPush gsg{addr(sgw.core), R("recd"), addr(sgw.outputScale), R("gus"), H, 2 * F, Rec4k, 2 * F};
     gpu_.dispatch(i8Bt, gsg, (2 * F + 3) / 4);
     gpu_.barrier();
@@ -2808,9 +2901,8 @@ void Model::qwen4_layer_verify(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t 
     gpu_.barrier();
     stamp("moe.quant2");
 
-    Exl3GemvBPush dn{addr(dw.core), R("rece"), addr(dw.svh), R("yd"), R("actExp"), R("cnt"), R("off"),
-                     F, H, dStrideB, Rec4k, H, 0u, Tn};
-    gpu_.dispatch_indirect(pipe_.at(dPipe), dn, batch_, boff_["ind"] + 12);
+    for (uint32_t list = 0; list < 2; ++list)
+      experts(dw, dPipe, R("rece"), R("yd"), F, H, dStrideB, H, 0u, true, list);
     GemvI8BPush gsd{addr(sdw.core), R("recd"), addr(sdw.outputScale), R("ys"), F, H, Rec4k, H};
     gpu_.dispatch(i8Bt, gsd, (H + 3) / 4);
     gpu_.barrier();
@@ -3895,7 +3987,7 @@ void Model::qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<Im
     }
 
     // 4. Save final res_hc[Tn-1] for MTP, and refresh MTP KV for tokens 1..Tn-1
-    if (mtpEnabled_) {
+    if (mtpEnabled_ && !lpTargets_) { // it overwrites xn, of which scoring (--ppl) reads every row
       gpu_.copy(batch_, boff_["res"] + uint64_t(Tn - 1) * HCD * 4,
                 scratch_, off_["mtp_last_h"], uint64_t(HCD) * 4);
       gpu_.barrier();

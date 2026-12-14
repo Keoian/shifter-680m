@@ -1,0 +1,14 @@
+#version 460
+// The card's side of a hand-over to the CPU (bench_handoff.cpp): checks what the
+// CPU answered last time (x + 1000 for request x), then posts request n.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+layout(local_size_x = 1) in;
+layout(buffer_reference, scalar) coherent buffer U { uint v[]; };
+layout(push_constant, scalar) uniform P { uint64_t box; uint n, pad; } p;
+void main() {
+  U b = U(p.box);
+  if (p.n > 1u) b.v[64u + p.n] = b.v[32]; // the answer to n - 1
+  b.v[0] = p.n;
+}
