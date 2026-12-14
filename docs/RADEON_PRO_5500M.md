@@ -17,18 +17,18 @@ started at 74 C GPU or cooler. Reading = prompt tokens / time to first token.
 
 | | shifter now | shifter, first working port | PolyStrata (UD-Q3_K_XL) | llama.cpp b12974 Vulkan |
 |---|---:|---:|---:|---:|
-| reading, 1K | **561 tok/s** (509-582) | 248 | 146 (102-169) | 88 |
-| reading, 6K | **605** (594-614) | 286 | 210 (203-238) | 58 |
-| reading, 27K | **575** (562-575) | 279 | 213 (200-214) | 27.6 |
-| reading, 61K | **530** (519-536) | 267 | 213 (183-219) | 17.2 |
-| writing, 1K | **44.2 tok/s** (37.1-51.2) | 25.8 | 29.0 (25.4-29.6) | 12.8 |
-| writing, 6K | **45.4** (44.3-46.6) | 22.4 | 24.2 (22.0-24.8) | 11.8 |
-| writing, 27K | **39.8** (39.0-40.5) | 19.9 | 24.0 (21.3-24.1) | 11.2 |
-| writing, 61K | **33.3** (31.7-34.9) | 18.5 | 19.5 (18.7-19.6) | 9.0 |
+| reading, 1K | **568 tok/s** (520-593) | 248 | 146 (102-169) | 88 |
+| reading, 6K | **611** (599-616) | 286 | 210 (203-238) | 58 |
+| reading, 27K | **573** (568-578) | 279 | 213 (200-214) | 27.6 |
+| reading, 61K | **545** (542-545) | 267 | 213 (183-219) | 17.2 |
+| writing, 1K | **46.0 tok/s** (40.3-51.6) | 25.8 | 29.0 (25.4-29.6) | 12.8 |
+| writing, 6K | **43.9** (43.1-47.2) | 22.4 | 24.2 (22.0-24.8) | 11.8 |
+| writing, 27K | **39.9** (36.0-41.8) | 19.9 | 24.0 (21.3-24.1) | 11.2 |
+| writing, 61K | **33.5** (32.8-36.4) | 18.5 | 19.5 (18.7-19.6) | 9.0 |
 | time to first token, 1K / 6K | **1.9 s / 10.5 s** | 4.4 s / 22.0 s | 7.3 s / 29.1 s | 13.3 s / 115 s |
-| time to first token, 27K / 61K | **45 s / 116 s** | 93 s / 230 s | 121 s / 282 s | 938 s / 3,559 s |
+| time to first token, 27K / 61K | **44 s / 105 s** | 93 s / 230 s | 121 s / 282 s | 938 s / 3,559 s |
 | six-turn coding chat, first-token times summed | **10.5 s** (4.5 + 0.85 to 1.8 a turn) | not run | 33.7 s (18.8 + 1.5 to 6.1) | not run |
-| coding test (24 tasks) | 22 passed, **44.0 tok/s** per whole request (see below) | 23 passed, 32.6 | 23 passed at 29.9, then 21 passed at 27.7 | not run |
+| coding test (24 tasks) | 21 passed, **51.9 tok/s** per whole request (see below) | 23 passed, 32.6 | 23 passed at 29.9, then 21 passed at 27.7 | not run |
 | perplexity (24 chunks of 512) | 3.610 batched, 3.609 speculative path | the same | not measured on this text | 3.535 +/- 0.100 (CPU) |
 | RAM free while serving | 15.1-15.8 GB (14.2 after a long context) | 15.9-17.2 GB | 11.2-12.9 GB | 8.4-11.0 GB |
 | CPU while answering | 4-22% of 16 threads (five busy while writing: four of them compute experts) | 2-3% | 10-27% | 13-36% |
@@ -42,18 +42,21 @@ What the rows are, and are not:
   requests failed with `save rows: invalid argument`. Its coding test was run twice, hours
   apart: 23 of 24 and 21 of 24. llama.cpp: two requests at 1K and 6K with a 16K context,
   one at 27K (32K context) and one at 61K (70K context), left to choose its own offload.
-- The writing rows are newer than the others: two prompts a size, each run twice, in the order
-  off, on, on, off, against the same build without CPU experts: 40.3 / 41.9 / 36.1 / 30.3 tok/s.
-  So the CPU's part is worth 8-10% at every size. Before that day's work on the experts the
-  table said 37.3 / 36.7 / 30.5 / 28.6, over three prompts a size, so that comparison is rough.
-  Reading did not change.
+- "shifter now" in the speed rows is the afternoon of 14 December 2026, from the server on port
+  8081. The same three prompts a size gave 37.3 / 36.7 / 30.5 / 28.6 tok/s in writing that
+  morning, before the work on the experts, and the same reading speed.
+- What the CPU threads are worth, measured off, on, on, off with two prompts a size: 40.3 ->
+  44.2, 41.9 -> 45.4, 36.1 -> 39.8, 30.3 -> 33.3 tok/s, 8-10% at every size.
 - Two runs of the same shifter build on the same prompts differ by up to 2 tok/s in writing
   (the card's temperature, and what else the CPU is doing).
 - Coding test: 23 of 24 with the same 5,573 tokens on every build up to the one that feeds
   the last 5 tokens of a prompt through the verify step; that one writes other text at a
   near tie and gets 22 (`calc` fails too). Sampled at temperature 0.7 over 96 answers each:
   86 passed before that change, 84 after, within chance (+/- 4). The two paths are equally
-  close to token-by-token decoding.
+  close to token-by-token decoding. 21 on the current build (`queens`, `brackets`, `flatten`).
+  `queens` was looked into, 80 sampled answers each: 47 passed with the small kernels' original
+  rounding, 46 with the current one. It is a task the model gets right somewhat more than half
+  the time, so one greedy answer says little.
 - The writing medians at 27K and 61K were 33.2 and 29.2 on the build before, on other text;
   on identical text a round is 1 to 3 ms shorter now. Reading plus writing is faster.
 - The chat (`tools/win/chat_turns.py`): a file of 2.7K tokens, then five turns adding 76 to
