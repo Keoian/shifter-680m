@@ -196,6 +196,22 @@ Measured on this machine, so that "hardware limit" means something:
   experts come next is a guess: of the units copied ahead, two thirds are used at 71
   tokens and over 90% from 400. Fixed counts of 25 to 100 a layer were tried at every
   length; the rule is within a few percent of the best of each.
+- **Writing** (6K context, code, 4 tokens a step, 71.5 ms a round). The dense weights of a
+  verify step and how fast each group reads them:
+
+  | | weights | time | rate |
+  |---|---:|---:|---:|
+  | delta-net input | 720 MiB | 6.6 ms | 114 GB/s |
+  | attention input | 180 MiB | 1.9 ms | 99 GB/s |
+  | attention output | 80 MiB | 1.0 ms | 84 GB/s |
+  | delta-net output | 240 MiB | 3.4 ms | 74 GB/s |
+  | hyper-connection mixes | 322 MiB | 5.1 ms | 66 GB/s |
+  | output head | 242 MiB | 4.1 ms | 62 GB/s |
+  | router | 40 MiB | 1.6 ms | 26 GB/s |
+
+  If every one of them read as fast as the largest, the round would be about 7 ms (10%)
+  shorter: that is all there is in these kernels, and the rewrites of section 6 got none
+  of it. The experts take 19 ms, about what their VRAM reads and bus misses need.
 - **Long prompts** keep the GPU busy all the time (9.2 of 9.5 s at 6K) with the bus copies
   beside it; the GEMMs reach 65-70% of what the ALUs could do with their instruction mix.
 
@@ -249,6 +265,20 @@ Arithmetic says not worth it:
   rest is a rewrite of the staging for single-digit gains (the Bonsai 2 notes for this card
   found 3-7% a step).
 
+Better guesses of the next experts (tested offline on every token's picks over 64K and 27K
+tokens, share of the units copied ahead that are used, for units not in VRAM):
+
+| | 71 tokens, 25 a layer | 124, 33 | 238, 51 | 396, 75 |
+|---|---:|---:|---:|---:|
+| by recent use (what the engine does) | 37-39% | 49-50% | 63-68% | 69-74% |
+| by the same token's earlier picks | 40-42% | 51-56% | 64-68% | 69-74% |
+| by the picks two layers earlier | 41-44% | 53-54% | 63-72% | 75-76% |
+
+A token shares 47% of its picks with its last occurrence (17% with a random token), but
+the experts that are *missing* are the rare ones. Five points at 71 tokens are 50 units, 8
+ms of 551. For the 5 tokens of a verify step one guess in four would be right, so the
+copies would cost more than they save.
+
 Measured, and not worth the change:
 
 - **Dense weights as stored in the checkpoint.** They are requantised to INT8 at load. The
@@ -261,6 +291,8 @@ Measured, and not worth the change:
   cache would free there) wrote 28.0 tok/s against 28.4 on the same three prompts, inside
   the noise. It would also allow contexts to about 230K, which PolyStrata serves today, and
   would change every attention kernel and the numbers they compute.
+- **The output head without its second pass** (what INT8 rounding left of the activations):
+  0.6 ms of a 71.5 ms round, and other output; in the drafts alone, nothing.
 - **One softmax rescale a pool in sparse attention**: 9% of that kernel, 2% of a long
   prefill, at the price of bit-exact results. It is there as `ENGINE_QSA_BATCH_SOFTMAX=1`,
   off by default.
