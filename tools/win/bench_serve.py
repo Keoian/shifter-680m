@@ -25,6 +25,8 @@ import time
 import urllib.request
 import uuid
 
+TEMPERATURE = 0.0
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -69,7 +71,7 @@ def one(url, key, model, doc, instruction, max_tokens, thinking):
         "model": model,
         "messages": [{"role": "user", "content": doc + "\n\n" + instruction}],
         "max_tokens": max_tokens,
-        "temperature": 0,
+        "temperature": TEMPERATURE,
         "stream": True,
         "stream_options": {"include_usage": True},
         "enable_thinking": thinking,
@@ -126,17 +128,23 @@ def main():
     ap.add_argument("--max-tokens", type=int, default=256)
     ap.add_argument("--instruction", default="Write a detailed summary of the text above, section by section.")
     ap.add_argument("--thinking", action="store_true")
+    ap.add_argument("--temperature", type=float, default=0.0, help="sampling temperature (0 = greedy)")
+    ap.add_argument("--fixed", action="store_true", help="same prompts every run (to compare settings)")
     ap.add_argument("--gate-temp", type=float, default=0.0, help="wait until the GPU is at or below this many C")
     ap.add_argument("--label", default="")
     ap.add_argument("--out", default="", help="append one JSON line per request to this file")
     args = ap.parse_args()
+    global TEMPERATURE
+    TEMPERATURE = args.temperature
     text = open(args.text, encoding="utf-8", errors="replace").read()
     for n in [int(x) for x in args.doc_tokens.split(",") if x]:
         rows = []
         for rep in range(args.reps):
             temp = gpu_temp(args.gate_temp) if args.gate_temp else gpu_temp()
             start = (rep * 7919) % max(1, len(text) // 4)
-            doc = "[" + uuid.uuid4().hex + "]\n" + text[start:start + int(n * args.chars_per_token)]
+            # --fixed: the same tag every run, so two servers get the same prompts
+            tag = ("%032x" % (0x5EED0000 + 1000 * n + rep)) if args.fixed else uuid.uuid4().hex
+            doc = "[" + tag + "]\n" + text[start:start + int(n * args.chars_per_token)]
             r = one(args.url, args.key, args.model, doc, args.instruction, args.max_tokens, args.thinking)
             r.update(label=args.label, target=n, rep=rep, temp_start=temp)
             rows.append(r)

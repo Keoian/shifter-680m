@@ -240,7 +240,7 @@ int serve_stdio(Model &m) {
 
         // ENGINE_SERVE_TIMES=1: where a speculative round's wall time goes, every 64 rounds.
         static const bool roundTimes = std::getenv("ENGINE_SERVE_TIMES") != nullptr;
-        static double tDraft = 0, tVerify = 0, tSample = 0, tAll = 0;
+        static double tDraft = 0, tVerify = 0, tSample = 0, tCommit = 0, tAll = 0;
         static uint64_t nRounds = 0, nTok = 0;
         static auto lastRoundEnd = std::chrono::steady_clock::now();
         auto now = [] { return std::chrono::steady_clock::now(); };
@@ -336,7 +336,7 @@ int serve_stdio(Model &m) {
           uint32_t emit = ok ? batch[d + 1] : corr;
           seen.insert(emit);
           if (stop.count(emit)) {
-            m.verify_commit(batch, keep, tlogits[keep - 1], true);
+            { const auto c0 = now(); m.verify_commit(batch, keep, tlogits[keep - 1], true); tCommit += secs(c0, now()); }
             outToks.push_back(emit);
             outConsumed.push_back(false);
             done = true;
@@ -348,14 +348,14 @@ int serve_stdio(Model &m) {
             outToks.push_back(emit);
             outConsumed.push_back(true);
           } else {
-            m.verify_commit(batch, keep, tlogits[keep - 1], true);
+            { const auto c0 = now(); m.verify_commit(batch, keep, tlogits[keep - 1], true); tCommit += secs(c0, now()); }
             pendingTok = emit;
             done = true;
             break;
           }
         }
         if (!done) {
-          m.verify_commit(batch, keep, tlogits[keep - 1], true);
+          { const auto c0 = now(); m.verify_commit(batch, keep, tlogits[keep - 1], true); tCommit += secs(c0, now()); }
           uint32_t bonus = sample(tlogits[keep - 1], sp, rng, seen);
           seen.insert(bonus);
           if (stop.count(bonus) && outToks.size() < maxNew) {
@@ -373,10 +373,11 @@ int serve_stdio(Model &m) {
           tAll += secs(lastRoundEnd, r3);
           nTok += outToks.size();
           if ((++nRounds & 63u) == 0) {
-            std::fprintf(stderr, "rounds: %.1f ms each (%.2f tokens): draft %.1f, verify %.1f, sample+commit %.1f, outside the engine loop %.1f\n",
-                         1e3 * tAll / 64, double(nTok) / 64, 1e3 * tDraft / 64, 1e3 * tVerify / 64, 1e3 * tSample / 64,
+            std::fprintf(stderr, "rounds: %.1f ms each (%.2f tokens): draft %.1f, verify %.1f, sample %.1f, commit %.1f, outside the engine loop %.1f\n",
+                         1e3 * tAll / 64, double(nTok) / 64, 1e3 * tDraft / 64, 1e3 * tVerify / 64,
+                         1e3 * (tSample - tCommit) / 64, 1e3 * tCommit / 64,
                          1e3 * (tAll - tDraft - tVerify - tSample) / 64);
-            tDraft = tVerify = tSample = tAll = 0;
+            tDraft = tVerify = tSample = tCommit = tAll = 0;
             nTok = 0;
           }
         }
