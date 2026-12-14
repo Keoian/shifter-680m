@@ -254,6 +254,16 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
 }
 
 Model::~Model() {
+  if (cpuPool_) {
+    std::fprintf(stderr, "cpu experts: %llu experts (%llu rows) in %llu requests, %.1f us busy an expert",
+                 (unsigned long long)cpuPool_->experts, (unsigned long long)cpuPool_->rows, (unsigned long long)cpuPool_->requests,
+                 double(cpuPool_->busyNs) / 1e3 / double(std::max<uint64_t>(1, cpuPool_->experts)));
+    if (cpuCheck_)
+      std::fprintf(stderr, "; check: %llu of %llu values not the card's", (unsigned long long)cpuWrongValues_, (unsigned long long)cpuCheckedValues_);
+    std::fprintf(stderr, "\n");
+  }
+  cpuPool_.reset(); // before the events and the memory it uses
+  for (VkEvent e : cpuEvents_) vkDestroyEvent(gpu_.device_handle(), e, nullptr);
   for (auto &sn : snapshots_) {
     gpu_.free(sn.state);
     gpu_.free(sn.kv);

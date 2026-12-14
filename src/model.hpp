@@ -1,6 +1,7 @@
 // Qwen3.6-35B-A3B decode on Vulkan from a Shifter SQ4 checkpoint.
 #pragma once
 
+#include "cpu_experts.hpp"
 #include "checkpoint.hpp"
 #include "dspark.hpp"
 #include "ple.hpp"
@@ -300,6 +301,19 @@ private:
   // Where each (layer, expert) unit lives, and how much it is used. The cache
   // follows the conversation: a unit read from host memory that is used more
   // than the least used unit in VRAM trades places with it between steps.
+  // ENGINE_CPU_EXPERTS=threads: the CPU makes the integer sums of experts that
+  // are in host memory, for verify steps (cpu_experts.hpp).
+  std::unique_ptr<cpux::Pool> cpuPool_;
+  vk::Buffer cpuBox_;                  // host, cached: flag, header, activation codes, sums
+  std::vector<VkEvent> cpuEvents_;     // two a layer
+  uint32_t cpuSeq_ = 0;                // number of the round's first request
+  uint32_t cpuMaxExperts_ = 0, cpuMaxRows_ = 0;
+  bool cpuCheck_ = false;
+  uint64_t cpuCheckedValues_ = 0, cpuWrongValues_ = 0;
+  void qwen4_cpu_setup();
+  void qwen4_cpu_arm();
+  void qwen4_cpu_stop();
+  bool expertHostCached_ = false;      // host arenas in cached memory: the CPU reads them too
   struct ExpertUnit {
     bool vram = false;
     uint32_t arena = 0;      // index into expertVram_ or expertHost_

@@ -1,0 +1,35 @@
+#version 460
+// The end of exl3_gemv_moe_pf.comp for rows whose integer sums the CPU made:
+// scale, Hadamard transform, output scale. The sums come in four parts, the
+// kernel's four waves; here too a wave scales each, and they meet in shared
+// memory. Every step that rounds is precise in both shaders, or the compiler
+// groups the products differently: the result is the kernel's to the bit.
+// Grid: (N / 128, rows, 1).
+#extension GL_EXT_control_flow_attributes : require
+#include "exl3_common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t sums, a_rec, svh, out_, rowList;
+  uint N, rowWords, phaseWords, aStrideB, outStride, outColOff;
+} p;
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer I4 { ivec4 v[]; };
+shared uint s_red[4][128];
+void main() {
+  uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID, nb = gl_WorkGroupID.x * 128u, r = gl_WorkGroupID.y;
+  uint base4 = lane * 4u;
+  uint entry = U32(p.rowList).v[r], slot = entry & 0xFFFFu, expert = entry >> 16u;
+  uint64_t rec = p.a_rec + uint64_t(slot) * uint64_t(p.aStrideB);
+  float q1 = F32(rec).v[0], sumTot = F32(rec).v[2];
+  ivec4 a = I4(p.sums + uint64_t(r * p.rowWords + sg * p.phaseWords + nb) * 4u).v[lane];
+  precise float scale = MUL1_K_INV * q1;
+  precise vec4 f = vec4(a) * scale;
+  [[unroll]] for (uint i = 0u; i < 4u; ++i) s_red[sg][base4 + i] = floatBitsToUint(f[i]);
+  barrier();
+  if (sg == 0u) {
+    uvec2 svp = V2U(p.svh + uint64_t(expert * p.N + nb) * 2u).v[lane];
+    precise vec4 v = vec4((1536.0 * MUL1_K_INV + MUL1_K_BIAS) * sumTot);
+    [[unroll]] for (uint w = 0u; w < 4u; ++w)
+      v += uintBitsToFloat(uvec4(s_red[w][base4], s_red[w][base4 + 1u], s_red[w][base4 + 2u], s_red[w][base4 + 3u]));
+    F4(p.out_ + (uint64_t(slot) * uint64_t(p.outStride) + uint64_t(p.outColOff + nb)) * 4u).v[lane] = exl3_finish(v, lane, svp);
+  }
+}

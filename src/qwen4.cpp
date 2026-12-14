@@ -52,6 +52,15 @@ struct TopkPush { uint64_t logits, sel, wts; uint32_t E, K; };
 struct H512Push { uint64_t x, signs, y; uint32_t K; };
 struct QuantMoePush { uint64_t x, signs, scaleIn, sel, scaleMap, pos, out_; uint32_t K, E, outStride; };
 struct GroupPush { uint64_t sel, cnt, off, tok, exp, pos, ind, tiles; uint32_t T, K, E, gxGu, gxDn, tm; };
+// cpuBox_: the request's number, its header, the codes and the sums of each stage
+constexpr uint64_t CpuZeroOff = 1024, CpuBadOff = 2048, CpuHeaderOff = 4096, CpuCodesGuOff = 8192,
+                   CpuCodesDnOff = CpuCodesGuOff + uint64_t(cpux::MaxRows) * 4096, CpuSumsGuOff = CpuCodesDnOff + uint64_t(cpux::MaxRows) * 512,
+                   CpuSumsDnOff = CpuSumsGuOff + uint64_t(cpux::MaxRows) * 16384, CpuBoxBytes = CpuSumsDnOff + uint64_t(cpux::MaxRows) * 32768;
+struct GroupCpuPush { uint64_t sel, cnt, off, tok, exp, pos, actExp, ind, tbl, header, rowList; uint32_t T, K, gxGu, gxDn, maxExp, maxRows; };
+struct CpuPostPush { uint64_t recA, recB, dst, rowList; uint32_t K, stride; };
+struct CpuFlagPush { uint64_t flag; uint32_t seq, pad_; };
+struct CpuFinPush { uint64_t sums, a_rec, svh, out, rowList; uint32_t N, rowWords, phaseWords, aStrideB, outStride, outColOff; };
+struct CpuCmpPush { uint64_t a, b, rowList, count; uint32_t N, pad_; };
 struct GroupSmallPfPush { uint64_t sel, cnt, off, tok, exp, pos, actExp, ind, tbl; uint32_t T, K, E, gxGu, gxDn, split; };
 struct GroupSmallPush { uint64_t sel, cnt, off, tok, exp, pos, actExp, ind; uint32_t T, K, E, gxGu, gxDn; };
 struct GemmPush { uint64_t w, a8, scaleOut, y, cnt, off, corr, tiles; uint32_t K, rows, rowsPerExpert, rowBase, T, ldy, yCol, wuStride, wuRow0; };
@@ -391,6 +400,13 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   pipe_["group"] = mk("group", sizeof(GroupPush));
   pipe_["group_small"] = mk("group_small", sizeof(GroupSmallPush));
   pipe_["group_small_pf"] = mk("group_small_pf", sizeof(GroupSmallPfPush));
+  if (const char *ce = std::getenv("ENGINE_CPU_EXPERTS"); ce && std::atoi(ce) > 0) {
+    pipe_["group_cpu"] = mk("group_cpu", sizeof(GroupCpuPush));
+    pipe_["cpu_post"] = mk("cpu_post", sizeof(CpuPostPush));
+    pipe_["cpu_flag"] = mk("cpu_flag", sizeof(CpuFlagPush));
+    pipe_["cpu_fin"] = mk("cpu_fin", sizeof(CpuFinPush));
+    pipe_["cpu_cmp"] = mk("cpu_cmp", sizeof(CpuCmpPush));
+  }
   pipe_["logprob"] = mk("logprob", sizeof(LogprobPush));
   pipe_["mtp_argmax_p1"] = mk("mtp_argmax_p1", sizeof(MtpArgmaxP1Push));
   pipe_["mtp_argmax_p2"] = mk("mtp_argmax_p2", sizeof(MtpArgmaxP2Push));
@@ -525,6 +541,7 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   if (gpu_.verified_uploads())
     std::fprintf(stderr, "uploads: %llu read back, %llu lost\n", (unsigned long long)gpu_.verified_uploads(),
                  (unsigned long long)gpu_.lost_uploads());
+  qwen4_cpu_setup();
   if (opt_.verbose)
     std::fprintf(stderr,
                  "qwen4: %u layers (%u GDN + %u QSA%s), resident %.2f GiB, state %.1f MiB, kv %.1f MiB (%u pos%s)\n",
@@ -1069,6 +1086,9 @@ void Model::qwen4_place_experts() {
   // until the budget is spent or an allocation fails (small, so that the least
   // used can be given back one at a time when the KV cache grows); the rest
   // into host arenas of up to 1 GiB.
+  // Memory the CPU can read at speed (18.7 GB/s a thread against 0.4): the card
+  // reads it 4-5% slower, so only for the CPU's sake.
+  expertHostCached_ = pipe_.count("group_cpu") || (std::getenv("ENGINE_HOST_CACHED") && std::getenv("ENGINE_HOST_CACHED")[0] == '1');
   const uint64_t cap = 1ull << 30;
   uint64_t vramCap = 128ull << 20;
   if (const char *r = std::getenv("ENGINE_EXPERT_ARENA_MIB"); r && r[0])
@@ -1127,7 +1147,7 @@ void Model::qwen4_place_experts() {
   const size_t inVram = next;
   while (next < units.size()) {
     auto [end, bytes] = take(cap);
-    vk::Buffer h = gpu_.alloc_shared(bytes, "expert arena (host)");
+    vk::Buffer h = gpu_.alloc_shared(bytes, "expert arena (host)", expertHostCached_);
     fill(next, end, h, static_cast<uint8_t *>(h.map), false, uint32_t(expertHost_.size()));
     expertHost_.push_back(h);
     next = end;
@@ -1198,7 +1218,7 @@ bool Model::qwen4_demote_experts() {
     return false;
   const uint32_t last = uint32_t(expertVram_.size() - 1);
   vk::Buffer v = expertVram_.back();
-  vk::Buffer h = gpu_.alloc_shared(v.size, "expert arena (host)");
+  vk::Buffer h = gpu_.alloc_shared(v.size, "expert arena (host)", expertHostCached_);
   gpu_.begin();
   gpu_.copy(v, 0, h, 0, v.size);
   gpu_.submit_wait();
@@ -1841,7 +1861,10 @@ void Model::qwen4_alloc_batch() {
   region("off", c.experts * 4);
   region("actExp", c.experts * 4);
   region("tiles", (c.experts + (B * E) / 64 + 64) * 4);
-  region("ind", 12 * 4);
+  region("ind", 24 * 4);
+  region("cpuRows", cpux::MaxRows * 4);
+  region("cpuBad", 8);
+  region("cpuChk", std::getenv("ENGINE_CPU_CHECK") ? uint64_t(MaxVerify) * c.topK * std::max(2 * c.expertFf, c.hidden) * 4 : 4);
   region("rtok", B * E * 4);
   region("rexp", B * E * 4);
   region("pos", B * E * 4);
@@ -2840,7 +2863,13 @@ void Model::qwen4_layer_verify(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t 
   // (gate and up 12.4 -> 14.2 ms a round; last is as slow): bus reads hold up the
   // VRAM reads beside them least when they are spread among them.
   const bool onePass = isExl3Moe && !exl3_moe_res() && pipe_.count("exl3_moe_" + std::to_string(gw.exl3Bits) + "_s") != 0;
-  if (onePass) {
+  const bool cpu = onePass && cpuPool_ && cpuSeq_ != 0;
+  const uint64_t box = cpu ? cpuBox_.address : 0;
+  if (cpu) {
+    GroupCpuPush gr{R("sel"), R("cnt"), R("off"), R("rtok"), R("rexp"), R("pos"), R("actExp"), R("ind"), addr(gw.core),
+                    box + CpuHeaderOff, R("cpuRows"), Tn, E, gxGu, gxDn, cpuMaxExperts_, cpuMaxRows_};
+    gpu_.dispatch(pipe_.at("group_cpu"), gr, 1);
+  } else if (onePass) {
     static const bool hostFirst = [] { const char *e = std::getenv("ENGINE_HOST_FIRST"); return e && e[0] == '1'; }();
     GroupSmallPfPush gr{R("sel"), R("cnt"), R("off"), R("rtok"), R("rexp"), R("pos"), R("actExp"), R("ind"),
                         addr(gw.core), Tn, E, c.experts, gxGu, gxDn, hostFirst && expertTbl_.buffer ? 1u : 0u};
@@ -2885,14 +2914,50 @@ void Model::qwen4_layer_verify(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t 
         gpu_.dispatch_indirect(pipe_.at(portable), gb, batch_, boff_["ind"] + (down ? 12 : 0));
       }
     };
-    for (uint32_t list = 0; list < 2; ++list) {
+    // The CPU's part: its rows' codes go to host memory, then the request's number.
+    auto cpuPost = [&](bool down) {
+      CpuPostPush cp{down ? R("rece") : receG, down ? 0ull : receU, box + (down ? CpuCodesDnOff : CpuCodesGuOff), R("cpuRows"),
+                     down ? F : H, Rec4k};
+      gpu_.dispatch_indirect(pipe_.at("cpu_post"), cp, batch_, boff_["ind"] + 12 * 4);
+      gpu_.host_barrier();
+      gpu_.barrier();
+      gpu_.dispatch(pipe_.at("cpu_flag"), CpuFlagPush{box, cpuSeq_ + 2 * i + (down ? 1u : 0u), 0u}, 1);
+      gpu_.host_barrier();
+    };
+    // Its sums are in: the card finishes those rows.
+    auto cpuFinish = [&](const sq::Weight &w, uint64_t recs, uint64_t out, uint32_t N, uint32_t width, uint32_t colOff, bool down) {
+      CpuFinPush cf{box + (down ? CpuSumsDnOff : CpuSumsGuOff) + uint64_t(colOff) * 4, recs, addr(w.svh), out, R("cpuRows"),
+                    N, 4 * width, width, Rec4k, width, colOff};
+      gpu_.dispatch_indirect(pipe_.at("cpu_fin"), cf, batch_, boff_["ind"] + (down ? 18 : 15) * 4);
+    };
+    auto cpuCompare = [&](uint64_t out, uint32_t width) {
+      gpu_.barrier();
+      gpu_.dispatch_indirect(pipe_.at("cpu_cmp"), CpuCmpPush{out, R("cpuChk"), R("cpuRows"), R("cpuBad"), width, 0u}, batch_,
+                             boff_["ind"] + 12 * 4);
+    };
+    if (cpu) cpuPost(false);
+    for (uint32_t list = cpu ? 1u : 0u; list < 2; ++list) {
       experts(gw, gPipe, receG, R("gu"), H, F, gStrideB, 2 * F, 0u, false, list);
       experts(uw, gPipe, receU, R("gu"), H, F, gStrideB, 2 * F, F, false, list);
+    }
+    if (cpu && cpuCheck_) {
+      experts(gw, gPipe, receG, R("cpuChk"), H, F, gStrideB, 2 * F, 0u, false, 0);
+      experts(uw, gPipe, receU, R("cpuChk"), H, F, gStrideB, 2 * F, F, false, 0);
     }
     GemvI8BPush gsg{addr(sgw.core), R("recd"), addr(sgw.outputScale), R("gus"), H, 2 * F, Rec4k, 2 * F};
     gpu_.dispatch(i8Bt, gsg, (2 * F + 3) / 4);
     gpu_.barrier();
-    stamp("moe.gateup");
+    if (cpu) {
+      stamp("moe.gateup");
+      gpu_.wait_event(cpuEvents_[2 * i]);
+      cpuFinish(gw, receG, R("gu"), F, 2 * F, 0u, false);
+      cpuFinish(uw, receU, R("gu"), F, 2 * F, F, false);
+      if (cpuCheck_) cpuCompare(R("gu"), 2 * F);
+      gpu_.barrier();
+      stamp("cpu.gateup");
+    } else {
+      stamp("moe.gateup");
+    }
 
     Exl3QuantPush qd{R("gu"), addr(dw.suh), R("rexp"), 0, R("rece"), F, 2 * F, Rec4k, 0};
     gpu_.dispatch(pipe_.at(q512), qd, Tn * E);
@@ -2901,12 +2966,24 @@ void Model::qwen4_layer_verify(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t 
     gpu_.barrier();
     stamp("moe.quant2");
 
-    for (uint32_t list = 0; list < 2; ++list)
+    if (cpu) cpuPost(true);
+    for (uint32_t list = cpu ? 1u : 0u; list < 2; ++list)
       experts(dw, dPipe, R("rece"), R("yd"), F, H, dStrideB, H, 0u, true, list);
+    if (cpu && cpuCheck_)
+      experts(dw, dPipe, R("rece"), R("cpuChk"), F, H, dStrideB, H, 0u, true, 0);
     GemvI8BPush gsd{addr(sdw.core), R("recd"), addr(sdw.outputScale), R("ys"), F, H, Rec4k, H};
     gpu_.dispatch(i8Bt, gsd, (H + 3) / 4);
     gpu_.barrier();
-    stamp("moe.down");
+    if (cpu) {
+      stamp("moe.down");
+      gpu_.wait_event(cpuEvents_[2 * i + 1]);
+      cpuFinish(dw, R("rece"), R("yd"), H, H, 0u, true);
+      if (cpuCheck_) cpuCompare(R("yd"), H);
+      gpu_.barrier();
+      stamp("cpu.down");
+    } else {
+      stamp("moe.down");
+    }
   } else {
     QuantPush q1{R("xrot"), 0, addr(gw.inputScale), R("rexp"), scale_map(gw), R("rtok"),
                  R("rece"), H, H, 0, 0, Rec4k};
@@ -4086,6 +4163,77 @@ void Model::qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<Im
   }
 }
 
+// ---- Experts on the CPU (cpu_experts.hpp) ----
+
+void Model::qwen4_cpu_setup() {
+  const char *e = std::getenv("ENGINE_CPU_EXPERTS");
+  const auto &c = ck_.config();
+  if (!pipe_.count("group_cpu") || !expertTbl_.buffer || !pipe_.count("exl3_moe_3_s"))
+    return;
+  const sq::Weight &w = ck_.weight(T4(0) + "moe.experts.0.gate");
+  if (w.exl3Bits != 3 || c.hidden != 2048 || c.expertFf != 512 || exl3_moe_res()) {
+    std::fprintf(stderr, "cpu experts: only for 3-bit experts of 2048 x 512; off\n");
+    return;
+  }
+  auto num = [](const char *name, uint32_t dflt, uint32_t most) {
+    const char *v = std::getenv(name);
+    return std::min(most, v && v[0] ? uint32_t(std::atoi(v)) : dflt);
+  };
+  cpuMaxExperts_ = num("ENGINE_CPU_MAX", cpux::MaxExperts, cpux::MaxExperts); // a layer's most; the rest crosses the bus
+  cpuMaxRows_ = num("ENGINE_CPU_MAX_ROWS", cpux::MaxRows, cpux::MaxRows);
+  cpuCheck_ = std::getenv("ENGINE_CPU_CHECK") != nullptr;
+  cpuBox_ = gpu_.alloc_host(CpuBoxBytes, "cpu experts");
+  std::memset(cpuBox_.map, 0, cpuBox_.size);
+  cpuEvents_.resize(size_t(c.layers) * 2);
+  VkEventCreateInfo eci{VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
+  for (VkEvent &ev : cpuEvents_)
+    if (vkCreateEvent(gpu_.device_handle(), &eci, nullptr, &ev) != VK_SUCCESS)
+      throw sq::Error("vkCreateEvent failed");
+  const uint32_t X = c.experts;
+  cpuPool_ = std::make_unique<cpux::Pool>(
+      gpu_.device_handle(), num("ENGINE_CPU_EXPERTS", 0, 64), static_cast<const volatile uint32_t *>(cpuBox_.map), c.hidden,
+      c.expertFf, [this, X](uint32_t l, uint32_t x, uint32_t part) {
+        const ExpertUnit &u = expertUnit_[size_t(l) * X + x];
+        return reinterpret_cast<const uint32_t *>(static_cast<const uint8_t *>(expertHost_[u.arena].map) + u.off[part]);
+      });
+  if (opt_.verbose)
+    std::fprintf(stderr, "cpu experts: %s threads, up to %u experts a layer\n", e, cpuMaxExperts_);
+}
+
+// The requests the coming verify step will make, one for gate and up and one for
+// down in every layer, and their events unset.
+void Model::qwen4_cpu_arm() {
+  if (!cpuPool_)
+    return;
+  const uint32_t layers = ck_.config().layers;
+  static uint32_t next = 1;
+  if (next > 0xF0000000u) next = 1;
+  cpuSeq_ = next;
+  next += layers * 2;
+  auto *m = static_cast<uint8_t *>(cpuBox_.map);
+  std::vector<cpux::Stage> st(size_t(layers) * 2);
+  for (uint32_t i = 0; i < st.size(); ++i) {
+    vkResetEvent(gpu_.device_handle(), cpuEvents_[i]);
+    const bool down = i & 1;
+    st[i] = {cpuEvents_[i], cpuSeq_ + i, i / 2, down, reinterpret_cast<const cpux::Header *>(m + CpuHeaderOff),
+             reinterpret_cast<const int8_t *>(m + (down ? CpuCodesDnOff : CpuCodesGuOff)),
+             reinterpret_cast<int32_t *>(m + (down ? CpuSumsDnOff : CpuSumsGuOff))};
+  }
+  cpuPool_->arm(std::move(st));
+}
+
+void Model::qwen4_cpu_stop() {
+  if (!cpuPool_)
+    return;
+  cpuPool_->finish();
+  cpuSeq_ = 0;
+  if (cpuCheck_) {
+    const auto *n = reinterpret_cast<const uint32_t *>(static_cast<const uint8_t *>(cpuBox_.map) + CpuBadOff);
+    cpuWrongValues_ += n[0];
+    cpuCheckedValues_ += n[1];
+  }
+}
+
 void Model::qwen4_verify_forward(const std::vector<uint32_t> &tokens,
                                  std::vector<std::vector<float>> &outLogits) {
 #ifdef _WIN32
@@ -4121,12 +4269,14 @@ void Model::qwen4_verify_forward(const std::vector<uint32_t> &tokens,
     pleTable_->gather(tokens.data(), Tn, pleTokenRing_, pleHost);
   }
 
+  qwen4_cpu_arm();
   stamps_.clear();
   timing_.clear();
   if (overlapPle) gpu_.begin_aux();
   else gpu_.begin();
   stamp("start");
   gpu_.copy(io_, ioEmbedOff_, batch_, boff_["mtp_emb"], uint64_t(Tn) * H * 4);
+  if (cpuCheck_) gpu_.copy(cpuBox_, CpuZeroOff, batch_, boff_["cpuBad"], 8);
   if (pleTable_ && !overlapPle) gpu_.copy(io_, pleIoOff, batch_, boff_["ple_emb"], uint64_t(Tn) * H * 4);
   gpu_.barrier();
   HcReplicatePush rp{batch_.address + boff_["mtp_emb"], batch_.address + boff_["res"], H, 0u};
@@ -4166,9 +4316,11 @@ void Model::qwen4_verify_forward(const std::vector<uint32_t> &tokens,
   gpu_.copy(batch_, boff_["res"], specHiddens_, 0, uint64_t(Tn) * HCD * 4);
   qwen4_head(batch_.address + boff_["xn"], Tn, io_.address + ioLogitsOff_, false, true);
   stamp("head");
+  if (cpuCheck_) gpu_.copy(batch_, boff_["cpuBad"], cpuBox_, CpuBadOff, 8);
   gpu_.host_barrier();
   gpu_.submit_wait();
   collect_timing();
+  qwen4_cpu_stop();
 
   lastVerifyT_ = Tn;
   // The picks are in: swap experts on the copy queue while the CPU samples and

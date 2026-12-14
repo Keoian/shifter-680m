@@ -540,9 +540,11 @@ Buffer Gpu::alloc_local(std::size_t bytes, const char *what, uint64_t keepFree) 
               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
 }
 
-Buffer Gpu::alloc_shared(std::size_t bytes, const char *what) {
+Buffer Gpu::alloc_shared(std::size_t bytes, const char *what, bool cpuReads) {
   bytes = (bytes + 255) & ~std::size_t(255);
-  Buffer b = make(bytes, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+  Buffer b = make(bytes,
+                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                      (cpuReads ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT : 0),
                   UINT32_MAX, what, false, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
   if (!b.buffer)
     throw Error(std::string("out of host memory allocating ") + what + " (" +
@@ -939,6 +941,14 @@ void Gpu::barrier() {
   di.memoryBarrierCount = 1;
   di.pMemoryBarriers = &mb;
   vkCmdPipelineBarrier2(cmd_, &di);
+}
+
+void Gpu::wait_event(VkEvent e) {
+  VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+  mb.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+  mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+  vkCmdWaitEvents(cmd_, 1, &e, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 1, &mb, 0, nullptr, 0,
+                  nullptr);
 }
 
 void Gpu::host_barrier() {

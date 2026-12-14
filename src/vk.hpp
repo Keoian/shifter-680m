@@ -78,7 +78,8 @@ public:
   // alloc() is system RAM across the bus.
   Buffer alloc_local(std::size_t bytes, const char *what, uint64_t keepFree = 0);
   // System RAM the GPU can read (not device-local), persistently mapped.
-  Buffer alloc_shared(std::size_t bytes, const char *what);
+  // Write-combined unless cpuReads: the CPU reads that at a fraction of the speed.
+  Buffer alloc_shared(std::size_t bytes, const char *what, bool cpuReads = false);
   // Budget minus usage of the largest device-local heap (VK_EXT_memory_budget;
   // heap size minus this process's allocations without it).
   uint64_t device_local_free() const;
@@ -131,6 +132,10 @@ public:
                 uint32_t gz = 1);
   void dispatch_indirect(const Pipeline &p, const void *push, const Buffer &buf, std::size_t off);
   void barrier(); // compute -> compute/transfer memory barrier
+  // The command processor waits until the CPU has set `e`, then shaders see what
+  // the CPU wrote before it. Whoever records this must see to it that the event
+  // is set whatever happens: the card waits for it without a limit.
+  void wait_event(VkEvent e);
   // For benchmarks that record what this class has no call for.
   VkDevice device_handle() const { return device_; }
   VkCommandBuffer command_buffer() const { return cmd_; }

@@ -73,13 +73,129 @@ static void run(vk::Gpu &gpu, const vk::Pipeline &pipe, const vk::Buffer &box, u
   std::fflush(stdout);
 }
 
+// The same hand-over the way games do it: every piece of work behind a wait is a
+// submission of its own, queued at once, that the system holds back until the CPU
+// signals a timeline semaphore. The card never waits inside a job, so nothing
+// runs into the driver's 2 s limit, whatever becomes of the process.
+static void run_queued(vk::Gpu &gpu, const vk::Pipeline &pipe, const vk::Buffer &box, uint32_t L, bool wait) {
+  auto *v = static_cast<volatile uint32_t *>(box.map);
+  VkDevice dev = gpu.device_handle();
+  const uint32_t family = 1; // AMD: graphics, compute, copy; the one vk::Gpu uses
+  VkQueue q;
+  vkGetDeviceQueue(dev, family, 0, &q);
+  VkSemaphoreTypeCreateInfo sti{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+  sti.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+  VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &sti};
+  VkSemaphore sem;
+  vkCreateSemaphore(dev, &sci, nullptr, &sem);
+  VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+  pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+  pci.queueFamilyIndex = family;
+  VkCommandPool pool;
+  vkCreateCommandPool(dev, &pci, nullptr, &pool);
+  std::vector<VkCommandBuffer> cb(L);
+  VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, L};
+  vkAllocateCommandBuffers(dev, &ai, cb.data());
+  VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+  VkFence fence;
+  vkCreateFence(dev, &fci, nullptr, &fence);
+  uint64_t base = 0;
+  std::vector<double> times, submits;
+  uint32_t wrong = 0, late = 0;
+  for (int rep = 0; rep < 15; ++rep) {
+    std::memset(box.map, 0, 4096);
+    for (uint32_t n = 1; n <= L; ++n) {
+      VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+      vkBeginCommandBuffer(cb[n - 1], &bi);
+      vkCmdBindPipeline(cb[n - 1], VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
+      const Push p{box.address, n, 0};
+      vkCmdPushConstants(cb[n - 1], pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof p, &p);
+      vkCmdDispatch(cb[n - 1], 1, 1, 1);
+      VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+      mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+      mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+      vkCmdPipelineBarrier(cb[n - 1], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+      vkEndCommandBuffer(cb[n - 1]);
+    }
+    const auto t0 = clk::now();
+    const VkPipelineStageFlags at = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    for (uint32_t n = 1; n <= L; ++n) { // job n waits for the answer to request n - 1
+      const uint64_t need = base + n - 1;
+      VkTimelineSemaphoreSubmitInfo ti{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+      ti.waitSemaphoreValueCount = 1;
+      ti.pWaitSemaphoreValues = &need;
+      VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+      if (wait && n > 1) {
+        si.pNext = &ti;
+        si.waitSemaphoreCount = 1;
+        si.pWaitSemaphores = &sem;
+        si.pWaitDstStageMask = &at;
+      }
+      si.commandBufferCount = 1;
+      si.pCommandBuffers = &cb[n - 1];
+      vkQueueSubmit(q, 1, &si, n == L ? fence : VK_NULL_HANDLE);
+    }
+    submits.push_back(std::chrono::duration<double>(clk::now() - t0).count());
+    uint32_t seen = 0;
+    while (wait && seen < L) {
+      uint32_t n = v[0];
+      const bool giveUp = clk::now() - t0 > std::chrono::milliseconds(500);
+      if (giveUp) n = L, ++late;
+      if (n > seen) {
+        v[32] = n + 1000;
+        _mm_sfence();
+        seen = n;
+        VkSemaphoreSignalInfo ss{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, nullptr, sem, base + n};
+        vkSignalSemaphore(dev, &ss);
+      }
+      _mm_pause();
+    }
+    while (vkGetFenceStatus(dev, fence) == VK_NOT_READY) _mm_pause();
+    times.push_back(std::chrono::duration<double>(clk::now() - t0).count());
+    vkResetFences(dev, 1, &fence);
+    if (wait) base += L;
+    for (uint32_t n = 2; wait && n <= L; ++n) wrong += v[64 + n] != n - 1 + 1000;
+  }
+  vkDestroyFence(dev, fence, nullptr);
+  vkDestroyCommandPool(dev, pool, nullptr);
+  vkDestroySemaphore(dev, sem, nullptr);
+  std::sort(times.begin(), times.end());
+  std::sort(submits.begin(), submits.end());
+  std::printf("%2u queued jobs, %-24s median %.3f ms (%.1f us each; best %.3f ms), %.3f ms of it submitting", L,
+              wait ? "held for the CPU:" : "nobody waiting:", times[7] * 1e3, times[7] * 1e6 / L, times[0] * 1e3, submits[7] * 1e3);
+  if (wait) std::printf(", stale answers %u, gave up %u", wrong, late);
+  std::printf("\n");
+  std::fflush(stdout);
+}
+
+// What the CPU reads a second from the two kinds of memory the card can read.
+static void cpu_reads(vk::Gpu &gpu) {
+  for (bool cached : {false, true}) {
+    vk::Buffer b = gpu.alloc_shared(size_t(64) << 20, "cpu read test", cached);
+    std::memset(b.map, 1, b.size);
+    _mm_sfence();
+    const auto *p = static_cast<const char *>(b.map);
+    const size_t n = cached ? b.size : b.size / 16;
+    const auto t0 = clk::now();
+    __m256i s = _mm256_setzero_si256();
+    for (size_t i = 0; i < n; i += 32) s = _mm256_add_epi8(s, _mm256_load_si256(reinterpret_cast<const __m256i *>(p + i)));
+    const double t = std::chrono::duration<double>(clk::now() - t0).count();
+    std::printf("one CPU thread reads %s memory at %.2f GB/s (%d)\n", cached ? "cached" : "write-combined", double(n) / t / 1e9,
+                _mm256_extract_epi8(s, 0) & 1);
+    gpu.free(b);
+  }
+}
+
 int main(int argc, char **argv) {
   vk::Gpu gpu;
+  cpu_reads(gpu);
   auto pipe = gpu.pipeline("build/spv/handoff.spv", sizeof(Push), {});
   vk::Buffer box = gpu.alloc_host(4096, "handoff");
   for (uint32_t L : argc > 1 ? std::vector<uint32_t>{uint32_t(std::min(900, std::atoi(argv[1])))} : std::vector<uint32_t>{1u, 40u}) {
     run(gpu, pipe, box, L, false);
     run(gpu, pipe, box, L, true);
+    run_queued(gpu, pipe, box, L, false);
+    run_queued(gpu, pipe, box, L, true);
   }
   return 0;
 }

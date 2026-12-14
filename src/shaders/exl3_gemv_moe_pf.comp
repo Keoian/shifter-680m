@@ -106,7 +106,7 @@ void main() {
       uint64_t col = uint64_t(expert * p.N + nb0 * 16u) * 2u;
       uvec2 svp = V2U(p.svh + col).v[lane];
       uint base4 = lane * 4u;
-      vec4 v = vec4((1536.0 * MUL1_K_INV + MUL1_K_BIAS) * sumTot);
+      precise vec4 v = vec4((1536.0 * MUL1_K_INV + MUL1_K_BIAS) * sumTot);
       if (UNSIGNED_ != 0u) {
         ivec4 a = ivec4(0);
         [[unroll]] for (uint w = 0u; w < 4u; ++w)
@@ -119,10 +119,8 @@ void main() {
         [[unroll]] for (uint w = 0u; w < 4u; ++w)
           v += uintBitsToFloat(uvec4(s_red[t][w][base4], s_red[t][w][base4 + 1u], s_red[t][w][base4 + 2u], s_red[t][w][base4 + 3u]));
       }
-      had128_wave(v, lane);
-      v *= vec4(unpackHalf2x16(svp.x), unpackHalf2x16(svp.y));
       uint64_t outPtr = p.out_ + (uint64_t(slot) * uint64_t(p.outStride) + uint64_t(p.outColOff) + uint64_t(nb0 * 16u)) * 4u;
-      F4(outPtr).v[lane] = v;
+      F4(outPtr).v[lane] = exl3_finish(v, lane, svp);
     }
     done += n;
     if (done < nTok) barrier();

@@ -1,0 +1,16 @@
+#version 460
+// ENGINE_CPU_CHECK: counts the values of the CPU's rows that are not the card's
+// own, bit for bit. A group a row.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P { uint64_t a, b, rowList, count; uint N, pad_; } p;
+void main() {
+  uint slot = U32(p.rowList).v[gl_WorkGroupID.x] & 0xFFFFu, bad = 0u;
+  for (uint i = gl_LocalInvocationID.x; i < p.N; i += 256u)
+    bad += U32(p.a).v[slot * p.N + i] != U32(p.b).v[slot * p.N + i] ? 1u : 0u;
+  bad = subgroupAdd(bad);
+  if (gl_SubgroupInvocationID == 0u) {
+    if (bad != 0u) atomicAdd(U32(p.count).v[0], bad);
+    if (gl_SubgroupID == 0u) atomicAdd(U32(p.count).v[1], p.N);
+  }
+}

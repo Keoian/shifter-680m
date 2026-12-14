@@ -18,7 +18,7 @@ type src\*.hpp compat\win\*.h compat\win\sys\*.h 2>nul > build\headers.now
 fc /b build\headers.now build\headers.last >nul 2>&1 || set "ALLARG=all"
 set OBJS=
 "%CLANGXX%" %FLAGS% -c compat/win/win_compat.cpp -o build/win_compat.o || exit /b 1
-for %%s in (vk checkpoint exl3_loader model prefill inkling qwen4 vision dspark spec sampler serve main) do (
+for %%s in (vk checkpoint exl3_loader model prefill inkling cpu_experts qwen4 vision dspark spec sampler serve main) do (
   set "OBJS=!OBJS! build/%%s.o"
   set BUILD_IT=0
   if not exist build\%%s.o set BUILD_IT=1

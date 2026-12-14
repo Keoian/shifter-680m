@@ -96,6 +96,22 @@ void had128_wave(inout vec4 v, uint lane) {
   v *= 0.08838834764831845; // 1 / sqrt(128)
 }
 
+// had128_wave and the output scale, every step in a fixed order (precise): for
+// results that two shaders must agree on to the bit, the card's expert kernel
+// and the finish of the CPU's experts.
+vec4 exl3_finish(vec4 x, uint lane, uvec2 svp) {
+  precise vec4 a = vec4(x.x + x.y, x.x - x.y, x.z + x.w, x.z - x.w);
+  precise vec4 v = vec4(a.x + a.z, a.y + a.w, a.x - a.z, a.y - a.w);
+  [[unroll]] for (uint mask = 1u; mask <= 16u; mask <<= 1u) {
+    vec4 o = subgroupShuffleXor(v, mask);
+    precise vec4 n = (lane & mask) != 0u ? (o - v) : (v + o);
+    v = n;
+  }
+  precise vec4 h = v * 0.08838834764831845; // 1 / sqrt(128)
+  precise vec4 r = h * vec4(unpackHalf2x16(svp.x), unpackHalf2x16(svp.y));
+  return r;
+}
+
 // Compact EXL3 quantized activation record (fits inside Rec4k = 4608 B for K <= 2048):
 //   [0..3]     float q1
 //   [4..7]     float q2

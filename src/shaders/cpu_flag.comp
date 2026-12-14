@@ -1,0 +1,6 @@
+#version 460
+// The request is in place: its number, after a barrier behind its data.
+#include "common.glsl"
+layout(local_size_x = 1) in;
+layout(push_constant, scalar) uniform P { uint64_t flag; uint seq, pad_; } p;
+void main() { U32(p.flag).v[0] = p.seq; }

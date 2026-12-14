@@ -1,0 +1,80 @@
+#version 460
+// group_small_pf.comp with the CPU taking part (src/cpu_experts.hpp): of the
+// active experts in host memory, up to maxExp with up to maxRows rows go to the
+// CPU, the ones the fewest tokens picked first: a trip over the bus costs the
+// same however many tokens use the expert, the CPU's work grows with them.
+// All others stay with the card, in one list in order of their number.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t sel, cnt, off, tok, exp_, pos, actExp, ind, tbl, header, rowList;
+  uint T, K, gxGu, gxDn, maxExp, maxRows;
+} p;
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer Tbl { uvec2 v[]; };
+shared uint c[256], cur[256], host[256], tots[8];
+
+uint total; // of scan()'s argument over all 256 lanes
+uint scan(uint x) {
+  uint before = subgroupExclusiveAdd(x), mine = subgroupAdd(x);
+  if (gl_SubgroupInvocationID == 0u) tots[gl_SubgroupID] = mine;
+  barrier();
+  total = 0u;
+  for (uint i = 0u; i < 8u; ++i) {
+    if (i < gl_SubgroupID) before += tots[i];
+    total += tots[i];
+  }
+  barrier();
+  return before;
+}
+
+void main() {
+  uint e = gl_SubgroupID * 32u + gl_SubgroupInvocationID;
+  c[e] = 0u;
+  barrier();
+  uint n = p.T * p.K;
+  for (uint a = e; a < n; a += 256u) atomicAdd(c[U32(p.sel).v[a]], 1u);
+  barrier();
+  uint ce = c[e];
+  bool inHost = ce > 0u && (Tbl(p.tbl).v[e].x & 1u) != 0u;
+  uint b1 = scan(ce | (inHost ? 1u << 16u : 0u));
+  uint o = b1 & 0xFFFFu, nHost = total >> 16u;
+  cur[e] = o;
+  uint key = ce << 8u | e; // fewest tokens first
+  if (inHost) host[b1 >> 16u] = key;
+  barrier();
+  uint rank = 0u, row = 0u;
+  if (inHost)
+    for (uint j = 0u; j < nHost; ++j)
+      if (host[j] < key) { ++rank; row += host[j] >> 8u; }
+  bool cpu = inHost && rank < p.maxExp && row + ce <= p.maxRows;
+  uint b2 = scan((ce > 0u && !cpu ? 1u : 0u) | (cpu ? 1u << 10u | ce << 20u : 0u));
+  uint nGpu = total & 1023u, nCpu = (total >> 10u) & 1023u, nRows = total >> 20u;
+  if (ce > 0u) {
+    U32(p.cnt).v[e] = ce;
+    U32(p.off).v[e] = o;
+    U32(p.actExp).v[cpu ? rank : 128u + (b2 & 1023u)] = e;
+  }
+  if (cpu) {
+    U32(p.header).v[16u + rank] = e | ce << 16u;
+    for (uint t = 0u; t < ce; ++t) U32(p.rowList).v[row + t] = (o + t) | e << 16u;
+  }
+  if (e == 0u) {
+    U32(p.header).v[0] = nCpu;
+    U32(p.header).v[1] = nRows;
+  }
+  if (e < 7u) { // gate/up and down of the CPU's experts (checks), of the card's; post; finish gate/up, down
+    uvec2 a = e == 0u ? uvec2(p.gxGu, nCpu) : e == 1u ? uvec2(p.gxGu, nGpu) : e == 2u ? uvec2(p.gxDn, nCpu)
+            : e == 3u ? uvec2(p.gxDn, nGpu) : e == 4u ? uvec2(nRows, 1u) : uvec2(e == 5u ? p.gxGu : p.gxDn, nRows);
+    U32(p.ind).v[e * 3u] = a.x;
+    U32(p.ind).v[e * 3u + 1u] = a.y;
+    U32(p.ind).v[e * 3u + 2u] = 1u;
+  }
+  barrier();
+  for (uint a = e; a < n; a += 256u) {
+    uint ex = U32(p.sel).v[a];
+    uint r = atomicAdd(cur[ex], 1u);
+    U32(p.tok).v[r] = a / p.K;
+    U32(p.exp_).v[r] = ex;
+    U32(p.pos).v[a] = r;
+  }
+}

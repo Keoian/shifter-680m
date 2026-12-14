@@ -1,0 +1,16 @@
+#version 460
+// The activation codes of the CPU's rows, into host memory. A group a row.
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t recA, recB, dst, rowList; // recB: up's records beside gate's, or 0
+  uint K, stride;
+} p;
+void main() {
+  uint i = gl_LocalInvocationID.x, r = gl_WorkGroupID.x;
+  if (i >= p.K / 16u) return;
+  uint64_t src = uint64_t(U32(p.rowList).v[r] & 0xFFFFu) * p.stride + 16u;
+  uint64_t dst = p.dst + uint64_t(r) * p.K * (p.recB != 0ul ? 2u : 1u);
+  V4(dst).v[i] = V4(p.recA + src).v[i];
+  if (p.recB != 0ul) V4(dst + p.K).v[i] = V4(p.recB + src).v[i];
+}
