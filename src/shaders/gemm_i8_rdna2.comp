@@ -1,5 +1,5 @@
 #version 460
-// RDNA2 (gfx1033, no VK_KHR_cooperative_matrix) dense INT8 prefill GEMM:
+// RDNA2 (gfx1035, no VK_KHR_cooperative_matrix) dense INT8 prefill GEMM:
 // 128 columns x 64 tokens, 256 threads = 8 Wave32.
 //
 // Same global loads, LDS staging (72-byte conflict-free rows), outlier

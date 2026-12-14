@@ -1,5 +1,5 @@
 #version 460
-// RDNA2 (gfx1033, no VK_KHR_cooperative_matrix) Wave32 FP32-FMA ViT GEMM.
+// RDNA2 (gfx1035, no VK_KHR_cooperative_matrix) Wave32 FP32-FMA ViT GEMM.
 //   Y[t, r] = sum_k W[r, k] * X[t, k] + (bias ? bias[r] : 0)
 //             + (residual ? residual[t, r] : 0)
 // Same 56-byte VitGemmPush interface as vit_gemm_f16.comp. The RDNA2 grid is

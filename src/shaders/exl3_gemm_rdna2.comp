@@ -1,5 +1,5 @@
 #version 460
-// RDNA2 (gfx1033, no VK_KHR_cooperative_matrix) EXL3 mul1 fused INT8 prefill
+// RDNA2 (gfx1035, no VK_KHR_cooperative_matrix) EXL3 mul1 fused INT8 prefill
 // MoE GEMM + fused H128 * svh. Same trellis decode, compacted 1D MoE tile
 // lists, outColOff and OUT_FP16 handling as exl3_gemm.comp; the cooperative
 // matrix 16x16x16 INT8 multiply is rewritten as a Wave32 dp4a micro-kernel.

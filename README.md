@@ -1,8 +1,8 @@
 # shifter-680m
 
 A fork of **[`busterwood/shifter-780m`](https://github.com/busterwood/shifter-780m)** that ports
-Shifter's pure-Vulkan engine to **AMD RDNA2** GPUs, headlined by the **Radeon 680M (`gfx1033`,
-12 CUs)**. RDNA2 has no `VK_KHR_cooperative_matrix`, so this fork adds Wave32 fallback shaders
+Shifter's pure-Vulkan engine to **AMD RDNA2** GPUs, headlined by the **Radeon 680M (`gfx1035`,
+Rembrandt, 12 CUs)**. RDNA2 has no `VK_KHR_cooperative_matrix`, so this fork adds Wave32 fallback shaders
 for prefill, attention, EXL3 GEMM, and the ViT vision path, gated behind
 `cooperativeMatrix == false` so the upstream RDNA3/WMMA code paths are left untouched.
 
@@ -27,7 +27,7 @@ narrower PR #11, which is closed).
 
 | | Upstream `shifter-780m` | This fork `shifter-680m` |
 |---|---|---|
-| Target GPU | Radeon 780M / `gfx1103` (**RDNA3**, WMMA) | Radeon 680M / `gfx1033` (**RDNA2**, no cooperative matrix) |
+| Target GPU | Radeon 780M / `gfx1103` (**RDNA3**, WMMA) | Radeon 680M / `gfx1035` (**RDNA2**, no cooperative matrix) |
 | Compute path | `VK_KHR_cooperative_matrix` WMMA shaders | Wave32 `dp4a`/FP32-FMA `*_rdna2.comp` fallbacks |
 | Prefill attention | transposed WMMA FlashAttention | dense + grouped sparse-QSA FlashAttention, `BM=16`/`BN=64`, `D=256` |
 | EXL3 / INT8 / BF16 GEMM | WMMA tiles | Wave32 GEMMs (`exl3_gemm_rdna2`, `gemm_i8_rdna2`, `gemm_bf16_rdna2`, HC up-mix) |
@@ -53,7 +53,7 @@ Qwen4-35B-A3B, EXL3 3.17bpw + `IQ4_NL` engram, MTP speculative decoding, `temper
 | 128K context (single-rep ladder) | **293.0 tok/s** prefill, **20.9 tok/s** decode, VRAM **7,987 / 8,192 MiB** | — | — |
 | vision (`--mmproj`) | 1,024–2,040 vis tokens, 3.5–9.5 s encode, VRAM peak 7,910 / 8,192 MiB | — | — |
 
-**Test box:** GMKtec K16, Ryzen 7 7735HS, Radeon 680M `gfx1033` (RDNA2, 12 CUs),
+**Test box:** GMKtec K16, Ryzen 7 7735HS, Radeon 680M `gfx1035` (RDNA2, 12 CUs),
 32 GB LPDDR5-6400 (51.2 GB/s wire max), 8 GB UMA carve, Mesa RADV 26.0.8, `powersave`
 governor. Warmup discarded + 3 measured reps, medians; streaming head-to-head with thinking
 off, prefix cache disabled on both sides, unique leading nonce per rep. `llama.cpp` runs its
@@ -132,6 +132,106 @@ curl -s http://127.0.0.1:8001/v1/chat/completions \
 
 Recommended flags, memory limits, `MODE2`-reset troubleshooting and the on-demand
 load/unload pattern are in [`docs/shifter-680m-user-guide.md`](docs/shifter-680m-user-guide.md).
+
+## Other RDNA2 GPUs and APUs
+
+Nothing in this fork keys off the 680M. The RDNA2 path is chosen by a **capability**, `hasCoop =
+gpu_.info().cooperativeMatrix` (`src/vk.cpp`, `src/model.cpp`, `src/qwen4.cpp`), which every
+`*_rdna2.comp` dispatch follows. There is no `gfx1035` string, no device-ID and no `REMBRANDT`
+check in the engine or the shaders, so the rest of the `gfx103x` family falls into the same code
+path automatically.
+
+**Only the 680M has actually executed this code.** Everything below is a capability audit plus a
+proportional estimate — useful for deciding whether a part is worth trying, not a result.
+
+### 1. The capability gate (why the rest of RDNA2 qualifies)
+
+| Requirement | Where it is used | `gfx103x` status |
+|---|---|---|
+| `VK_KHR_cooperative_matrix` **absent** | picks `*_rdna2` GEMM / FlashAttention / ViT pipelines over the WMMA ones | Mesa RADV enables cooperative matrix only on **GFX11+** (`radv_cooperative_matrix_enabled()`), so *all* RDNA1/RDNA2 (`gfx101x`/`gfx103x`) land on the RDNA2 path by construction |
+| `minSubgroupSize = 32` **and** `COMPUTE` in `requiredSubgroupSizeStages` | every compute pipeline is created with `requiredSubgroupSize = 32` + `REQUIRE_FULL_SUBGROUPS` (`src/vk.cpp`) | RADV: `minSubgroupSize = 32` for `gfx_level >= GFX10`. gfx9/Vega is 64-only with no required-size stages → **Vega and older cannot run this code** |
+| `VK_EXT_subgroup_size_control` + Vulkan 1.3 device features (`synchronization2`, `maintenance4`, `scalarBlockLayout`, `vulkanMemoryModel`, …) | device creation | present on all `gfx103x` |
+| `shaderInt64`, `bufferDeviceAddress`, `shaderInt8`, `shaderFloat16`, `storageBuffer8BitAccess`, `shaderFloat64` | `buffer_reference` addressing in `common.glsl`, quantized kernels | present on all `gfx103x` |
+| `VK_KHR_shader_integer_dot_product` (4×8 packed, signed) | `dp4a` EXL3 / SHI / INT8 GEMMs | present on all `gfx103x` (`integerDotProduct4x8BitPackedSignedAccelerated = 1`) |
+| sparse buffer residency *(optional)* | sparse-paged KV; falls back to dense KV when missing | present on all `gfx103x` |
+| ~20 GB of GPU-visible memory | weights + KV + batch for the verified checkpoint | **not** device-generic — see the fit column below |
+
+Scope notes: this assumes **Mesa RADV**. A driver that advertised cooperative matrix on `gfx103x`
+would send the engine down the WMMA path, which RADV/ACO cannot assemble on these chips at all.
+RDNA1 (`gfx101x`) meets the same gates on paper; it is untested and the `dp4a` kernels were never
+exercised there.
+
+### 2. Estimated throughput — a proportional model, **not measured**
+
+The estimates are anchored to the three measured 680M numbers (12 CU / 2.2 GHz / 51.2 GB/s wire;
+`pp` 3.5K `522.4` tok/s, 1-token `14.60`, MTP `K=4` `34.00`) and scale each one by the resource
+that binds it in the measured profile (§4 of the performance page):
+
+- **prefill** is compute/attention-bound, not DRAM-bound (weight streaming during prefill runs at
+  only 0.2–7 GB/s), so `pp ≈ 522.4 × (CU/12) × (boost/2.2 GHz)`;
+- **1-token decode** is DRAM-bound at ~73 % of the wire limit, so `tg ≈ 14.60 × (BW/51.2 GB/s)`;
+- **MTP `K=4`** keeps the measured 2.33× ratio over 1-token decode (same weights, so the same
+  draft acceptance rate is assumed).
+
+| GPU | Class | gfx | CUs | boost | mem BW | est. `pp` 3.5K | est. `tg` 1-tok | est. `tg` MTP `K=4` | Verified checkpoint fits? |
+|---|---|---|---:|---:|---:|---:|---:|---:|---|
+| **Radeon 680M** | iGPU | `gfx1035` | 12 | 2.2 GHz | 51.2 GB/s | **522** *(measured)* | **14.6** *(measured)* | **34.0** *(measured)* | **Yes** — verified on 8 GB carve + 32 GB RAM |
+| Radeon 660M | iGPU | `gfx1035` | 6 | 1.9 GHz | 38.4 GB/s | ≈ 226 | ≈ 11 | ≈ 26 | Only a 32 GB laptop with a ≥4 GB carve; most 660M boxes are 16 GB → no |
+| Radeon 610M (Ryzen 7000 desktop) | iGPU | `gfx1036` | 2 | 2.2 GHz | 89.6 GB/s | ≈ 87 | ≤ 26 † | ≤ 60 † | Yes on a 32–64 GB desktop (large carve possible), but very slow |
+| Van Gogh / Steam Deck | iGPU | `gfx1033` | 8 | 1.6 GHz | 88 GB/s | ≈ 253 | ≈ 25 | ≈ 58 | No — 16 GB shared, weights alone are ~16.6 GiB |
+| RX 6600 XT | dGPU | `gfx1032` | 32 | 2.6 GHz | 256 GB/s | ≈ 1,640 | ≈ 73 | ≈ 170 | No — 8 GB VRAM; the overflow goes over PCIe |
+| RX 6700 XT | dGPU | `gfx1031` | 40 | 2.4 GHz | 384 GB/s | ≈ 1,920 | ≈ 110 | ≈ 255 | No — 12 GB VRAM; still spills |
+| RX 6800 XT | dGPU | `gfx1030` | 72 | 2.25 GHz | 512 GB/s | ≈ 3,200 | ≈ 146 | ≈ 340 | Marginal — 16 GB, ~6 GB spills to host |
+| RX 6900 XT | dGPU | `gfx1030` | 80 | 2.25 GHz | 512 GB/s | ≈ 3,560 | ≈ 146 | ≈ 340 | Marginal — 16 GB, same spill |
+| **Radeon Pro W6800** | dGPU | `gfx1030` | 60 | 2.24 GHz | 512 GB/s | ≈ 2,660 | ≈ 146 | ≈ 340 | **Yes** — 32 GB; the only RDNA2 dGPU with room for the checkpoint |
+
+† On a 2-CU part, 1-token decode stops being bandwidth-bound and becomes dequant/ALU-bound, so the
+bandwidth-scaled value is an **upper bound**; expect materially less.
+
+How much to trust these: expect **±25 %** on `pp` and **±30 %** on `tg`, and treat every number as
+conditional on the same 3.17 bpw checkpoint, context and batch shape. Two cross-checks: the model
+predicts ~640 tok/s of Wave32 prefill for a 780M-class clock, and upstream measures 1,005–1,205
+tok/s with WMMA (a 1.6–1.9× WMMA advantage — the documented RDNA3-vs-RDNA2 gap rather than a
+contradiction); and on the 680M the model reduces to the measured numbers by construction.
+
+### 3. The memory reality for dGPUs
+
+`Gpu::alloc()` falls back from device-local to `HOST_VISIBLE` when VRAM is exhausted, and on an APU
+that fallback is the same DRAM (that is what the VRAM-first fix in §3 of the architecture page
+exploits). On a **dGPU** the same fallback becomes host memory behind PCIe, so any part of the
+checkpoint that does not fit in VRAM is read over the bus on every token instead of at 512 GB/s.
+At 512 GB/s and ~2.56 GB read per token, a fully resident card is ~150 tok/s; a 16 GB card
+spilling ~6 GB moves roughly a quarter of that traffic (≈0.7 GB/token) across PCIe 4.0 x16
+(~20 GB/s practical), which lands in the same low-tens-of-tok/s range as the 680M rather than the
+~150 tok/s its VRAM bandwidth suggests — and MTP gains shrink as the verify steps re-read the
+spilled weights. The 32 GB Radeon Pro W6800 is the only RDNA2 dGPU where the verified checkpoint is
+plausibly fully resident at 131K context (~22 GB total). Loading it also crosses PCIe, which is
+slower than the APU's in-band copy.
+
+### 4. Choosing the device and validating a new part
+
+```sh
+export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json   # RADV, not llvmpipe
+MESA_VK_DEVICE_SELECT=list vulkaninfo                             # PCI ids, if you have >1 GPU
+MESA_VK_DEVICE_SELECT=1002:1681 vulkaninfo --summary              # then pin the one you want
+```
+
+The engine has no device-index flag: it takes the first integrated-or-discrete Vulkan device, so on
+a laptop with an APU plus a dGPU you must pin the device with `MESA_VK_DEVICE_SELECT`.
+`ENGINE_GPU_QUEUE=gfx` switches the engine off the async-compute queue if a part exposes one.
+
+First run on a new `gfx103x` part, in this order:
+
+1. The startup line must read `cooperative matrix 0` and `int8 dot accelerated 1`, e.g.
+   `vk: AMD Radeon 680M (RADV REMBRANDT), device-local 8.00 GiB …, int8 dot accelerated 1,
+   cooperative matrix 0, sparse 1, push 256, …`.
+2. `SHIFTER_DUMP_STATS=1 ./build/engine …` — every pipeline must report `sg=32`, `Scratch = 0` and
+   no SGPR/VGPR spills beyond the two flagged FlashAttention kernels.
+3. `--check-decode` / `--check-verify` for numerics before any throughput claim.
+4. Only then benchmark, with the protocol in
+   [`docs/shifter-680m-performance.md`](docs/shifter-680m-performance.md) §6 (warmup + 3 reps,
+   unique nonce, `rings = 0`, `MODE2 = 0`) and report it as a new data point — the estimates above
+   are exactly what a real measurement should replace.
 
 ## Radeon 780M / RDNA3 users
 

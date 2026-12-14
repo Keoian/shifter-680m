@@ -1,5 +1,5 @@
 #version 460
-// RDNA2 (gfx1033, no VK_KHR_cooperative_matrix) Wave32 FP32-FMA ViT
+// RDNA2 (gfx1035, no VK_KHR_cooperative_matrix) Wave32 FP32-FMA ViT
 // bidirectional online-softmax FlashAttention (dHead <= 80).
 // Same 48-byte VitAttnPush interface and grid ((T + 63) / 64, nHeads) as
 // vit_attn.comp. Eight Wave32s each own eight query tokens and a 64-key block.

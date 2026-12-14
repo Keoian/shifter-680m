@@ -3,7 +3,7 @@
 This document describes **what this fork (`milkboyinchina/shifter-680m`) adds** to
 [`busterwood/shifter-780m`](https://github.com/busterwood/shifter-780m) so the engine runs on
 AMD **RDNA2** GPUs that lack `VK_KHR_cooperative_matrix` (the reference target is the **Radeon
-680M**, `gfx1033`, 12 CUs, in a 32 GB LPDDR5 mini PC with an 8 GB UMA carve).
+680M**, `gfx1035`, 12 CUs, in a 32 GB LPDDR5 mini PC with an 8 GB UMA carve).
 
 Upstream's original engine documentation is preserved unchanged:
 
@@ -18,10 +18,10 @@ Everything in those files remains the ground truth for the **RDNA3 path**. This 
 
 ## 1. The capability gate
 
-RDNA2 APUs expose no cooperative-matrix (`VK_KHR_cooperative_matrix`) extension, so every
+RDNA2 APUs and GPUs expose no cooperative-matrix (`VK_KHR_cooperative_matrix`) extension, so every
 upstream WMMA shader — 256-thread `128×128` INT8 / SQ4/5/6 / EXL3 GEMMs, transposed WMMA
-FlashAttention, WMMA GDN block inversion, WMMA ViT attention — cannot be created on `gfx1033`.
-RADV/ACO rejects the WMMA SPIR-V for that target at pipeline creation.
+FlashAttention, WMMA GDN block inversion, WMMA ViT attention — cannot be created on `gfx103x`.
+RADV/ACO rejects the WMMA SPIR-V for those targets at pipeline creation.
 
 The fork therefore makes `hasCoop = gpu_.info().cooperativeMatrix` the single switch:
 
@@ -33,6 +33,18 @@ The fork therefore makes `hasCoop = gpu_.info().cooperativeMatrix` the single sw
 `ENGINE_NO_WMMA=1` (`src/vk.cpp`) forcibly reports `cooperativeMatrix = false` on hardware that
 *does* expose the extension, so 780M maintainers can exercise the RDNA2 fallbacks without a
 680M. It is **default unset** and has no effect on normal runs.
+
+The gate is a **capability, not a device**: no source file or shader tests for `gfx1035`,
+Rembrandt, a PCI id, or "680M". Mesa RADV exposes `VK_KHR_cooperative_matrix` only on GFX11+
+(`radv_cooperative_matrix_enabled()`), so every RDNA1/RDNA2 part (`gfx101x`/`gfx103x`) reaches the
+`false` branch — not just the 680M. The other gates are `minSubgroupSize = 32` with `COMPUTE` in
+`requiredSubgroupSizeStages` (RADV: GFX10+; gfx9/Vega is 64-only and cannot run this code),
+`bufferDeviceAddress`/`shaderInt64`, `shaderFloat16`/`shaderInt8`, and accelerated 4×8 `dp4a`,
+all of which `gfx103x` advertises. What is *not* portable is the memory budget: the verified
+checkpoint wants ~20 GB of GPU-visible memory. Compatibility on other parts is therefore an
+**audit, not a test result** — see the README's
+[Other RDNA2 GPUs and APUs](../README.md#other-rdna2-gpus-and-apus) section for the
+per-part estimate table and the validation order.
 
 > Do **not** build with `make WITH_HSA=1` on RDNA2: the optional HIP/HSA add-in path hardcodes
 > `gfx1103` (RDNA3) and is not part of this fork's RDNA2 support.

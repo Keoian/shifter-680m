@@ -1,6 +1,6 @@
 # Shifter-680M User Guide (AMD Radeon 680M / RDNA2 Linux PCs)
 
-A hardware-generic guide to building, installing, configuring, and running `shifter-680m` on Linux PCs and mini PCs equipped with an **AMD Radeon 680M (RDNA2, `gfx1033`, 12 CUs, no `VK_KHR_cooperative_matrix` / WMMA)** and Mesa RADV.
+A hardware-generic guide to building, installing, configuring, and running `shifter-680m` on Linux PCs and mini PCs equipped with an **AMD Radeon 680M (RDNA2, `gfx1035`, 12 CUs, no `VK_KHR_cooperative_matrix` / WMMA)** and Mesa RADV. Other `gfx103x` RDNA2 parts take the same code path; see the README's ["Other RDNA2 GPUs and APUs"](../README.md#other-rdna2-gpus-and-apus) section for what is expected versus what has actually been executed.
 
 ---
 

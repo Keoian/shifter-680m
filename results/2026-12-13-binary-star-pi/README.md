@@ -43,7 +43,7 @@ decode, and 1.75× faster wall time**.
 
 ### Hardware / software
 
-- GMKtec K16: Ryzen 7 7735HS, Radeon 680M (RDNA2, `gfx1033`), 32 GB shared LPDDR5.
+- GMKtec K16: Ryzen 7 7735HS, Radeon 680M (RDNA2, `gfx1035`), 32 GB shared LPDDR5.
 - Mesa RADV 26.0.8, Vulkan 1.4.335.
 - shifter-680m engine: `680m-prefill-perf @ d79e268`, `cooperative matrix 0`.
 - llama.cpp build 12970, `1.1.0-dev` (`2d4f84836`).

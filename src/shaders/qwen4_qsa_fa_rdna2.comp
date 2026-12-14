@@ -1,5 +1,5 @@
 #version 460
-// RDNA2 (gfx1033, no VK_KHR_cooperative_matrix) Wave32 FP32-FMA Grouped Masked
+// RDNA2 (gfx1035, no VK_KHR_cooperative_matrix) Wave32 FP32-FMA Grouped Masked
 // QSA Prefill FlashAttention (BM = 16 queries x G = 8 GQA heads, BN = 64 keys =
 // 16 x 4-token pools, D = 256).
 //

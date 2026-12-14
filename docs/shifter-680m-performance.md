@@ -16,7 +16,7 @@ generation, different shader path (WMMA vs Wave32 FP32-FMA), different memory su
 |---|---|
 | Machine | GMKtec K16 mini PC |
 | CPU/APU | AMD Ryzen 7 7735HS (Zen 3+ / Rembrandt, 8C/16T) |
-| GPU | AMD **Radeon 680M**, `gfx1033`, RDNA2, 12 CUs, **`cooperative matrix 0`** |
+| GPU | AMD **Radeon 680M**, `gfx1035`, RDNA2, 12 CUs, **`cooperative matrix 0`** |
 | Memory | 32 GB **LPDDR5-6400**, 64-bit bus → **51.2 GB/s** wire maximum (`amdgpu_top` reports "Peak Memory Bandwidth 51") |
 | UMA carve | **8 GB** VRAM carve-out (BIOS); Linux `free` sees ~23.7 GB |
 | Driver | Mesa RADV **26.0.8**, Vulkan **1.4.335** (`RADV REMBRANDT`) |
@@ -283,6 +283,9 @@ regression.
 - Not an apples-to-apples algorithm comparison: `llama.cpp` MTP depth 1 vs `shifter-680m`
   `--spec-k 4`; both are each engine's recommended production config.
 - Not multi-machine. One K16, one 680M.
+- **Not a survey of RDNA2 parts.** The per-part table in the README's
+  ["Other RDNA2 GPUs and APUs"](../README.md#other-rdna2-gpus-and-apus) section is a proportional
+  model anchored to these 680M numbers; it is labelled as an estimate and is not a measurement.
 - Not a tuned platform: `powersave` governor, stock DPM, stock 8 GB UMA carve.
 - Not the RDNA3 path. For 780M/RDNA3 numbers see [`../PERFORMANCE.md`](../PERFORMANCE.md).
 - Not a long-context + vision result (unproven; see §5).

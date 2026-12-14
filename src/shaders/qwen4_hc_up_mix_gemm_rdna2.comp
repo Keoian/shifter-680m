@@ -1,5 +1,5 @@
 #version 460
-// RDNA2 (gfx1033, no VK_KHR_cooperative_matrix) Qwen4 fused HC up-projection +
+// RDNA2 (gfx1035, no VK_KHR_cooperative_matrix) Qwen4 fused HC up-projection +
 // sigmoid gate + 4-stream xn collapse. Same tile geometry, staging, sigmoid and
 // sMix epilogue as qwen4_hc_up_mix_gemm.comp; the cooperative-matrix INT8
 // multiply is rewritten as a Wave32 dp4a micro-kernel.

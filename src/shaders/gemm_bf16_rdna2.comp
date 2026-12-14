@@ -1,5 +1,5 @@
 #version 460
-// RDNA2 (gfx1033, no VK_KHR_cooperative_matrix) token-batched BF16/FP16
+// RDNA2 (gfx1035, no VK_KHR_cooperative_matrix) token-batched BF16/FP16
 // projection (router, GDN a/b): y[t][r] = sum_k W[r,k] x[t][k].
 //
 // Same 64-row x 64-token tile, 72-byte conflict-free FP16 LDS staging and FP32
