@@ -25,7 +25,8 @@ narrower PR #11, which is closed).
 
 **Scope: this is an APU engine.** It is designed, measured and tuned around **RDNA2 APUs with one
 unified DRAM pool** (one 8 GB VRAM carve inside the same 32 GB, the remainder addressable as GTT),
-where overflowing VRAM into GTT costs nothing extra. `gfx103x`
+where overflowing VRAM into GTT costs nothing extra. **On RDNA2 only EXL3 checkpoints load** —
+SHI4 / SQ4 / SQ6 GEMMs are WMMA-only (see "checkpoint format" below). `gfx103x`
 dGPUs take the same code path — the gate is a capability, not a device class — but they pay PCIe for
 every spilled expert and have never been executed here. See
 [Other RDNA2 GPUs and APUs](#other-rdna2-gpus-and-apus).
@@ -40,7 +41,7 @@ every spilled expert and have never been executed here. See
 | EXL3 / INT8 / BF16 GEMM | WMMA tiles | Wave32 GEMMs (`exl3_gemm_rdna2`, `gemm_i8_rdna2`, `gemm_bf16_rdna2`, HC up-mix) |
 | Vision (`--mmproj`) | WMMA ViT | `vit_gemm_f16_rdna2` + `vit_attn_rdna2` (0 spills) |
 | VRAM allocation | upstream order | VRAM-first KV/QSA commit on `!hasCoop` (avoids the 2 s `amdgpu` ring-timeout / `MODE2` wedge) |
-| Verified model | Qwen4-35B-A3B (SHI4, EXL3 4.17bpw), Qwen3.6, Inkling-2 | **Qwen4-35B-A3B EXL3 3.17bpw + IQ4_NL engram** (text 4K–131K, MTP, vision) |
+| Verified model | Qwen4-35B-A3B (SHI4, EXL3 4.17bpw), Qwen3.6, Inkling-2 | **Qwen4-35B-A3B EXL3 3.17bpw + IQ4_NL engram** (text 4K–131K, MTP, vision); **EXL3 is the only loadable format on RDNA2** |
 | RDNA3 code paths | reference | **unchanged** — 0 `Makefile` lines, 19/19 WMMA shaders byte-identical (static audit; no 780M silicon was available here) |
 | HSA/HIP add-in | optional `WITH_HSA=1` | **not supported on RDNA2** (hardcodes `gfx1103`); pure-Vulkan build only |
 
@@ -76,6 +77,11 @@ Prerequisites: Linux with **Mesa RADV**, `g++` (C++20), `glslc` ≥ 1.4.x (Vulka
 3.10+, **32 GB RAM total, of which 8 GB is carved out for the GPU** (≈24 GB left for Linux), and
 ~40 GB of fast SSD (≈17 GB weights + ≈22 GB
 engram + ≈0.9 GB vision projector). Do **not** build with `WITH_HSA=1` on RDNA2.
+
+> [!WARNING]
+> **Only EXL3 checkpoints run on RDNA2.** The SHI4 GGUF that upstream's README recommends is a
+> WMMA-only path — it will not load on a 680M. Download the `turboderp/Qwen4-35B-A3B-exl3`
+> checkpoint from step 2, not a SHI4/SQ4 GGUF.
 
 ### 1. Build
 
@@ -161,6 +167,7 @@ proportional estimate — useful for deciding whether a part is worth trying, no
 | `VK_EXT_subgroup_size_control` + Vulkan 1.3 device features (`synchronization2`, `maintenance4`, `scalarBlockLayout`, `vulkanMemoryModel`, …) | device creation | present on all `gfx103x` |
 | `shaderInt64`, `bufferDeviceAddress`, `shaderInt8`, `shaderFloat16`, `storageBuffer8BitAccess`, `shaderFloat64` | `buffer_reference` addressing in `common.glsl`, quantized kernels | present on all `gfx103x` |
 | `VK_KHR_shader_integer_dot_product` (4×8 packed, signed) | `dp4a` EXL3 / SHI / INT8 GEMMs | present on all `gfx103x` (`integerDotProduct4x8BitPackedSignedAccelerated = 1`) |
+| **checkpoint format** | RDNA2 kernels exist for **EXL3** (plus `int8`/`bf16` dense); the SHI4/SQ4/SQ6 GEMMs are created only under `if (hasCoop)` in `src/model.cpp` | **EXL3 only** on `gfx103x`. A SHI4/SQ4/SQ6 checkpoint has no pipelines to dispatch and loads on RDNA3 only |
 | sparse buffer residency *(optional)* | sparse-paged KV; falls back to dense KV when missing | present on all `gfx103x` |
 | ~20 GB of GPU-visible memory | weights + KV + batch for the verified checkpoint | **not** device-generic — see the fit column below |
 
