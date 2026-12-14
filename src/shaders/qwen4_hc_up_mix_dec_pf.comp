@@ -1,0 +1,114 @@
+#version 460
+// Qwen4 FUSED HC up-projection + sigmoid gate + 4-stream xn collapse for decode (BT=1) & verify (BT=2..5)!
+//   gate[t, s, c] = (W_up[s*H + c] @ a8_lo[t]) * scaleOut[s*H + c]   (K = 256, N = 4*H = 8192)
+//   cur[t, c]     = 0.25 * sum_{s=0..3} xn[t, s, c] * sigmoid(gate[t, s, c])
+//
+// - LANES = 16 (100% lane utilization for K=256 = 16 uvec4s -> 1 single coalesced V4 load per stream!).
+// - Stages all BT compact Rec256 A8 vectors in <= 1.28 KB LDS, reuses W_up across all BT tokens!
+// - Eliminates hc_gate DRAM buffer, q4_hc_mix kernel, and 1 barrier per HC sublayer!
+// Grid = (H / 8), local_size_x = 128 (8 channels/WG).
+//
+// This is qwen4_hc_up_mix_dec.comp with the loads that depend on nothing (the
+// four weight rows, their scales, the xn values, the outlier columns and
+// values) issued before the activations are staged, instead of one stream
+// after the other. Same sums, same bits. AMD's own driver (ENGINE_SMALL_PF).
+#include "common.glsl"
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint BT = 1;
+layout(constant_id = 1) const uint XN_FP16 = 1;
+layout(constant_id = 2) const uint A8_REC_STRIDE = 768;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t w, a8, scaleOut, xn, out_;
+  uint H, pad_;
+} p;
+
+const float LOG2E = 1.4426950408889634;
+shared uvec4 sX[BT][16];
+shared float sScale[BT];
+shared uint sNo[BT];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint lane = gl_SubgroupInvocationID;
+  uint sub = lane >> 4u, l = lane & 15u;
+  uint c = gl_WorkGroupID.x * 8u + gl_SubgroupID * 2u + sub;
+
+  uint cc = min(c, p.H - 1u);
+  uvec4 wq[4];
+  float soq[4];
+  float xq[4][BT];
+  [[unroll]] for (uint s = 0u; s < 4u; ++s) {
+    uint wRow = s * p.H + cc;
+    wq[s] = V4(p.w + uint64_t(wRow) * 256u).v[l];
+    if (l == 0u) {
+      soq[s] = bf16_at(p.scaleOut, wRow);
+      [[unroll]] for (uint t = 0u; t < BT; ++t)
+        xq[s][t] = (XN_FP16 != 0u) ? float(F16(p.xn + ((uint64_t(t) * 4u + s) * p.H + cc) * 2u).v[0])
+                                   : F32(p.xn + ((uint64_t(t) * 4u + s) * p.H + cc) * 4u).v[0];
+    }
+  }
+  uvec2 oc[BT];
+  vec2 ov[BT];
+  [[unroll]] for (uint t = 0u; t < BT; ++t) {
+    uint64_t a8 = p.a8 + uint64_t(t) * A8_REC_STRIDE;
+    oc[t] = uvec2(U32(a8).v[2u + l], U32(a8).v[18u + l]);
+    ov[t] = vec2(F32(a8).v[34u + l], F32(a8).v[50u + l]);
+  }
+  for (uint e = tid; e < BT * 16u; e += 128u) {
+    uint t = e >> 4u;
+    uint wi = e & 15u;
+    sX[t][wi] = V4(p.a8 + uint64_t(t) * A8_REC_STRIDE + A8_CODES).v[wi];
+  }
+  if (tid < BT) {
+    uint64_t a8 = p.a8 + uint64_t(tid) * A8_REC_STRIDE;
+    sScale[tid] = F32(a8).v[0];
+    sNo[tid] = U32(a8).v[1];
+  }
+  barrier();
+
+  if (c >= p.H) return;
+
+  float sumAcc[BT];
+  [[unroll]] for (uint t = 0u; t < BT; ++t) sumAcc[t] = 0.0;
+
+  [[unroll]] for (uint s = 0u; s < 4u; ++s) {
+    uint wRow = s * p.H + c;
+    uint64_t wAddr = p.w + uint64_t(wRow) * 256u;
+    uvec4 w = wq[s];
+    float so = soq[s];
+
+    [[unroll]] for (uint t = 0u; t < BT; ++t) {
+      uvec4 x = sX[t][l];
+      int acc = dpa4(0, int(w.x), int(x.x), int(w.y), int(x.y), int(w.z), int(x.z), int(w.w), int(x.w));
+      acc = subgroupClusteredAdd(acc, 16u);
+
+      // Up to A8_MAX_OUT = 32 outliers, two a lane. Written without a loop and
+      // with the reduction outside any branch: AMD's Windows compiler (23.9.3,
+      // gfx1012) kept only lane 0's term of
+      //   if (no > 0) { for (k = l; k < no; k += 16) sparse += ...; sparse = subgroupClusteredAdd(sparse, 16); }
+      // so every outlier but the first was dropped.
+      float sparse = 0.0;
+      uint no = sNo[t];
+      if (l < no)
+        sparse = float(I8(wAddr).v[oc[t].x]) * ov[t].x;
+      if (l + 16u < no)
+        sparse += float(I8(wAddr).v[oc[t].y]) * ov[t].y;
+      sparse = subgroupClusteredAdd(sparse, 16u);
+
+      if (l == 0u) {
+        float g = (float(acc) * sScale[t] + sparse) * so;
+        float xv = xq[s][t];
+        sumAcc[t] += xv / (1.0 + exp2(-g * LOG2E));
+      }
+    }
+  }
+
+  if (l == 0u) {
+    [[unroll]] for (uint t = 0u; t < BT; ++t) {
+      F32(p.out_ + (uint64_t(t) * p.H + c) * 4u).v[0] = 0.25 * sumAcc[t];
+    }
+  }
+}

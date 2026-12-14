@@ -178,8 +178,13 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   // Decode & verify linear/MoE GEMVs
   pipe_["gemv_i8"] = mk("gemv_i8", sizeof(GemvI8Push), {32u});
   pipe_["gemv_i8_16"] = mk("gemv_i8", sizeof(GemvI8Push), {16u});
+  // The small-batch kernels with their independent loads issued first (same
+  // bits): on for AMD's own driver. ENGINE_SMALL_PF: 0 off, 1 the mat-vec only,
+  // 2 the up-mix only, 3 both.
+  uint32_t smallPf = gpu_.info().amdProprietary ? 3u : 0u;
+  if (const char *e = std::getenv("ENGINE_SMALL_PF"); e && e[0]) smallPf = uint32_t(std::atoi(e));
   for (uint32_t bt = 2; bt <= std::max(5u, max_verify()); ++bt) {
-    pipe_["gemv_i8_b" + std::to_string(bt)] = mk("gemv_i8_b", sizeof(GemvI8BPush), {bt});
+    pipe_["gemv_i8_b" + std::to_string(bt)] = mk((smallPf & 1u) ? "gemv_i8_b_pf" : "gemv_i8_b", sizeof(GemvI8BPush), {bt});
     pipe_["gemv_i8_bt" + std::to_string(bt)] = mk("gemv_i8_b_tile", sizeof(GemvI8BPush), {bt});
     pipe_["gemv_bf16_b" + std::to_string(bt)] = mk("gemv_bf16_b", sizeof(Bf16BatchedPush), {bt, 0u});
     if (hasCoop) {
@@ -188,7 +193,7 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
     }
   }
   for (uint32_t bt = 1; bt <= std::max(5u, max_verify()); ++bt) {
-    pipe_["q4_hc_up_mix_dec" + std::to_string(bt)] = mk("qwen4_hc_up_mix_dec", sizeof(HcUpMixDecPush), {bt, 1u, Rec256});
+    pipe_["q4_hc_up_mix_dec" + std::to_string(bt)] = mk((smallPf & 2u) ? "qwen4_hc_up_mix_dec_pf" : "qwen4_hc_up_mix_dec", sizeof(HcUpMixDecPush), {bt, 1u, Rec256});
   }
   pipe_["gemv_bf16"] = mk("gemv_bf16", sizeof(Bf16Push));
   if (hasCoop) {

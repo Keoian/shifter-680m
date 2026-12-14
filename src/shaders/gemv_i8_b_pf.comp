@@ -1,0 +1,64 @@
+#version 460
+// Small-batch INT8-per-channel projection against BT A8 activation records:
+//   y[t][r] = (scale_t * sum_k W[r,k]*code_t[k] + sum_outliers W[r,c]*v_{t,c}) * scaleOut[r]
+// One row per 32-lane subgroup, four rows per workgroup. Reads each weight
+// word ONCE from memory and reuses it across all BT tokens in registers.
+//
+// This is gemv_i8_b.comp with every load that depends on nothing issued before
+// the main loop (record header, outlier columns and values, output scale) and
+// the outlier weights right after it. The original reads count, column, weight,
+// value and scale one behind the other at the end, once a token; on kernels
+// that take 20 to 100 us those waits are a visible part. Same sums, same bits.
+// Used on AMD's own driver (ENGINE_SMALL_PF).
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint BT = 4;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t w, a8, scaleOut, out_;
+  uint K, rows, a8Stride, outStride;
+} p;
+
+void main() {
+  uint lane = gl_SubgroupInvocationID;
+  uint row = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+  if (row >= p.rows) return;
+  uint words = p.K / 16u;
+  uint64_t wRow = p.w + uint64_t(row) * p.K;
+  V4 W = V4(wRow);
+
+  // independent of the loop: on their way while it runs
+  float so = bf16_at(p.scaleOut, row);
+  uvec2 hdr[BT];
+  uint oc[BT];
+  float ov[BT];
+  [[unroll]] for (uint t = 0; t < BT; ++t) {
+    uint64_t a8 = p.a8 + uint64_t(t) * p.a8Stride;
+    hdr[t] = V2U(a8).v[0];
+    oc[t] = U32(a8).v[2u + lane];
+    ov[t] = F32(a8).v[34u + lane];
+  }
+
+  int acc[BT];
+  [[unroll]] for (uint t = 0; t < BT; ++t) acc[t] = 0;
+
+  for (uint i = lane; i < words; i += 32u) {
+    uvec4 w = W.v[i];
+    [[unroll]] for (uint t = 0; t < BT; ++t) {
+      uvec4 x = V4(p.a8 + uint64_t(t) * p.a8Stride + A8_CODES).v[i];
+      acc[t] = dpa4(acc[t], int(w.x), int(x.x), int(w.y), int(x.y), int(w.z), int(x.z), int(w.w), int(x.w));
+    }
+  }
+
+  float ow[BT]; // the outliers' weights; a lane without one reads column 0 and drops it
+  [[unroll]] for (uint t = 0; t < BT; ++t)
+    ow[t] = float(I8(wRow).v[lane < hdr[t].y ? oc[t] : 0u]);
+  [[unroll]] for (uint t = 0; t < BT; ++t) {
+    int a = subgroupAdd(acc[t]);
+    float sparse = subgroupAdd(lane < hdr[t].y ? ow[t] * ov[t] : 0.0);
+    if (lane == 0u)
+      F32(p.out_ + uint64_t(t) * p.outStride * 4u).v[row] =
+          (float(a) * uintBitsToFloat(hdr[t].x) + sparse) * so;
+  }
+}
