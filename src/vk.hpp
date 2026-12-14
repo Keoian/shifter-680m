@@ -120,7 +120,10 @@ public:
   void dma_begin();
   void dma_copy(const Buffer &src, std::size_t so, const Buffer &dst, std::size_t dof, std::size_t n);
   void dma_barrier();
-  void dma_submit();
+  // independent: no compute submission waits for these copies; whoever makes
+  // their results reachable calls dma_wait() first and then dma_publish().
+  void dma_submit(bool independent = false);
+  void dma_publish() { dmaNeed_ = dmaValue_; dmaUnseen_ = true; }
   void dma_wait();                              // on the CPU
   void dma_hold(bool on) { dmaHold_ = on; }     // submissions from here on need not wait for the copies
   void set_spin(bool on) { spin_ = on; } // poll the fence in wait() (the writing path)
@@ -195,7 +198,7 @@ private:
   VkCommandPool dmaPool_ = VK_NULL_HANDLE;
   VkCommandBuffer dmaCmd_ = VK_NULL_HANDLE;
   VkSemaphore dmaSem_ = VK_NULL_HANDLE; // timeline
-  uint64_t dmaValue_ = 0;
+  uint64_t dmaValue_ = 0, dmaNeed_ = 0; // the last submission; the last one compute work must wait for
   bool dmaInFlight_ = false; // the CPU has not seen the last copies finish
   bool dmaUnseen_ = false;   // no compute submission waits for them yet
   bool dmaHold_ = false;

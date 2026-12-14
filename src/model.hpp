@@ -338,7 +338,12 @@ private:
   std::vector<GuestSlot> expertGuest_;
   struct BatchLend { uint64_t off, bytes, rowBytes; uint32_t firstRow; };
   std::vector<BatchLend> batchLend_; // scratch regions indexed by token row, whose tails can hold guests
-  void qwen4_guests_fill();
+  // later: on the copy queue, the most used first, a batch at a time beside the
+  // first rounds of the answer (qwen4_guests_fill_step), not before it.
+  void qwen4_guests_fill(bool later = false);
+  void qwen4_guests_fill_step(size_t units); // publish the batch that is done, send the next
+  void qwen4_guests_fill_end();              // publish what is in flight, forget the rest
+  std::vector<uint32_t> fillQueue_, fillNow_; // guest slots: waiting (last = most used), in flight
   // storeToo: the prefill store and stage are about to be used; batchRows: so
   // are the first batchRows token rows of every scratch region.
   void qwen4_guests_evict(bool storeToo, uint32_t batchRows, uint64_t storeBytes = ~0ull);

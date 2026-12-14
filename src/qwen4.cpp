@@ -1159,6 +1159,7 @@ void Model::qwen4_guest_slots_add(const vk::Buffer &b, uint64_t from, uint64_t t
 
 // The memory under these slots is going away: rows back to host memory, units released.
 size_t Model::qwen4_guests_drop(bool store, bool batch, int32_t arena, const vk::Buffer *only) {
+  qwen4_guests_fill_end();
   const uint32_t X = ck_.config().experts;
   uint64_t *tbl = expertGuest_.empty() ? nullptr : static_cast<uint64_t *>(expertTblStage_.map);
   size_t n = 0, rows = 0;
@@ -1300,7 +1301,63 @@ void Model::qwen4_restore_prefill() {
 
 // Fill the guest slots: slots that keep a unit get it copied back, empty ones
 // take the most used units that are not in VRAM. Then the table points there.
-void Model::qwen4_guests_fill() {
+void Model::qwen4_guests_fill_step(size_t units) {
+  const uint32_t X = ck_.config().experts;
+  uint64_t *tbl = static_cast<uint64_t *>(expertTblStage_.map);
+  if (!fillNow_.empty()) {
+    gpu_.dma_wait();
+    for (uint32_t s : fillNow_) {
+      GuestSlot &g = expertGuest_[s];
+      if (g.unit < 0 || g.dead)
+        continue;
+      g.live = true;
+      const size_t u = size_t(g.unit);
+      uint64_t at = g.off;
+      for (uint32_t t = 0; t < 3; ++t) {
+        const size_t row = (u / X * 3 + t) * X + u % X;
+        tbl[row] = expertTblHost_[row] = g.buf.address + at;
+        at += pad64(expertUnit_[u].bytes[t]);
+      }
+    }
+    fillNow_.clear();
+    gpu_.dma_publish();
+    gpu_.begin();
+    gpu_.copy(expertTblStage_, 0, expertTbl_, 0, expertTblHost_.size() * 8);
+    gpu_.barrier();
+    gpu_.submit_wait();
+    if (fillQueue_.empty())
+      qwen4_guests_check("fill");
+  }
+  if (fillQueue_.empty() || !units)
+    return;
+  gpu_.dma_begin();
+  while (units && !fillQueue_.empty()) {
+    const uint32_t s = fillQueue_.back();
+    fillQueue_.pop_back();
+    const GuestSlot &g = expertGuest_[s];
+    if (g.unit < 0 || g.dead || g.live)
+      continue;
+    const ExpertUnit &eu = expertUnit_[size_t(g.unit)];
+    uint64_t at = g.off;
+    for (uint32_t t = 0; t < 3; ++t) {
+      gpu_.dma_copy(expertHost_[eu.arena], eu.off[t], g.buf, at, pad64(eu.bytes[t]));
+      at += pad64(eu.bytes[t]);
+    }
+    fillNow_.push_back(s);
+    --units;
+  }
+  gpu_.dma_submit(true);
+}
+
+void Model::qwen4_guests_fill_end() {
+  fillQueue_.clear();
+  if (!fillNow_.empty())
+    qwen4_guests_fill_step(0);
+}
+
+void Model::qwen4_guests_fill(bool later) {
+  static const bool laterOk = !(std::getenv("ENGINE_FILL_LATER") && std::getenv("ENGINE_FILL_LATER")[0] == '0');
+  qwen4_guests_fill_end();
   size_t idle = 0, empty = 0;
   for (const GuestSlot &g : expertGuest_) {
     if (g.dead) continue;
@@ -1320,8 +1377,27 @@ void Model::qwen4_guests_fill() {
                       [&](uint32_t a, uint32_t b) { return expertHeat_[a] > expertHeat_[b]; });
     cand.resize(n);
   }
-  uint64_t *tbl = static_cast<uint64_t *>(expertTblStage_.map);
   size_t next = 0;
+  if (later && laterOk && gpu_.has_dma()) {
+    for (size_t s = 0; s < expertGuest_.size(); ++s) {
+      GuestSlot &g = expertGuest_[s];
+      if (g.live || g.dead)
+        continue;
+      if (g.unit < 0) {
+        if (next >= cand.size())
+          continue;
+        g.unit = int32_t(cand[next++]);
+        expertUnit_[size_t(g.unit)].guest = int32_t(s);
+      }
+      fillQueue_.push_back(uint32_t(s));
+    }
+    std::sort(fillQueue_.begin(), fillQueue_.end(), [&](uint32_t a, uint32_t b) {
+      return expertHeat_[size_t(expertGuest_[a].unit)] < expertHeat_[size_t(expertGuest_[b].unit)];
+    });
+    qwen4_guests_fill_step(192);
+    return;
+  }
+  uint64_t *tbl = static_cast<uint64_t *>(expertTblStage_.map);
   gpu_.begin();
   for (size_t s = 0; s < expertGuest_.size(); ++s) {
     GuestSlot &g = expertGuest_[s];
@@ -1385,6 +1461,7 @@ void Model::qwen4_guests_check(const char *when) {
 
 // Point the guests' table rows back at host memory: their slots are about to be used.
 void Model::qwen4_guests_evict(bool storeToo, uint32_t batchRows, uint64_t storeBytes) {
+  qwen4_guests_fill_end(); // a prefill starts: slots still waiting stay empty until the next fill
   const uint32_t X = ck_.config().experts;
   uint64_t *tbl = expertGuest_.empty() ? nullptr : static_cast<uint64_t *>(expertTblStage_.map);
   size_t n = 0;
@@ -1424,6 +1501,7 @@ void Model::qwen4_expert_cache_tick(bool beside) {
   std::vector<uint32_t> wanted; // units picked while in host memory
   uint32_t tokens = 0;
   bool bulk = false, mainLayers = false;
+  const bool filling = !fillQueue_.empty() || !fillNow_.empty();
   for (uint32_t l = 0; l < expertLogKind_.size(); ++l) {
     const uint8_t kind = expertLogKind_[l];
     if (!kind || (beside && l >= c.layers))
@@ -1437,7 +1515,7 @@ void Model::qwen4_expert_cache_tick(bool beside) {
       expertHeat_[u] += expertHeatInc_ * times;
       const bool served = expert_served(expertUnit_[u]);
       (served ? expertHits_ : expertMisses_) += times;
-      if (!served)
+      if (!served && !(filling && expertUnit_[u].guest >= 0)) // (else: on its way in)
         wanted.push_back(uint32_t(u));
       picks += times;
     };
@@ -1482,7 +1560,7 @@ void Model::qwen4_expert_cache_tick(bool beside) {
     h0 = expertHits_;
     m0 = expertMisses_;
   }
-  if (wanted.empty())
+  if (wanted.empty() || (beside && filling)) // the copy queue is busy with what is used most
     return;
   std::sort(wanted.begin(), wanted.end());
   wanted.erase(std::unique(wanted.begin(), wanted.end()), wanted.end());
@@ -3113,6 +3191,7 @@ std::vector<float> Model::qwen4_step(uint32_t token, int stopAfter) {
   gpu_.set_spin(true); // writing: keep the core awake between GPU waits (see Gpu::wait)
 #endif
   qwen4_expert_cache_tick();
+  qwen4_guests_fill_step(96);
   const auto &c = ck_.config();
   if (pos_ >= opt_.capacity) throw sq::Error("context capacity exhausted");
   ensure_kv(pos_ + 1);
@@ -3776,7 +3855,7 @@ void Model::qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<Im
     }
     pos_ += Tn;
   }
-  qwen4_guests_fill(); // back into the store and stage a layer-major pass used
+  qwen4_guests_fill(!lpTargets_); // back into the store and stages a layer-major pass used
   if (const char *rd = std::getenv("ENGINE_RES_DUMP")) { // debug: the last token's residual after every layer
     const uint64_t traceOff = ioLogitsOff_ + uint64_t(mtpEnabled_ ? MaxVerify : 1u) * c.vocab * 4;
     if (FILE *f = std::fopen(rd, "wb")) {
@@ -3792,6 +3871,7 @@ void Model::qwen4_verify_forward(const std::vector<uint32_t> &tokens,
   gpu_.set_spin(true); // writing: keep the core awake between GPU waits (see Gpu::wait)
 #endif
   qwen4_expert_cache_tick();
+  qwen4_guests_fill_step(192); // beside this step
   const uint32_t Tn = uint32_t(tokens.size());
   if (Tn < 2 || Tn > max_verify())
     throw sq::Error("qwen4_verify_forward: bad batch size " + std::to_string(Tn));
@@ -3876,6 +3956,7 @@ void Model::qwen4_verify_forward(const std::vector<uint32_t> &tokens,
   static const bool beside = !(std::getenv("ENGINE_EXPERT_BESIDE") && std::getenv("ENGINE_EXPERT_BESIDE")[0] == '0');
   if (beside && gpu_.has_dma())
     qwen4_expert_cache_tick(true);
+  qwen4_guests_fill_step(64); // beside the commit and the drafts
   if (outLogits.size() < Tn) // grow only: the callers keep these 1 MB vectors from round to round
     outLogits.resize(Tn);
   const float *src = reinterpret_cast<const float *>(static_cast<const char *>(io_.map) + ioLogitsOff_);

@@ -768,7 +768,7 @@ void Gpu::dma_barrier() {
   vkCmdPipelineBarrier2(dmaCmd_, &di);
 }
 
-void Gpu::dma_submit() {
+void Gpu::dma_submit(bool independent) {
   check(vkEndCommandBuffer(dmaCmd_), "vkEndCommandBuffer(dma)");
   const uint64_t value = ++dmaValue_;
   VkTimelineSemaphoreSubmitInfo ti{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
@@ -780,7 +780,9 @@ void Gpu::dma_submit() {
   si.signalSemaphoreCount = 1;
   si.pSignalSemaphores = &dmaSem_;
   check(vkQueueSubmit(dmaQueue_, 1, &si, VK_NULL_HANDLE), "vkQueueSubmit(dma)");
-  dmaInFlight_ = dmaUnseen_ = true;
+  dmaInFlight_ = true;
+  if (!independent)
+    dma_publish();
 }
 
 void Gpu::dma_wait() {
@@ -797,7 +799,7 @@ void Gpu::dma_wait() {
 void Gpu::attach_dma_wait(VkSubmitInfo &si, DmaWait &w) {
   if (!dmaUnseen_ || dmaHold_)
     return;
-  w.value = dmaValue_;
+  w.value = dmaNeed_;
   w.ti.waitSemaphoreValueCount = 1;
   w.ti.pWaitSemaphoreValues = &w.value;
   w.ti.pNext = si.pNext;
