@@ -287,12 +287,21 @@ private:
     vk::Buffer buf;
     uint64_t off = 0;
     int32_t unit = -1;
+    bool live = false;      // the unit's table rows point here
+    bool inBatch = false;   // in the tail of a prefill scratch region (else: prefill store or stage)
+    uint32_t row0 = 0;      // inBatch: the first token row of the region the slot overlaps
   };
   std::vector<GuestSlot> expertGuest_;
-  bool guestsLive_ = false; // table rows of the guests point at their slots
+  struct BatchLend { uint64_t off, bytes, rowBytes; };
+  std::vector<BatchLend> batchLend_; // scratch regions indexed by token row, whose tails can hold guests
   void qwen4_guests_fill();
-  void qwen4_guests_evict();
-  bool expert_served(const ExpertUnit &eu) const { return eu.vram || (guestsLive_ && eu.guest >= 0); }
+  // storeToo: the prefill store and stage are about to be used; batchRows: so
+  // are the first batchRows token rows of every scratch region.
+  void qwen4_guests_evict(bool storeToo, uint32_t batchRows);
+  void qwen4_guests_check(const char *when);
+  bool expert_served(const ExpertUnit &eu) const {
+    return eu.vram || (eu.guest >= 0 && expertGuest_[size_t(eu.guest)].live);
+  }
   std::vector<ExpertUnit> expertUnit_; // [layer * experts + expert]; the MTP block is layer `layers`
   std::vector<double> expertHeat_;     // decayed use count per unit
   double expertHeatInc_ = 1.0;

@@ -990,11 +990,19 @@ void Model::qwen4_place_experts() {
       unitMax = std::max(unitMax, u.bytes);
     for (const vk::Buffer *b : {&expertStage_, &prefillStore_})
       for (uint64_t at = 0; at + unitMax <= b->size; at += unitMax)
-        expertGuest_.push_back({*b, at, -1});
+        expertGuest_.push_back({*b, at, -1, false, false, 0u});
+    const size_t nStore = expertGuest_.size();
+    // The scratch tails: from 64 token rows in (verify uses MaxVerify = 8).
+    if (!(std::getenv("ENGINE_EXPERT_GUESTS") && std::getenv("ENGINE_EXPERT_GUESTS")[0] == '1'))
+      for (const BatchLend &r : batchLend_) {
+        uint64_t at = (r.off + 64 * r.rowBytes + 63) & ~uint64_t(63);
+        for (; at + unitMax <= r.off + r.bytes; at += unitMax)
+          expertGuest_.push_back({batch_, at, -1, false, true, uint32_t((at - r.off) / r.rowBytes)});
+      }
     qwen4_guests_fill();
     if (std::getenv("ENGINE_PLACEMENT_LOG"))
-      std::fprintf(stderr, "  %zu expert guests in the prefill store and stage (%.0f MiB)\n",
-                   expertGuest_.size(), double(expertGuest_.size()) * unitMax / 1048576.0);
+      std::fprintf(stderr, "  expert guests: %zu in the prefill store and stage, %zu in the scratch tails (%.0f MiB)\n",
+                   nStore, expertGuest_.size() - nStore, double(expertGuest_.size()) * unitMax / 1048576.0);
   }
   // From here on VRAM keeps `reserve` free: other buffers go to host memory,
   // and a KV commit that needs VRAM takes it back from the least used experts.
@@ -1049,13 +1057,15 @@ static inline uint64_t pad64(uint64_t b) { return (b + 63) & ~uint64_t(63); }
 // Fill the guest slots: slots that keep a unit get it copied back, empty ones
 // take the most used units that are not in VRAM. Then the table points there.
 void Model::qwen4_guests_fill() {
-  if (expertGuest_.empty() || guestsLive_)
+  size_t idle = 0, empty = 0;
+  for (const GuestSlot &g : expertGuest_) {
+    idle += !g.live;
+    empty += g.unit < 0;
+  }
+  if (!idle)
     return;
   const uint32_t X = ck_.config().experts;
   std::vector<uint32_t> cand;
-  size_t empty = 0;
-  for (const GuestSlot &g : expertGuest_)
-    empty += g.unit < 0;
   if (empty) {
     for (size_t u = 0; u < expertUnit_.size(); ++u)
       if (!expertUnit_[u].vram && expertUnit_[u].guest < 0)
@@ -1070,12 +1080,15 @@ void Model::qwen4_guests_fill() {
   gpu_.begin();
   for (size_t s = 0; s < expertGuest_.size(); ++s) {
     GuestSlot &g = expertGuest_[s];
+    if (g.live)
+      continue;
     if (g.unit < 0) {
       if (next >= cand.size())
         continue;
       g.unit = int32_t(cand[next++]);
       expertUnit_[size_t(g.unit)].guest = int32_t(s);
     }
+    g.live = true;
     const size_t u = size_t(g.unit);
     const ExpertUnit &eu = expertUnit_[u];
     uint64_t at = g.off;
@@ -1090,16 +1103,51 @@ void Model::qwen4_guests_fill() {
   gpu_.copy(expertTblStage_, 0, expertTbl_, 0, expertTblHost_.size() * 8);
   gpu_.barrier();
   gpu_.submit_wait();
-  guestsLive_ = true;
+  qwen4_guests_check("fill");
+}
+
+// ENGINE_GUEST_CHECK=1: read every live guest back and compare it with the
+// unit in host memory (something wrote into lent memory if they differ).
+void Model::qwen4_guests_check(const char *when) {
+  static const bool on = std::getenv("ENGINE_GUEST_CHECK") != nullptr;
+  if (!on)
+    return;
+  std::vector<uint8_t> tmp;
+  size_t live = 0, bad = 0;
+  for (const GuestSlot &g : expertGuest_) {
+    if (!g.live || g.unit < 0)
+      continue;
+    ++live;
+    const ExpertUnit &eu = expertUnit_[size_t(g.unit)];
+    uint64_t at = g.off;
+    bool same = true;
+    for (uint32_t t = 0; t < 3; ++t) {
+      tmp.resize(eu.bytes[t]);
+      gpu_.download(g.buf, at, tmp.data(), eu.bytes[t]);
+      same = same && std::memcmp(tmp.data(), static_cast<const uint8_t *>(expertHost_[eu.arena].map) + eu.off[t],
+                                 eu.bytes[t]) == 0;
+      at += pad64(eu.bytes[t]);
+    }
+    if (!same) {
+      ++bad;
+      if (bad <= 4)
+        std::fprintf(stderr, "guest check (%s): slot at %s+%llu (row %u) differs from unit %d\n", when,
+                     g.inBatch ? "scratch" : "store", (unsigned long long)g.off, g.row0, g.unit);
+    }
+  }
+  std::fprintf(stderr, "guest check (%s): %zu live, %zu differ\n", when, live, bad);
 }
 
 // Point the guests' table rows back at host memory: their slots are about to be used.
-void Model::qwen4_guests_evict() {
-  if (!guestsLive_)
-    return;
+void Model::qwen4_guests_evict(bool storeToo, uint32_t batchRows) {
   const uint32_t X = ck_.config().experts;
-  uint64_t *tbl = static_cast<uint64_t *>(expertTblStage_.map);
-  for (const GuestSlot &g : expertGuest_) {
+  uint64_t *tbl = expertGuest_.empty() ? nullptr : static_cast<uint64_t *>(expertTblStage_.map);
+  size_t n = 0;
+  for (GuestSlot &g : expertGuest_) {
+    if (!g.live || !(g.inBatch ? g.row0 < batchRows : storeToo))
+      continue;
+    g.live = false;
+    ++n;
     if (g.unit < 0)
       continue;
     const size_t u = size_t(g.unit);
@@ -1109,8 +1157,8 @@ void Model::qwen4_guests_evict() {
       tbl[row] = expertTblHost_[row] = expertHost_[eu.arena].address + eu.off[t];
     }
   }
-  gpu_.upload(expertTbl_, 0, expertTblHost_.data(), expertTblHost_.size() * 8);
-  guestsLive_ = false;
+  if (n)
+    gpu_.upload(expertTbl_, 0, expertTblHost_.data(), expertTblHost_.size() * 8);
 }
 
 void Model::qwen4_log_experts(uint32_t layer, const vk::Buffer &src, uint64_t off, uint32_t n, bool counts) {
@@ -1161,6 +1209,8 @@ void Model::qwen4_expert_cache_tick() {
   if (!tokens)
     return;
   ++expertTicks_;
+  if ((expertTicks_ & 15u) == 0)
+    qwen4_guests_check("tick");
   // Older uses fade: half as heavy after ENGINE_EXPERT_HALFLIFE tokens (default 1,000).
   static const double halfLife = [] {
     const char *hl = std::getenv("ENGINE_EXPERT_HALFLIFE");
@@ -1353,6 +1403,27 @@ void Model::qwen4_alloc_batch() {
   region("mtp_emb", B * H * 4);
   region("mtp_cat", B * HC * 2 * H * 4);
   batch_ = gpu_.alloc(at, "qwen4 prefill scratch");
+  // Regions a kernel indexes by token row: outside a prefill only the first
+  // MaxVerify rows are used, so the rest can hold guest copies of experts
+  // (qwen4_guests_*). ENGINE_GUEST_CHECK=1 reads the guests back every 16
+  // steps and reports any that something wrote over.
+  batchLend_.clear();
+  if (batch_.deviceLocal)
+    // Not "conv": qwen4_verify_commit replays the GDN layers into its first 30 * MaxVerify rows.
+    for (const char *nm : {"res", "xn", "hc_gate", "ple_key", "ple_gated", "ple_norm", "big", "gu", "yd",
+                           "mtp_cat", "q", "attn_o", "z", "gated", "qh", "rece"}) {
+      auto it = boff_.find(nm);
+      auto nx = std::next(it);
+      uint64_t end = at;
+      for (const auto &kv : boff_) // the region ends where the next one by offset starts
+        if (kv.second > it->second && kv.second < end) end = kv.second;
+      (void)nx;
+      const uint64_t bytes = end - it->second;
+      batchLend_.push_back({it->second, bytes, bytes / B});
+      if (std::getenv("ENGINE_PLACEMENT_LOG"))
+        std::fprintf(stderr, "  scratch region %-10s at %llu, %llu bytes a row\n", nm,
+                     (unsigned long long)it->second, (unsigned long long)(bytes / B));
+    }
 }
 
 void Model::qwen4_ensure_qsa(uint32_t needPositions) {
@@ -2878,7 +2949,7 @@ void Model::qwen4_prefill_layer_major(const std::vector<uint32_t> &ids, uint32_t
   const bool lastRange = (c0 + n == nAll);
   const uint32_t posBase = pos_;
   const uint64_t BA = batch_.address;
-  qwen4_guests_evict(); // the store and the stage are needed for what they were made for
+  qwen4_guests_evict(true, ~0u); // the store, the stage and the scratch are needed for what they were made for
   static const char *const names[6] = {"res", "xn", "recd", "hc_inj", "ple_emb", "mtp_emb"};
   struct Restore {
     std::map<std::string, uint64_t> &m;
@@ -3159,6 +3230,7 @@ void Model::qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<Im
     const uint32_t pos0 = pos_;
     const bool lastChunk = (c0 + Tn == nAll);
     const uint32_t slot = chunkIdx & 1u;
+    qwen4_guests_evict(false, Tn); // this chunk writes the first Tn rows of the scratch regions
     if (usePle && !pleFut.valid())
       pleFut = launch_ple(c0, Tn, slot);
 
