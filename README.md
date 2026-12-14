@@ -161,43 +161,29 @@ would send the engine down the WMMA path, which RADV/ACO cannot assemble on thes
 RDNA1 (`gfx101x`) meets the same gates on paper; it is untested and the `dp4a` kernels were never
 exercised there.
 
-### 2. Estimated throughput — a proportional model, **not measured**
+### 2. Estimated throughput — **not measured**
 
-**Scope: this table is for one model only.** Every number in it, measured and estimated, is
-**Qwen4-35B-A3B, EXL3 3.17 bpw (`3.17bpw_h4_ng8`) + `IQ4_NL` engram** — the only checkpoint verified
-on the 680M — running with `--capacity 4096` for the probes, `chunk=4096`,
-`layersPerSubmit=2`, `temperature 0` and the default `ENGINE_SPEC_CONF`. `pp` is a **3,584-token
-prefill** (`--spec-k 3`); `tg` and `tg K=4` are **`--gen 256` decode from a 1,024-token prompt**
-(`--spec-k 0` and `--spec-k 4 --mtp-vocab 65536`). Exact commands: §6 of the
-[performance page](docs/shifter-680m-performance.md).
+**Scope:** Qwen4-35B-A3B, EXL3 3.17 bpw + `IQ4_NL` engram only (the verified checkpoint),
+`--capacity 4096`, `temperature 0`, default `ENGINE_SPEC_CONF`; `pp` = 3,584-token prefill,
+`tg` = 1K-prompt `--gen 256` (commands: [performance page](docs/shifter-680m-performance.md) §6).
+Other checkpoints need their own anchor — bytes/token track bpw, ALU/token tracks active params.
 
-The **scaling factors** (CU × clock for prefill, memory bandwidth for decode, ALU ops for the
-compute bound) are model-independent; the **anchors are not**. The byte term moves directly with
-bits-per-weight (4.17 bpw is ~32 % more bytes/token than 3.17 bpw), and the ALU term tracks active
-parameters and per-weight decode cost — so a different checkpoint or quant needs its own measured
-`pp`/`tg` anchor before the per-part factors are applied. Do not carry these numbers across
-checkpoints. Long context is not modelled either: on the 680M `pp` decays 522 → 293 tok/s from 4K
-to 128K while `tg` stays ~21–23, and that decay is not extrapolated per part.
+**Derivation.** The 680M's measured profile (performance §4) says prefill is compute-bound and
+decode is DRAM-bound, so each estimate scales by the resource that binds it:
 
-Within that scope, the estimates are anchored to the measured 680M numbers (12 CU / 2.2 GHz /
-51.2 GB/s wire) and scale each one by the resource that binds it in the measured profile (§4 of the
-performance page):
+| Term | Formula | 680M check |
+|---|---|---|
+| `pp` | `522.4 × (CU/12) × (GHz/2.2)` — compute-bound; weights stream at only 0.2–7 GB/s | 522 |
+| `tg` DRAM | `14.60 × (BW/51.2 GB/s)` — 73 % of wire, 2.56 GB read per token | 14.6 |
+| `tg` ALU | `≈ 3.3 × CU × GHz` — 6.5 G weights/token × ~3 ops ÷ (CU × 64 lanes × GHz) | 87 |
+| `tg` | `min(DRAM, ALU)` | 14.6 |
+| `tg` MTP `K=4` | ×2.33 when DRAM-bound, ×1.5–2 when ALU-bound | 34.0 |
 
-- **prefill** is compute/attention-bound, not DRAM-bound (weight streaming during prefill runs at
-  only 0.2–7 GB/s), so `pp ≈ 522.4 × (CU/12) × (boost/2.2 GHz)`;
-- **1-token decode** is DRAM-bound at ~73 % of the wire limit, so `tg ≈ 14.60 × (BW/51.2 GB/s)` —
-  **but only where that value stays under the ALU bound**;
-- **the ALU bound**: at 3.17 bpw a token touches ~6.5 G weights (2.56 GB ÷ 3.17 bits), and EXL3
-  trellis decode + `dp4a` costs roughly 2–4 32-bit ALU ops per weight, i.e. 13–26 G ops/token. A
-  part sustains `CU × 64 lanes × clock` ops/s, so **2 CU @ 2.2 GHz tops out at ~11–22 tok/s even
-  with zero memory stalls** — below the 25.5 tok/s its bandwidth implies. The 680M is unaffected:
-  its ALU ceiling is 65–131 tok/s against 14.6 measured (4–9× headroom), which is exactly why its
-  decode is bandwidth-bound and why decode on a 2-CU part can land near the 680M's number despite
-  1/6 the CUs;
-- **MTP `K=4`** keeps the measured 2.33× ratio only on bandwidth-bound parts; on an ALU-bound part
-  the verify step reads less but computes more, so the gain shrinks (assume ~1.5–2×).
+The ALU row is what keeps the 2-CU entry honest: at 3.17 bpw decode touches ~6.5 G weights/token and
+EXL3 trellis + `dp4a` costs ~3 ALU ops each, so 2 CU @ 2.2 GHz caps near 14 tok/s however fast its
+memory is.
 
-**All rows below: Qwen4-35B-A3B EXL3 3.17 bpw + `IQ4_NL` engram; `pp` = 3.5K-token prefill, `tg` = 1K-prompt `--gen 256`. `tg`/`pp` assume the checkpoint is fully resident — see §3 for the spilled case.**
+**All rows: same checkpoint; `pp` = 3.5K-token prefill, `tg` = 1K-prompt `--gen 256`; `tg`/`pp` assume full VRAM residency — see §3 for the spilled case.**
 
 | GPU | Class | gfx | CUs | boost | mem BW | est. `pp` 3.5K | est. `tg` 1-tok | est. `tg` MTP `K=4` | Verified checkpoint fits? |
 |---|---|---|---:|---:|---:|---:|---:|---:|---|
@@ -211,68 +197,37 @@ performance page):
 | RX 6900 XT | dGPU | `gfx1030` | 80 | 2.25 GHz | 512 GB/s | ≈ 3,560 | ≈ 146 ‡‡ | ≈ 340 ‡‡ | Marginal — 16 GB, same spill; same ≈ 20–35 tok/s |
 | **Radeon Pro W6800** | dGPU | `gfx1030` | 60 | 2.24 GHz | 512 GB/s | ≈ 2,660 | ≈ 146 | ≈ 340 | **Yes** — 32 GB; the only RDNA2 dGPU with room for the checkpoint |
 
-† Bandwidth term only, and an upper bound for this part: Van Gogh sustains well below its 1.6 GHz
-boost under continuous GPU load, which pushes it toward the ALU bound.
-‡ **ALU-bound, not bandwidth-bound.** The bandwidth term is 25.5 tok/s, but the ALU ceiling is only
-~11–22 tok/s before any stall, so the realistic figure is single digits to low teens — a 2-CU part
-decodes at roughly the 680M's measured rate, not 1.75× it, even though its memory is faster. This is
-the least reliable row in the table: at 2 CUs the whole proportional model is at its weakest, and
-MTP's 2.33× does not carry over. The `pp` figure is the same kind of compute scaling, and at 2 CUs
-per-layer submission overhead is no longer negligible, so treat it as optimistic too.
+† Van Gogh: bandwidth term only; sustained clocks sit under the 1.6 GHz boost.
+‡ 610M: ALU-bound (see the derivation) — the 25.5 tok/s bandwidth term is unreachable, and `pp` is
+optimistic too since per-layer submission overhead matters at 2 CUs.
+‡‡ dGPU: full-VRAM-residency figure. The fit column gives the spill result; `pp` survives spilling far
+better than `tg` (a 4,096-token chunk amortises one weight read).
 
-‡‡ **Full VRAM residency only.** This figure is what the card does if the 3.17 bpw checkpoint
-fits; the fit column gives the spill-adjusted reality, and §3 explains why. `pp` survives spilling
-much better than `tg`, because a 4,096-token chunk amortises one weight read (`≈ 0.7 s` of PCIe at
-20 GB/s against `≈ 1.3 s` of compute on a 72-CU card) while decode pays per token.
-
-How much to trust these: expect **±25 %** on `pp` and **±30 %** on `tg`, and treat every number as
-conditional on the same 3.17 bpw checkpoint, context and batch shape. Two cross-checks: the model
-predicts ~640 tok/s of Wave32 prefill for a 780M-class clock, and upstream measures 1,005–1,205
-tok/s with WMMA (a 1.6–1.9× WMMA advantage — the documented RDNA3-vs-RDNA2 gap rather than a
-contradiction); and on the 680M the model reduces to the measured numbers by construction.
+Expect ±25 % on `pp`, ±30 % on `tg`. Cross-check: the model predicts ≈640 tok/s of Wave32 prefill at
+780M clocks, and upstream measures 1,005–1,205 tok/s with WMMA.
 
 ### 3. What happens when the checkpoint does not fit
 
-**The engine has no expert cache and no CPU compute path.** What it has is a static two-tier
-placement decided once at load (`qwen4_upload_weights`, `!cooperativeMatrix` branch):
+**The engine has no expert cache and no CPU compute path.** `qwen4_upload_weights` splits once at
+load: always-read tensors (attention/GDN/HC/shared/router/head) claim device-local 1 GiB arenas
+first, routed `moe.experts.*` cores after. `Gpu::alloc()` falls back to `HOST_VISIBLE`, so overflow
+stays resident and the shaders read it in place through buffer device addresses — all 256 experts
+per layer remain addressable, with no LRU, hot-set tracking, prefetch or promotion. On an APU that
+memory is the same DRAM; on a dGPU it is system RAM behind PCIe. The PLE **engram** (SSD → CPU ring
+cache → per-token GPU region) is the only streamer, and it streams an embedding table, not weights.
 
-1. **Tier 1** — every always-read tensor (attention/GDN/HC/shared/router/head, `moe.experts.`
-   excluded by name) is placed first, largest-first, so it claims the first arenas;
-2. **Tier 2** — the routed `moe.experts.*` cores, largest-first, so only they spill.
+So the table above is a full-residency figure. With spill, per-token PCIe traffic ≈
+`spill fraction × 2.4 GB` (only ~3 of 256 experts are active per token):
 
-Arenas are 1 GiB first-fit-decreasing, and `Gpu::alloc()` prefers device-local then falls back to
-`HOST_VISIBLE | COHERENT`. So overflow is **automatic, zero-copy, and permanent**: spilled tensors
-live in host-visible memory and the shaders read them directly through `buffer_device_address` —
-the GPU never copies them back, and nothing runs on the CPU. On an APU that memory is the same DRAM
-(which is why the VRAM-first ordering works); on a **dGPU** it is system RAM behind PCIe, paid on
-every access.
-
-What is missing relative to a llama.cpp-style MoE offloader: **no** capacity-bounded expert cache,
-**no** LRU/hot-set tracking (all 256 experts of every layer stay resident and addressable — some
-just sit in host memory), **no** promotion on reuse, **no** prefetch, **no** CPU-side GEMM. The only
-true streamer in the engine is the PLE **engram**: SSD → CPU ring cache → a small GPU scratch region
-per token (`ple::EngramTable::prefetch`), i.e. I/O prefetch of a 22 GB embedding table, not weights.
-
-**Consequence for the table above: the `tg`/`pp` estimates assume full VRAM residency and are not
-reachable on a card whose checkpoint spills.** Spill is favourable in one respect — the tiering puts
-the cold routed experts in host memory, and only ~3 of 256 experts per layer are read per token, so
-per-token PCIe traffic is roughly `spill fraction × 2.4 GB`:
-
-| VRAM | spilled expert weights | PCIe traffic / token | est. 1-token decode |
+| VRAM | spilled experts | PCIe/token | est. 1-token decode |
 |---:|---:|---:|---:|
 | 32 GB (W6800) | 0 | 0 | ≈ 146 tok/s (the table figure) |
 | 16 GB (6800/6900 XT) | ~3–6 GB | ~0.5–0.9 GB | ≈ **20–35 tok/s** |
 | 12 GB (6700 XT) | ~7 GB | ~1.1 GB | ≈ **15–20 tok/s** |
 | 8 GB (6600 XT, PCIe 4.0 **x8**) | ~11 GB | ~1.7 GB | ≈ **7–12 tok/s** |
 
-Assumes ~20 GB/s practical over PCIe 4.0 x16 (halve it for x8) and a uniform spill fraction; treat
-these as order-of-magnitude, not the ±30 % of the table. The point is the shape: a 16 GB card lands
-near the 680M's 14.6 tok/s rather than the 146 tok/s its VRAM bandwidth suggests, and MTP gains
-shrink as each verify step re-reads spilled experts. On a dGPU, watch the split directly with
-`mem_info_vram_used` vs `mem_info_gtt_used` while it runs.
-
-Loading any of this onto a dGPU also crosses PCIe once (~17 GB), which is slower than the APU's
-in-band copy.
+Order-of-magnitude only, at ~20 GB/s over PCIe 4.0 x16 (halve for x8); loading the checkpoint also
+crosses PCIe once. Watch the split on a dGPU with `mem_info_vram_used` vs `mem_info_gtt_used`.
 
 ### 4. Choosing the device and validating a new part
 
