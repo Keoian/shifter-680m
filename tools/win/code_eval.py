@@ -71,9 +71,11 @@ TASKS = [
 ]
 
 
-def ask(url, key, prompt, max_tokens, thinking):
+def ask(url, key, prompt, max_tokens, thinking, temperature=0.0, seed=None):
     body = {"model": "default", "messages": [{"role": "user", "content": prompt}], "max_tokens": max_tokens,
-            "temperature": 0, "enable_thinking": thinking, "chat_template_kwargs": {"enable_thinking": thinking}}
+            "temperature": temperature, "enable_thinking": thinking, "chat_template_kwargs": {"enable_thinking": thinking}}
+    if seed is not None:
+        body["seed"] = seed
     req = urllib.request.Request(url.rstrip("/") + "/v1/chat/completions", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json", "Authorization": "Bearer " + key})
     t0 = time.perf_counter()
@@ -103,23 +105,28 @@ def main():
     ap.add_argument("--max-tokens", type=int, default=1500)
     ap.add_argument("--thinking", action="store_true")
     ap.add_argument("--out", default="")
+    ap.add_argument("--temperature", type=float, default=0.0)
+    ap.add_argument("--first-seed", type=int, default=1)
+    ap.add_argument("--samples", type=int, default=1, help="answers a task, with seeds 1, 2, ... (needs --temperature)")
     args = ap.parse_args()
     passed, toks, secs, rows = 0, 0, 0.0, []
-    for name, task, tests in TASKS:
-        prompt = task + "\n\nAnswer with one Python code block containing the complete solution and nothing else to run."
-        text, usage, dt = ask(args.url, args.key, prompt, args.max_tokens, args.thinking)
-        m = re.search(r"```(?:python|py)?\s*\n(.*?)```", text, re.S)
-        ok, why = run_code(m.group(1), tests) if m else (False, "no code block")
-        passed += ok
-        toks += usage.get("completion_tokens", 0)
-        secs += dt
-        rows.append({"task": name, "pass": bool(ok), "why": why, "tokens": usage.get("completion_tokens", 0), "seconds": dt})
-        print("%-14s %s  %4d tok %6.1f s  %s" % (name, "pass" if ok else "FAIL", usage.get("completion_tokens", 0), dt, "" if ok else why), flush=True)
+    for sample in range(args.samples):
+      for name, task, tests in TASKS:
+          prompt = task + "\n\nAnswer with one Python code block containing the complete solution and nothing else to run."
+          text, usage, dt = ask(args.url, args.key, prompt, args.max_tokens, args.thinking, args.temperature,
+                              sample + args.first_seed if args.temperature > 0 else None)
+          m = re.search(r"```(?:python|py)?\s*\n(.*?)```", text, re.S)
+          ok, why = run_code(m.group(1), tests) if m else (False, "no code block")
+          passed += ok
+          toks += usage.get("completion_tokens", 0)
+          secs += dt
+          rows.append({"task": name, "pass": bool(ok), "why": why, "tokens": usage.get("completion_tokens", 0), "seconds": dt})
+          print("%-14s %s  %4d tok %6.1f s  %s" % (name, "pass" if ok else "FAIL", usage.get("completion_tokens", 0), dt, "" if ok else why), flush=True)
     print("%s: %d of %d passed, %d tokens in %.0f s (%.1f tok/s over whole requests)"
-          % (args.label or "result", passed, len(TASKS), toks, secs, toks / secs if secs else 0))
+          % (args.label or "result", passed, len(TASKS) * args.samples, toks, secs, toks / secs if secs else 0))
     if args.out:
         with open(args.out, "a", encoding="utf-8") as f:
-            f.write(json.dumps({"label": args.label, "passed": passed, "of": len(TASKS), "tokens": toks, "seconds": secs, "tasks": rows}) + "\n")
+            f.write(json.dumps({"label": args.label, "passed": passed, "of": len(TASKS) * args.samples, "tokens": toks, "seconds": secs, "tasks": rows}) + "\n")
 
 
 if __name__ == "__main__":

@@ -378,7 +378,8 @@ private:
   // Outside a recording: account the logged picks and swap units if it pays.
   // beside: run the swaps on the copy queue while the commit and the drafts run
   // (main layers only; the draft head's experts are left alone).
-  void qwen4_expert_cache_tick(bool beside = false);
+  // countOnly: take the picks into the heat, move nothing.
+  void qwen4_expert_cache_tick(bool beside = false, bool countOnly = false);
   struct DmaHold { // for submissions that touch no main-layer expert
     vk::Gpu &g;
     explicit DmaHold(vk::Gpu &gpu) : g(gpu) { g.dma_hold(true); }

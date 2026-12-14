@@ -139,6 +139,8 @@ std::filesystem::path find_engram_file(const std::filesystem::path &modelPath) {
 } // namespace
 
 void Model::qwen4_init(const std::filesystem::path &spv) {
+  if (std::getenv("ENGINE_TIMING")) // --timing where there is no command line for it (server mode)
+    opt_.timing = true;
   if (opt_.specK > max_verify() - 1u)
     std::fprintf(stderr, "qwen4: --spec-k %u runs at depth %u (ENGINE_MAX_VERIFY=%u allows it)\n", opt_.specK,
                  max_verify() - 1u, std::min(MaxVerify, opt_.specK + 1u));
@@ -1358,6 +1360,12 @@ void Model::qwen4_guests_fill_end() {
 void Model::qwen4_guests_fill(bool later) {
   static const bool laterOk = !(std::getenv("ENGINE_FILL_LATER") && std::getenv("ENGINE_FILL_LATER")[0] == '0');
   qwen4_guests_fill_end();
+  if (later && laterOk && gpu_.has_dma()) // slots not in use: the units they kept are not owed anything
+    for (GuestSlot &g : expertGuest_)
+      if (!g.live && !g.dead && g.unit >= 0) {
+        expertUnit_[size_t(g.unit)].guest = -1;
+        g.unit = -1;
+      }
   size_t idle = 0, empty = 0;
   for (const GuestSlot &g : expertGuest_) {
     if (g.dead) continue;
@@ -1494,7 +1502,7 @@ void Model::qwen4_log_experts(uint32_t layer, const vk::Buffer &src, uint64_t of
   expertLogN_[layer] = n;
 }
 
-void Model::qwen4_expert_cache_tick(bool beside) {
+void Model::qwen4_expert_cache_tick(bool beside, bool countOnly) {
   if (!expertLog_.buffer)
     return;
   const auto &c = ck_.config();
@@ -1562,7 +1570,7 @@ void Model::qwen4_expert_cache_tick(bool beside) {
     h0 = expertHits_;
     m0 = expertMisses_;
   }
-  if (wanted.empty() || (beside && filling)) // the copy queue is busy with what is used most
+  if (wanted.empty() || countOnly || (beside && filling)) // the copy queue is busy with what is used most
     return;
   std::sort(wanted.begin(), wanted.end());
   wanted.erase(std::unique(wanted.begin(), wanted.end()), wanted.end());
@@ -3592,6 +3600,33 @@ void Model::qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<Im
     qwen4_guests_fill(true);
     return;
   }
+  // A few tokens behind a context go through the verify step, up to max_verify()
+  // at a time: about 60 ms each, and the guests stay where they are. Through
+  // the 40-layer pass below, 5 tokens took 280 to 350 ms, and the server ends
+  // every prompt with such a piece (the opening of the assistant's turn, after
+  // its snapshot). ENGINE_FEED_VERIFY: up to how many tokens (default 20, 0 off).
+  static const uint32_t feedVerify = [] {
+    const char *e = std::getenv("ENGINE_FEED_VERIFY");
+    return (e && e[0]) ? uint32_t(std::atoi(e)) : 20u;
+  }();
+  if (mtpEnabled_ && pos_ > 0 && nAll <= feedVerify && !hasImages && !lpTargets_ && !opt_.trace &&
+      !gpu_.info().cooperativeMatrix && !std::getenv("ENGINE_SERIAL_PREFILL")) {
+    std::vector<std::vector<float>> lg;
+    for (uint32_t at = 0; at < nAll;) {
+      uint32_t t = std::min(max_verify(), nAll - at);
+      if (nAll - at - t == 1 && t > 2) --t; // a verify step takes at least two
+      const std::vector<uint32_t> part(ids.begin() + at, ids.begin() + at + t);
+      if (t == 1) {
+        qwen4_step(part[0], -1);
+      } else {
+        qwen4_verify_forward(part, lg);
+        qwen4_verify_commit(part, t, lg[t - 1], false);
+      }
+      at += t;
+      emit_prefill_progress(at - t, t, nAll, 1u, 1u);
+    }
+    return;
+  }
   // ENGINE_SERIAL_PREFILL forces the one-token-at-a-time decode path (used by
   // --check-decode to compare the batched prefill against decode).
   if (std::getenv("ENGINE_SERIAL_PREFILL")) {
@@ -3688,6 +3723,8 @@ void Model::qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<Im
   // Ranges of three chunks or more go layer by layer where that is set up
   // (qwen4_prefill_layer_major); a last short chunk, logprobs, images and
   // traces take the chunk-by-chunk loop below.
+  static const bool laterOk = !(std::getenv("ENGINE_FILL_LATER") && std::getenv("ENGINE_FILL_LATER")[0] == '0');
+  const bool refillLater = laterOk && gpu_.has_dma() && !lpTargets_ && !expertGuest_.empty();
   const bool layerMajorOk = !lpTargets_ && !hasImages && !opt_.trace && !mropeActive_;
   std::future<void> pleFut;
 
@@ -3697,7 +3734,10 @@ void Model::qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<Im
     ensure_kv(pos_ + std::min(nAll - c0, std::max(1u, prefillSlots_) * opt_.chunk));
     BA = batch_.address;
     const bool layerMajor = layerMajorOk && prefillSlots_ >= 2;
-    qwen4_expert_cache_tick();
+    // With a copy queue the refill after the prompt picks its units by what the
+    // prompt used, so nothing is swapped here with the GPU waiting (up to 256
+    // swaps, 90 ms, a pass).
+    qwen4_expert_cache_tick(false, refillLater);
     // From three chunks up: below that, staging every expert of every layer
     // costs as much as the chunks' own reads of the experts they use.
     // With the second stage the copies hide behind the layers' own work, and a
@@ -3896,6 +3936,8 @@ void Model::qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<Im
     }
     pos_ += Tn;
   }
+  if (refillLater)
+    qwen4_expert_cache_tick(false, true);
   qwen4_guests_fill(!lpTargets_); // back into the store and stages a layer-major pass used
   if (const char *rd = std::getenv("ENGINE_RES_DUMP")) { // debug: the last token's residual after every layer
     const uint64_t traceOff = ioLogitsOff_ + uint64_t(mtpEnabled_ ? MaxVerify : 1u) * c.vocab * 4;

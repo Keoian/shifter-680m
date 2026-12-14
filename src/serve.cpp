@@ -85,6 +85,18 @@ int serve_stdio(Model &m) {
     try {
       json r = json::parse(line);
       std::string op = r.value("op", "");
+      // ENGINE_SERVE_TIMES=1: every command but next_spec, with its wall time.
+      struct OpTimer {
+        std::string op;
+        size_t n;
+        std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+        ~OpTimer() {
+          static const bool on = std::getenv("ENGINE_SERVE_TIMES") != nullptr;
+          if (on && op != "next_spec" && op != "next")
+            std::fprintf(stderr, "op %-14s %6zu tokens %8.1f ms\n", op.c_str(), n,
+                         1e3 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        }
+      } opTimer{op, r.contains("ids") ? r["ids"].size() : 0u};
       if (op == "info") {
         reply({{"vocab", m.config().vocab}, {"capacity", m.capacity()},
                {"pos", m.position()}, {"mtp", m.mtp_enabled()}, {"spec_k", m.spec_k()},
