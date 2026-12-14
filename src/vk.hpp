@@ -136,6 +136,9 @@ public:
   // the CPU wrote before it. Whoever records this must see to it that the event
   // is set whatever happens: the card waits for it without a limit.
   void wait_event(VkEvent e);
+  // What a polling wait() does between two looks at the fence (a piece of work of
+  // some 20 us, true if there was one); see set_spin. Empty: nothing.
+  void set_spin_work(std::function<bool()> f) { spinWork_ = std::move(f); }
   // For benchmarks that record what this class has no call for.
   VkDevice device_handle() const { return device_; }
   VkCommandBuffer command_buffer() const { return cmd_; }
@@ -197,6 +200,7 @@ private:
   VkQueue queue_ = VK_NULL_HANDLE;
   uint32_t family_ = 0;
   VkCommandPool pool_ = VK_NULL_HANDLE;
+  std::function<bool()> spinWork_;
   VkCommandBuffer cmdMain_ = VK_NULL_HANDLE;
   std::array<VkCommandBuffer, 24> cmdRing_{};
   size_t ringNext_ = 0;

@@ -4200,6 +4200,8 @@ void Model::qwen4_cpu_setup() {
         const ExpertUnit &u = expertUnit_[size_t(l) * X + x];
         return reinterpret_cast<const uint32_t *>(static_cast<const uint8_t *>(expertHost_[u.arena].map) + u.off[part]);
       });
+  if (const char *m = std::getenv("ENGINE_CPU_MAIN"); !(m && m[0] == '0')) // the thread that polls the fence helps
+    gpu_.set_spin_work([this] { return cpuPool_ && cpuSeq_ != 0 && cpuPool_->help(); });
   if (opt_.verbose)
     std::fprintf(stderr, "cpu experts: %s threads, up to %u experts a layer\n", e, cpuMaxExperts_);
 }

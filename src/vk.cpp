@@ -910,7 +910,10 @@ void Gpu::wait() {
   }();
   if (spinEnv == 1 || (spinEnv == -1 && spin_)) {
     while (vkGetFenceStatus(device_, fence_) == VK_NOT_READY)
-      for (int i = 0; i < 64; ++i) _mm_pause();
+      for (int i = 0; i < 64; ++i) {
+        if (spinWork_ && spinWork_()) break; // did a piece of work: look at the fence again
+        _mm_pause();
+      }
   }
   VkResult r = vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX);
   if (submit_log()) {

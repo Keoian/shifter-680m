@@ -55,6 +55,10 @@ public:
   ~Pool();
   // Before the round's first submission: the requests it will make, in order.
   void arm(std::vector<Stage> stages);
+  // Runs one piece of the request being served, false without one. Any thread
+  // may call it while a round is armed: the one that polls the round's fence
+  // keeps a core busy anyway.
+  bool help();
   // After its fence: returns when the threads are idle again.
   void finish();
 
@@ -67,7 +71,6 @@ private:
   struct Batch { std::vector<Task> tasks; std::atomic<uint32_t> count{0}; };
   void lead();
   void work();
-  bool help(); // runs one task of the current batch, false without one
   void serve(const Stage &s);
 
   VkDevice dev_;
