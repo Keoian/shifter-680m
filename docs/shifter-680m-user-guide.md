@@ -43,6 +43,12 @@ python3 -m venv .venv
 | Qwen3.6-35B-A3B | `SQ4` | ~21.8 GiB | Gated; untested on 680M |
 | Inkling-2-Mini | `SHI4` + DSpark | ~16.7 GiB | Untested on 680M |
 
+**Format × GPU (important):** only **EXL3** (plus the `int8`/`bf16` dense paths) has RDNA2 kernels.
+The SHI4 / SQ4 / SQ6 GEMMs are WMMA-only — `gemm*`/`gemm_sq128` pipelines are created inside
+`if (hasCoop)` in `src/model.cpp`, so on a `cooperative matrix 0` device they do not exist and a
+dispatch would throw. A SHI4 or SQ4 checkpoint therefore loads on **RDNA3 only**; on RDNA2 download
+EXL3. Measured EXL3-vs-SHI4 numbers on a 780M live in [`qwen4.md`](qwen4.md).
+
 ---
 
 ## 3. Starting, Loading & Running on Demand
@@ -95,7 +101,7 @@ To enable **vision**, add `--mmproj /path/to/mmproj-F16.gguf` (recommended `--ca
 
 | System RAM | BIOS UMA Carve | Recommended Max Context (Qwen4 EXL3 3.17bpw) | Notes |
 |---|---|---|---|
-| **16 GB** | any | **not viable** | Weights alone are ~16.6 GiB; nothing left for the OS. |
+| **16 GB** | any | **not viable for this engine** | The smallest checkpoint shifter loads is Inkling-2-Mini at ~16.7 GiB — nothing left for the OS. For 16 GB boxes use llama.cpp with a GGUF (e.g. MiniCPM5-15B-A2.5B Q3 ≈ 6.8 GB); shifter has no loader for those architectures. |
 | **24 GB** | 8 GB | `4K`–`16K` (tight) | Expect swap pressure above 16K; a smaller carve cuts context further. |
 | **32 GB** | **8 GB** | **Up to `131K` text** (~20.5 GiB GPU total, ~8 GiB OS free) / **`32K`–`64K` with `--mmproj`** | Verified on 32 GB LPDDR5 with 8 GB UMA; VRAM-first ordering keeps KV & hot weights in VRAM. |
 | **64 GB** | 8–16 GB | **`131K`+ text & vision** | Ample headroom for 4.17bpw / SHI4 checkpoints as well. |
