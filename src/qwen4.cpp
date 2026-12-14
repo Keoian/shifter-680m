@@ -240,7 +240,13 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
     }
     for (uint32_t b : {3u, 4u}) {
       std::string sb = std::to_string(b);
-      pipe_["exl3_gemv_b2_" + sb + "_r0"] = mk("exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 2u, 0u, 0u, 1u, direct & 1u});
+      // AMD's own driver: an expert is decoded once for up to ENGINE_MOE_PASS
+      // tokens (2..5; 0 for the portable kernel, once for every two).
+      const char *mp = std::getenv("ENGINE_MOE_PASS");
+      const uint32_t moePass = (mp && mp[0]) ? uint32_t(std::atoi(mp)) : gpu_.info().amdProprietary ? 5u : 0u;
+      pipe_["exl3_gemv_b2_" + sb + "_r0"] =
+          moePass >= 2u ? mk("exl3_gemv_moe_pf", sizeof(Exl3GemvBPush), {b, std::min(moePass, 5u)})
+                        : mk("exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 2u, 0u, 0u, 1u, direct & 1u});
       pipe_["exl3_gemv_b2_" + sb + "_r1"] = mk("exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 2u, 1u, 0u, 2u});
       if (hasCoop) {
         pipe_["exl3_gemm_" + sb + "_64_h"] = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 64u, 1u});

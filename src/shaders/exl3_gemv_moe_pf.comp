@@ -1,0 +1,97 @@
+#version 460
+// The routed experts of a verify step (T = 2..5 tokens), for AMD's own driver:
+// exl3_gemv_b's dynamic path without the residual pass, with every weight read
+// and decoded once for all the tokens that picked the expert. exl3_gemv_b goes
+// over an expert once for every two tokens, and tests the count in every tile.
+// The sums are the same integers, the results the same floats.
+// Grid: (N / 128, active experts, 1); 4 waves, each a quarter of K.
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#include "exl3_common.glsl"
+
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint BITS = 3;   // 3 or 4
+layout(constant_id = 1) const uint MAX_N = 5;  // most tokens in one pass, 2..5 (more tokens, more registers)
+
+layout(push_constant, scalar) uniform P {
+  uint64_t trellis, a_rec, svh, out_, actExp, cntBuf, offBuf;
+  uint K, N, expertStrideBytes, aStrideB, outStride, outColOff, T;
+} p;
+
+const uint TILES_W = 8u;
+const uint TILE_U32 = 8u * BITS;
+
+shared float s_red[MAX_N][4][128];
+
+void main() {
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+  uint nb0 = gl_WorkGroupID.x * 8u;
+
+  uint expert = U32(p.actExp).v[gl_WorkGroupID.y];
+  uint nTok = U32(p.cntBuf).v[expert];
+  uint rec0 = U32(p.offBuf).v[expert];
+  uint64_t tBase = exl3_expert_base(p.trellis, expert, p.expertStrideBytes);
+  if (nTok == 0u) return;
+
+  uint KT = p.K >> 4u;
+  uint NT = p.N >> 4u;
+  uint m = lane & 3u;
+  uint col0 = lane >> 2u;
+
+  // the two words of a tile the lane's eight codes lie in
+  uint wHi, wLo, sh = 0u;
+  if (BITS == 3u) {
+    uint b1 = ((lane << 3u) + 257u) * 3u;
+    wHi = wrap_w((b1 - 16u) >> 5u, 24u);
+    wLo = wrap_w((b1 + 20u) >> 5u, 24u);
+    sh = (0u - (b1 + 21u)) & 31u;
+  } else {
+    wHi = (lane + 31u) & 31u;
+    wLo = lane;
+  }
+
+  for (uint done = 0u; done < nTok;) {
+    uint n = min(nTok - done, MAX_N);
+    uint64_t aBase = p.a_rec + uint64_t(rec0 + done) * uint64_t(p.aStrideB);
+    if (n == 1u) {
+#define TN 1u
+#include "exl3_gemv_moe_body.glsl"
+#undef TN
+    } else if (n == 2u) {
+#define TN 2u
+#include "exl3_gemv_moe_body.glsl"
+#undef TN
+    } else if (MAX_N >= 3u && n == 3u) {
+#define TN 3u
+#include "exl3_gemv_moe_body.glsl"
+#undef TN
+    } else if (MAX_N >= 4u && n == 4u) {
+#define TN 4u
+#include "exl3_gemv_moe_body.glsl"
+#undef TN
+    } else if (MAX_N >= 5u) {
+#define TN 5u
+#include "exl3_gemv_moe_body.glsl"
+#undef TN
+    }
+    barrier();
+    // a wave a token
+    for (uint t = sg; t < n; t += 4u) {
+      uint slot = rec0 + done + t;
+      float biasTerm = (1536.0 * MUL1_K_INV + MUL1_K_BIAS) *
+                       F32(p.a_rec + uint64_t(slot) * uint64_t(p.aStrideB)).v[2];
+      uvec2 svp = V2U(p.svh + uint64_t(expert * p.N + nb0 * 16u) * 2u).v[lane];
+      uint base4 = lane * 4u;
+      vec4 v = vec4(biasTerm);
+      [[unroll]] for (uint w = 0u; w < 4u; ++w)
+        v += vec4(s_red[t][w][base4], s_red[t][w][base4 + 1u], s_red[t][w][base4 + 2u], s_red[t][w][base4 + 3u]);
+      had128_wave(v, lane);
+      v *= vec4(unpackHalf2x16(svp.x), unpackHalf2x16(svp.y));
+      uint64_t outPtr = p.out_ + (uint64_t(slot) * uint64_t(p.outStride) + uint64_t(p.outColOff) + uint64_t(nb0 * 16u)) * 4u;
+      F4(outPtr).v[lane] = v;
+    }
+    done += n;
+    if (done < nTok) barrier();
+  }
+}
