@@ -196,7 +196,7 @@ memory is.
 | GPU | Class | gfx | CUs | boost | mem BW | est. `pp` 3.5K | est. `tg` 1-tok | est. `tg` MTP `K=4` | Verified checkpoint fits? |
 |---|---|---|---:|---:|---:|---:|---:|---:|---|
 | **Radeon 680M** | iGPU | `gfx1035` | 12 | 2.2 GHz | 51.2 GB/s | **522** *(measured)* | **14.6** *(measured)* | **34.0** *(measured)* | **Yes** — verified: **32 GB total, 8 GB carved out** (≈24 GB left for Linux) |
-| Radeon 660M | iGPU | `gfx1035` | 6 | 1.9 GHz | 38.4 GB/s | ≈ 226 | ≈ 11 | ≈ 26 | Only a 32 GB laptop with a ≥4 GB carve; most 660M boxes are 16 GB → no |
+| Radeon 660M | iGPU | `gfx1035` | 6 | 1.9 GHz | 38.4 GB/s | ≈ 226 | ≈ 11 | ≈ 26 | Only a 32 GB laptop with an 8 GB carve (4 GB = short context only; 0.5–2 GB won't fit the working set); most 660M boxes are 16 GB → no |
 | Radeon 610M (Ryzen 7000 desktop) | iGPU | `gfx1036` | 2 | 2.2 GHz | 89.6 GB/s | ≈ 87 | ≈ 5–10 ‡ | ≈ 10–20 ‡ | Yes on a 32–64 GB desktop (large carve possible), but very slow |
 | Van Gogh / Steam Deck | iGPU | `gfx1033` | 8 | 1.6 GHz | 88 GB/s | ≈ 253 | ≈ 25 † | ≈ 58 † | No — 16 GB shared, weights alone are ~16.6 GiB |
 

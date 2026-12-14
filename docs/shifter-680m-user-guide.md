@@ -95,9 +95,27 @@ To enable **vision**, add `--mmproj /path/to/mmproj-F16.gguf` (recommended `--ca
 
 | System RAM | BIOS UMA Carve | Recommended Max Context (Qwen4 EXL3 3.17bpw) | Notes |
 |---|---|---|---|
-| **24 GB** | 4–8 GB | `4K`–`16K` (tight) | Expect swap pressure above 16K. |
+| **16 GB** | any | **not viable** | Weights alone are ~16.6 GiB; nothing left for the OS. |
+| **24 GB** | 8 GB | `4K`–`16K` (tight) | Expect swap pressure above 16K; a smaller carve cuts context further. |
 | **32 GB** | **8 GB** | **Up to `131K` text** (~20.5 GiB GPU total, ~8 GiB OS free) / **`32K`–`64K` with `--mmproj`** | Verified on 32 GB LPDDR5 with 8 GB UMA; VRAM-first ordering keeps KV & hot weights in VRAM. |
 | **64 GB** | 8–16 GB | **`131K`+ text & vision** | Ample headroom for 4.17bpw / SHI4 checkpoints as well. |
+
+**How small can the carve be?** The carve is not where the weights have to live — they spill into GTT,
+which is the same DRAM — but it *is* where the non-evictable working set has to live:
+
+- the batch/scratch arena: **~2.5 GiB at `chunk=4096`** (scales roughly with `--chunk`, not exposed by `serve.py`);
+- the sparse KV: **~22 MiB per 1K tokens of `--capacity`**, and it is a **device-local-only** allocation
+  (`bind_sparse_slices` has no host fallback) — it fails hard rather than spilling.
+
+| Carve | Verdict |
+|---|---|
+| **0.5–2 GB** | **Below the working set.** The batch alone is ~2.5 GiB, so it is forced into GTT — the exact condition the VRAM-first fix removed: 2.1–4.7 s submissions, `amdgpu` 2 s ring timeouts, `MODE2` reset risk, and a 7× slower GTT path afterwards. Not recommended. |
+| **4 GB** | Fits the batch plus ~64K of KV, no margin; weights spill to GTT. Expect the 8 GB numbers to hold on a healthy boot (measured GTT copy ≈ 38.8 GB/s vs VRAM 33.5–45.6), with more exposure if a reset degrades GTT. |
+| **8 GB** | The verified point (measured 7,968/8,192 MiB peak at 128K). |
+
+Smaller carves are not "just slower": they reintroduce the timeout failure mode and cap the usable
+context. Changing the carve is a BIOS operation and a reboot; it is also outside this workspace's
+rules (the split is intentionally left at 8 GB).
 
 - **Storage:** Reserve ~22 GB on fast NVMe SSD for the streamed `IQ4_NL` engram file plus ~17 GB for the EXL3 weights (and ~900 MB for `mmproj-F16.gguf` if using vision).
 
