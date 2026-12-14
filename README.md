@@ -95,6 +95,12 @@ ranges, memory envelopes and reproduction commands:
   the SQ/SHI **prefill** GEMMs are WMMA-only, so these are RDNA3 checkpoints.
 - EXL3 `2.17bpw_h3` / `2.65bpw_h4` — 2-bit trellis, no kernel (3/4/5 only). Same
   [`turboderp`](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3) repo, other branches.
+- **Mixed-bit EXL3 quants.** The kernel set is uniform 3/4/5-bit, so a quant that mixes widths cannot
+  dispatch. Example: [`Mia-AiLab/Cyber-Frost-35B-EXL3-16GB`](https://huggingface.co/Mia-AiLab/Cyber-Frost-35B-EXL3-16GB)
+  is a Qwen4-MoE checkpoint whose geometry matches this engine exactly (40 layers, 256 experts,
+  hidden 2048, hc 4/256) — yet it stores **2-bit gate/up experts**, 3-bit down experts, 6-bit dense
+  and 8-bit hyper-connection weights, and its 38 GiB engram is embedded as BF16 tensors rather than
+  the external `.gguf_file` the PLE path expects. Architecture: supported. Quant: not.
 
 **Anything else** — Llama, MiniCPM, Gemma, … — has no loader at all: the graph code is per family
 (`qwen4.cpp`, the Qwen3.6 path in `model.cpp`, `inkling.cpp`). Porting an architecture is a code

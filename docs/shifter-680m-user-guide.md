@@ -56,7 +56,10 @@ EXL3. Measured EXL3-vs-SHI4 numbers on a 780M live in [`qwen4.md`](qwen4.md).
 trellis decoder branches on `BITS == 3 / 4 / 5`. The `<N>.<xx>bpw_h<H>` naming means *N-bit experts
 + H-bit head*, so `3.17bpw_h4` = 3/4 and `4.17bpw_h5` = 4/5 both work, while `2.17bpw_h3` (2-bit
 experts, 3-bit head) and `2.65bpw_h4` (2-bit tensors mixed in) have **no pipeline to dispatch** —
-they fail at the first MoE dispatch, not gracefully.
+they fail at the first MoE dispatch, not gracefully. The same applies to **mixed-bit** quants such as
+[`Mia-AiLab/Cyber-Frost-35B-EXL3-16GB`](https://huggingface.co/Mia-AiLab/Cyber-Frost-35B-EXL3-16GB)
+(2-bit gate/up experts, 3-bit down experts, 6-bit dense, 8-bit hyper-connections) even though its
+architecture and geometry are plain Qwen4-MoE.
 
 ---
 
