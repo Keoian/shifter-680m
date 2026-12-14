@@ -24,7 +24,8 @@ narrower PR #11, which is closed).
 > performance page for the full test conditions and caveats.
 
 **Scope: this is an APU engine.** It is designed, measured and tuned around **RDNA2 APUs with one
-unified DRAM pool** (VRAM carve + GTT), where overflowing VRAM into GTT costs nothing extra. `gfx103x`
+unified DRAM pool** (one 8 GB VRAM carve inside the same 32 GB, the remainder addressable as GTT),
+where overflowing VRAM into GTT costs nothing extra. `gfx103x`
 dGPUs take the same code path — the gate is a capability, not a device class — but they pay PCIe for
 every spilled expert and have never been executed here. See
 [Other RDNA2 GPUs and APUs](#other-rdna2-gpus-and-apus).
@@ -72,7 +73,8 @@ ranges, memory envelopes and reproduction commands:
 ## Quick Start (Radeon 680M)
 
 Prerequisites: Linux with **Mesa RADV**, `g++` (C++20), `glslc` ≥ 1.4.x (Vulkan SDK), Python
-3.10+, **32 GB RAM with an 8 GB UMA carve**, and ~40 GB of fast SSD (≈17 GB weights + ≈22 GB
+3.10+, **32 GB RAM total, of which 8 GB is carved out for the GPU** (≈24 GB left for Linux), and
+~40 GB of fast SSD (≈17 GB weights + ≈22 GB
 engram + ≈0.9 GB vision projector). Do **not** build with `WITH_HSA=1` on RDNA2.
 
 ### 1. Build
@@ -193,7 +195,7 @@ memory is.
 
 | GPU | Class | gfx | CUs | boost | mem BW | est. `pp` 3.5K | est. `tg` 1-tok | est. `tg` MTP `K=4` | Verified checkpoint fits? |
 |---|---|---|---:|---:|---:|---:|---:|---:|---|
-| **Radeon 680M** | iGPU | `gfx1035` | 12 | 2.2 GHz | 51.2 GB/s | **522** *(measured)* | **14.6** *(measured)* | **34.0** *(measured)* | **Yes** — verified on 8 GB carve + 32 GB RAM |
+| **Radeon 680M** | iGPU | `gfx1035` | 12 | 2.2 GHz | 51.2 GB/s | **522** *(measured)* | **14.6** *(measured)* | **34.0** *(measured)* | **Yes** — verified: **32 GB total, 8 GB carved out** (≈24 GB left for Linux) |
 | Radeon 660M | iGPU | `gfx1035` | 6 | 1.9 GHz | 38.4 GB/s | ≈ 226 | ≈ 11 | ≈ 26 | Only a 32 GB laptop with a ≥4 GB carve; most 660M boxes are 16 GB → no |
 | Radeon 610M (Ryzen 7000 desktop) | iGPU | `gfx1036` | 2 | 2.2 GHz | 89.6 GB/s | ≈ 87 | ≈ 5–10 ‡ | ≈ 10–20 ‡ | Yes on a 32–64 GB desktop (large carve possible), but very slow |
 | Van Gogh / Steam Deck | iGPU | `gfx1033` | 8 | 1.6 GHz | 88 GB/s | ≈ 253 | ≈ 25 † | ≈ 58 † | No — 16 GB shared, weights alone are ~16.6 GiB |
