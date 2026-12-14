@@ -40,6 +40,11 @@ uint mul1_hash_at(uint t, uint at) {
   return w * 0x83DCD12Du;
 }
 
+// decode_mul1_u8_byte((t >> at) & 0xFFFF), see mul1_hash_at and below.
+uint decode_mul1_u8_at(uint t, uint at) {
+  return (dotPacked4x8EXT(mul1_hash_at(t, at), 0x01010101u) + 3u) >> 2u;
+}
+
 uint decode_mul1_i8_byte(uint w) {
   uint p = mul1_hash(w);
   int s = int(dotPacked4x8EXT(p, 0x01010101u)) - 509;

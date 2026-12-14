@@ -223,22 +223,24 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
     pipe_["exl3_qgu_s_r0"] = mk("exl3_quant_gu", sizeof(Exl3QuantGuPush), {0u, 0u, 0u});
     pipe_["exl3_qgu_s_r1"] = mk("exl3_quant_gu", sizeof(Exl3QuantGuPush), {0u, 0u, 1u});
     pipe_["exl3_qgu_t_h_r0"] = mk("exl3_quant_gu", sizeof(Exl3QuantGuPush), {1u, 1u, 0u});
+    // ENGINE_DIRECT3 bits: 1 the experts of a verify step, 2 the output head, 4 the
+    // single-token kernel. A lane loads both words its codes span, no shuffles.
+    const char *d3 = std::getenv("ENGINE_DIRECT3");
+    const uint32_t direct = (d3 && d3[0]) ? uint32_t(std::atoi(d3)) : gpu_.info().amdProprietary ? 3u : 0u;
     for (uint32_t b : {3u, 4u, 5u}) {
       std::string sb = std::to_string(b);
-      pipe_["exl3_gemv_" + sb + "_r0"] = mk("exl3_gemv", sizeof(Exl3GemvPush), {b, 0u, 0u, 1u});
-      pipe_["exl3_gemv_" + sb + "_r1"] = mk("exl3_gemv", sizeof(Exl3GemvPush), {b, 1u, 0u, 1u});
+      pipe_["exl3_gemv_" + sb + "_r0"] = mk("exl3_gemv", sizeof(Exl3GemvPush), {b, 0u, 0u, 1u, (direct >> 2) & 1u});
+      pipe_["exl3_gemv_" + sb + "_r1"] = mk("exl3_gemv", sizeof(Exl3GemvPush), {b, 1u, 0u, 1u, (direct >> 2) & 1u});
       for (uint32_t ft = 2; ft <= std::max(5u, max_verify()); ++ft) {
         std::string sft = std::to_string(ft);
         uint32_t nwB = (ft >= 5u) ? 4u : 2u; // N_WAVES=2 gives exact 5 full-wave loads for T=2..4; 4 caps VGPRs at T=5!
         pipe_["exl3_gemv_bt" + sft + "_" + sb + "_r1"] =
-            mk("exl3_gemv_b", sizeof(Exl3GemvBPush), {b, ft, 1u, 1u, nwB});
+            mk("exl3_gemv_b", sizeof(Exl3GemvBPush), {b, ft, 1u, 1u, nwB, (direct >> 1) & 1u});
       }
     }
     for (uint32_t b : {3u, 4u}) {
       std::string sb = std::to_string(b);
-      const char *d3 = std::getenv("ENGINE_DIRECT3");
-      const uint32_t direct3 = (d3 && d3[0]) ? d3[0] != '0' : gpu_.info().amdProprietary;
-      pipe_["exl3_gemv_b2_" + sb + "_r0"] = mk("exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 2u, 0u, 0u, 1u, direct3});
+      pipe_["exl3_gemv_b2_" + sb + "_r0"] = mk("exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 2u, 0u, 0u, 1u, direct & 1u});
       pipe_["exl3_gemv_b2_" + sb + "_r1"] = mk("exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 2u, 1u, 0u, 2u});
       if (hasCoop) {
         pipe_["exl3_gemm_" + sb + "_64_h"] = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 64u, 1u});
