@@ -84,11 +84,17 @@ ranges, memory envelopes and reproduction commands:
 
 | Model | Checkpoint | Resident | Why it should work |
 |---|---|---:|---|
-| Qwen4-35B-A3B | [`turboderp`](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3) `3.65bpw_h5_ng8` | ≈18.9 GiB | 3-bit experts + 5-bit head, same kernels; untested here |
-| Qwen4-35B-A3B | [`turboderp`](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3) `4.17bpw_h5_ng8` | ~20.9 GiB | 4-bit experts + 5-bit head; measured on a 780M, untouched here; tight on 32 GB |
+| Qwen4-35B-A3B | [`turboderp`](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3) `4.17bpw_h5_ng8` | ~20.9 GiB | 4-bit experts + 5-bit head; **loads and answers correctly on the 680M** (2026-12-14 smoke: `LOADED`, `Paris`), long context untested |
 
-**24 GB budget (8 GB carve + ~18 GB GTT):** the three revisions above fit — 16.97 / ≈18.9 / ≈20.9 GiB
-resident, leaving room for KV and batch. Nothing larger does: `5.13bpw_h6` (~24 GiB) and
+**`3.65bpw_h5_ng8` loads but is broken — do not use it.** On 2026-12-14 it loaded cleanly
+(18.08 GiB resident, 15.3 s) and then produced incoherent text on 4/4 prompts, while its files
+hash-match HF's LFS objects exactly. It is structurally `3.17` with a 5-bit head, and `4.17` with
+3-bit experts — the combination "3-bit experts + 5-bit head" is the suspect. Measurements:
+`results/20261214-2105-shifter-680m-exl3-365-vs-417-loadtest.md` in the tuning workspace.
+
+**24 GB budget (8 GB carve + ~18 GB GTT):** `3.17bpw_h4` (16.97 GiB) and `4.17bpw_h5` (≈20.9 GiB
+resident; measured 19.95 GiB at 4K) fit, leaving room for KV and batch. Nothing larger does:
+`5.13bpw_h6` (~24 GiB) and
 `6.08bpw_h6` (~29 GiB) ship a 6-bit `lm_head`, and every community "24 GB" quant checked fails the
 same way — `Mia-AiLab/…-EXL3-24GB` (head 8), `Mia-AiLab/Cyber-Frost-…-24GB` (head 6),
 `SolsticeAI/…-True4bit` (head 6), `ProCreations/…-4.5bpw` (head 8, experts 4/5/6),
