@@ -1425,10 +1425,12 @@ void Model::qwen4_expert_cache_tick() {
   ++expertTicks_;
   if ((expertTicks_ & 15u) == 0)
     qwen4_guests_check("tick");
-  // Older uses fade: half as heavy after ENGINE_EXPERT_HALFLIFE tokens (default 1,000).
+  // Older uses fade: half as heavy after ENGINE_EXPERT_HALFLIFE tokens. 300 by
+  // default: on the same six prompts through the server, 1,000 wrote 30.4 and
+  // 29.8 tok/s (1K and 6K medians), 300 wrote 33.2 and 31.0, 3,000 28.9 and 27.8.
   static const double halfLife = [] {
     const char *hl = std::getenv("ENGINE_EXPERT_HALFLIFE");
-    return (hl && hl[0]) ? std::max(1.0, std::atof(hl)) : 1000.0;
+    return (hl && hl[0]) ? std::max(1.0, std::atof(hl)) : 300.0;
   }();
   expertHeatInc_ *= std::pow(2.0, double(tokens) / halfLife);
   if (expertHeatInc_ > 1e9) {
@@ -1450,9 +1452,10 @@ void Model::qwen4_expert_cache_tick() {
   std::sort(wanted.begin(), wanted.end());
   wanted.erase(std::unique(wanted.begin(), wanted.end()), wanted.end());
   std::sort(wanted.begin(), wanted.end(), [&](uint32_t a, uint32_t b) { return expertHeat_[a] > expertHeat_[b]; });
-  // A swap is two 1.15 MiB copies over the bus (about 0.35 ms): up to 24 a
-  // step, and more after a prefill chunk, which shows what the prompt uses.
-  size_t maxSwaps = 24;
+  // A swap is one or two 1.15 MiB copies over the bus (0.17 ms into a guest
+  // slot, 0.35 ms into an arena): up to 48 a step, and more after a prefill
+  // chunk, which shows what the prompt uses.
+  size_t maxSwaps = 48;
   if (const char *ms = std::getenv("ENGINE_EXPERT_SWAPS"); ms && ms[0])
     maxSwaps = size_t(std::strtoull(ms, nullptr, 10));
   if (bulk) {
@@ -1480,7 +1483,7 @@ void Model::qwen4_expert_cache_tick() {
     // Worth the two copies only when clearly more used than what it evicts.
     static const double margin = [] {
       const char *mg = std::getenv("ENGINE_EXPERT_MARGIN");
-      return (mg && mg[0]) ? std::atof(mg) : 1.25;
+      return (mg && mg[0]) ? std::atof(mg) : 1.0;
     }();
     if (expertHeat_[hu] < expertHeat_[vu] * margin + expertHeatInc_)
       break;
