@@ -456,7 +456,21 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * 256 * 2 * 2;
   uint64_t kvTotalBytes = uint64_t(qsaLayers_) * kvBytes;
   uint64_t sliceStride = uint64_t(opt_.capacity) * 256 * 2;
-  if (gpu_.info().sparseBuffer && !std::getenv("ENGINE_EAGER_KV")) {
+  // One sparse buffer a layer where one for all layers would pass the
+  // device's buffer size limit (2 GiB on AMD's Windows driver: 81,920
+  // positions); ENGINE_KV_SPLIT=1 forces it, =0 keeps the single buffer.
+  bool kvSplit = gpu_.info().sparseBuffer && kvTotalBytes > gpu_.info().maxBufferBytes;
+  if (const char *e = std::getenv("ENGINE_KV_SPLIT"); e && e[0])
+    kvSplit = gpu_.info().sparseBuffer && e[0] != '0';
+  if (kvSplit && !std::getenv("ENGINE_EAGER_KV")) {
+    for (uint32_t l = 0; l < qsaLayers_; ++l) {
+      vk::Buffer sp = gpu_.alloc_sparse(kvBytes, "kv cache (one layer)");
+      if (!(sp.sparseAlign > 0 && (sliceStride % sp.sparseAlign) == 0 && (uint64_t(1024) * 512 % sp.sparseAlign) == 0))
+        throw sq::Error("the KV cache cannot be split a layer at this capacity (sparse page alignment)");
+      kvLayer_.push_back(std::move(sp));
+    }
+    kvCommitted_ = 0;
+  } else if (gpu_.info().sparseBuffer && !std::getenv("ENGINE_EAGER_KV")) {
     vk::Buffer sp = gpu_.alloc_sparse(kvTotalBytes, "kv cache");
     if (sp.sparseAlign > 0 && (sliceStride % sp.sparseAlign) == 0 &&
         (uint64_t(1024) * 512 % sp.sparseAlign) == 0) {
@@ -541,8 +555,8 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
                  "qwen4: %u layers (%u GDN + %u QSA%s), resident %.2f GiB, state %.1f MiB, kv %.1f MiB (%u pos%s)\n",
                  c.layers, gdnLayers, attnLayers, mtpEnabled_ ? " + MTP" : "",
                  gpu_.allocated() / 1073741824.0, state_.size / 1048576.0,
-                 (kv_.size + qsaRawK_.size + qsaPooledK_.size) / 1048576.0, opt_.capacity,
-                 kv_.sparse ? ", sparse paged" : "");
+                 (kvTotalBytes + qsaRawK_.size + qsaPooledK_.size) / 1048576.0, opt_.capacity,
+                 kv_sparse() ? (kvLayer_.empty() ? ", sparse paged" : ", sparse paged, one buffer a layer") : "");
 }
 
 void Model::qwen4_upload_weights() {
@@ -1458,10 +1472,11 @@ void Model::qwen4_reset() {
   pleTokenRing_[1] = ple::missing_token;
   lastLogits_.clear();
   gpu_.fill_zero(state_);
-  if (kv_.sparse) {
+  if (kv_sparse()) {
     if (kvCommitted_ > 0)
-      gpu_.fill_zero_slices(kv_, kv_slice_count(), uint64_t(opt_.capacity) * kvElemBytes_,
-                            uint64_t(kvCommitted_) * kvElemBytes_);
+      for (uint32_t p = 0; p < kv_part_count(); ++p)
+        gpu_.fill_zero_slices(kv_part(p), kv_part_slices(), uint64_t(opt_.capacity) * kvElemBytes_,
+                              uint64_t(kvCommitted_) * kvElemBytes_);
   } else {
     gpu_.fill_zero(kv_);
   }
@@ -1655,7 +1670,7 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
 
   const uint32_t QW = (2 * c.heads + 2 * c.kvHeads) * 256;
   const uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * 256 * 2;
-  const uint64_t kc = kv_.address + uint64_t(attnIdx) * 2 * kvBytes, vc = kc + kvBytes;
+  const uint64_t kc = kv_layer_addr(attnIdx, 2 * kvBytes), vc = kc + kvBytes;
   const uint64_t rawK = qsaRawK_.address + uint64_t(attnIdx) * uint64_t(opt_.capacity) * 256u;
   const uint64_t pooledK = qsaPooledK_.address + uint64_t(attnIdx) * uint64_t(opt_.capacity / 4u) * 256u;
 
@@ -2578,7 +2593,7 @@ void Model::qwen4_mtp_kv(uint64_t embAddr, uint64_t hidAddr, uint32_t T, uint32_
   gpu_.barrier();
 
   const uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * 256 * 2;
-  const uint64_t kc = kv_.address + uint64_t(mtpKvLayer_) * 2 * kvBytes, vc = kc + kvBytes;
+  const uint64_t kc = kv_layer_addr(mtpKvLayer_, 2 * kvBytes), vc = kc + kvBytes;
   const uint64_t rawK = qsaRawK_.address + uint64_t(mtpKvLayer_) * uint64_t(opt_.capacity) * 256u;
   const uint64_t pooledK = qsaPooledK_.address + uint64_t(mtpKvLayer_) * uint64_t(opt_.capacity / 4u) * 256u;
   const uint64_t rpBuf = mropeActive_ ? ropePosBuf_.address : 0ull;

@@ -150,6 +150,16 @@ private:
   void record_mtp_kv_batch(uint64_t embAddr, uint64_t hidAddr, uint32_t Tn, uint32_t mtpPos0);
   void embed_token(uint32_t token, float *dst) const;
   uint32_t kv_slice_count() const;
+  // The KV cache is one buffer (kv_) or, where one would pass the device's
+  // buffer size limit, one sparse buffer a layer (kvLayer_).
+  uint32_t kv_part_count() const { return kvLayer_.empty() ? 1u : uint32_t(kvLayer_.size()); }
+  const vk::Buffer &kv_part(uint32_t p) const { return kvLayer_.empty() ? kv_ : kvLayer_[p]; }
+  vk::Buffer &kv_part(uint32_t p) { return kvLayer_.empty() ? kv_ : kvLayer_[p]; }
+  uint32_t kv_part_slices() const { return kv_slice_count() / kv_part_count(); }
+  bool kv_sparse() const { return kv_part(0).sparse; }
+  uint64_t kv_layer_addr(uint32_t layer, uint64_t layerBytes) const {
+    return kvLayer_.empty() ? kv_.address + uint64_t(layer) * layerBytes : kvLayer_[layer].address;
+  }
   void ensure_kv(uint32_t needPositions);
   void collect_timing();
   // ---- A4 prefill on native INT4 WMMA (HSA), see prefill.cpp
@@ -341,6 +351,7 @@ private:
   std::map<std::string, vk::Buffer> scaleMaps_; // expert -> input-scale row
   std::set<std::string> unitInScale_;           // weights verified to have unit inputScale & unrotated
   vk::Buffer scratch_, state_, kv_, io_, batch_;
+  std::vector<vk::Buffer> kvLayer_;
   vk::Buffer mtpShortlist_, mtpHeadCore_, mtpHeadScale_, mtpArgmaxBuf_;
   vk::Buffer specState_, specGdnQkv_, specGdnAb_, specHiddens_, specTaps_;
   uint32_t lastVerifyT_ = 0;
@@ -398,6 +409,7 @@ private:
   struct Snapshot {
     vk::Buffer state;
     vk::Buffer kv;
+    std::vector<vk::Buffer> kvMore; // the rest of the KV when it does not fit one buffer (snap_kv_*)
     vk::Buffer dsparkKv;
     vk::Buffer qsaRawK;
     vk::Buffer qsaPooledK;
@@ -411,6 +423,10 @@ private:
     std::vector<float> lastHidden;
     bool valid = false;
   };
+  // Snapshot KV storage: the slices in order, snap_kv_per() of them a buffer.
+  uint32_t snap_kv_per(uint32_t nSlices, uint64_t sliceBytes) const;
+  void snap_kv_reserve(Snapshot &sn, uint32_t nSlices, uint64_t sliceBytes);
+  static const vk::Buffer &snap_kv_buf(const Snapshot &sn, uint32_t i) { return i == 0 ? sn.kv : sn.kvMore[i - 1]; }
   std::vector<Snapshot> snapshots_;
  public:
   std::vector<float> lastMixer_; // layer_once: attention/GDN output
