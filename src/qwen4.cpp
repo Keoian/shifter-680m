@@ -983,6 +983,19 @@ void Model::qwen4_place_experts() {
       std::memcpy(expertTblStage_.map, tbl.data(), tbl.size() * 8);
     }
   }
+  if (expertTblStage_.buffer && prefillStore_.buffer && !(std::getenv("ENGINE_EXPERT_GUESTS") &&
+                                                           std::getenv("ENGINE_EXPERT_GUESTS")[0] == '0')) {
+    uint64_t unitMax = 0;
+    for (const Unit &u : units)
+      unitMax = std::max(unitMax, u.bytes);
+    for (const vk::Buffer *b : {&expertStage_, &prefillStore_})
+      for (uint64_t at = 0; at + unitMax <= b->size; at += unitMax)
+        expertGuest_.push_back({*b, at, -1});
+    qwen4_guests_fill();
+    if (std::getenv("ENGINE_PLACEMENT_LOG"))
+      std::fprintf(stderr, "  %zu expert guests in the prefill store and stage (%.0f MiB)\n",
+                   expertGuest_.size(), double(expertGuest_.size()) * unitMax / 1048576.0);
+  }
   // From here on VRAM keeps `reserve` free: other buffers go to host memory,
   // and a KV commit that needs VRAM takes it back from the least used experts.
   gpu_.set_local_reserve(reserve, [this](uint64_t) { return qwen4_demote_experts(); });
@@ -1030,6 +1043,76 @@ bool Model::qwen4_demote_experts() {
   return true;
 }
 
+// Copy a unit from its host arena into a guest slot (recorded) and return the slot's addresses.
+static inline uint64_t pad64(uint64_t b) { return (b + 63) & ~uint64_t(63); }
+
+// Fill the guest slots: slots that keep a unit get it copied back, empty ones
+// take the most used units that are not in VRAM. Then the table points there.
+void Model::qwen4_guests_fill() {
+  if (expertGuest_.empty() || guestsLive_)
+    return;
+  const uint32_t X = ck_.config().experts;
+  std::vector<uint32_t> cand;
+  size_t empty = 0;
+  for (const GuestSlot &g : expertGuest_)
+    empty += g.unit < 0;
+  if (empty) {
+    for (size_t u = 0; u < expertUnit_.size(); ++u)
+      if (!expertUnit_[u].vram && expertUnit_[u].guest < 0)
+        cand.push_back(uint32_t(u));
+    const size_t n = std::min(empty, cand.size());
+    std::partial_sort(cand.begin(), cand.begin() + long(n), cand.end(),
+                      [&](uint32_t a, uint32_t b) { return expertHeat_[a] > expertHeat_[b]; });
+    cand.resize(n);
+  }
+  uint64_t *tbl = static_cast<uint64_t *>(expertTblStage_.map);
+  size_t next = 0;
+  gpu_.begin();
+  for (size_t s = 0; s < expertGuest_.size(); ++s) {
+    GuestSlot &g = expertGuest_[s];
+    if (g.unit < 0) {
+      if (next >= cand.size())
+        continue;
+      g.unit = int32_t(cand[next++]);
+      expertUnit_[size_t(g.unit)].guest = int32_t(s);
+    }
+    const size_t u = size_t(g.unit);
+    const ExpertUnit &eu = expertUnit_[u];
+    uint64_t at = g.off;
+    for (uint32_t t = 0; t < 3; ++t) {
+      gpu_.copy(expertHost_[eu.arena], eu.off[t], g.buf, at, pad64(eu.bytes[t]));
+      const size_t row = (u / X * 3 + t) * X + u % X;
+      tbl[row] = expertTblHost_[row] = g.buf.address + at;
+      at += pad64(eu.bytes[t]);
+    }
+  }
+  gpu_.barrier();
+  gpu_.copy(expertTblStage_, 0, expertTbl_, 0, expertTblHost_.size() * 8);
+  gpu_.barrier();
+  gpu_.submit_wait();
+  guestsLive_ = true;
+}
+
+// Point the guests' table rows back at host memory: their slots are about to be used.
+void Model::qwen4_guests_evict() {
+  if (!guestsLive_)
+    return;
+  const uint32_t X = ck_.config().experts;
+  uint64_t *tbl = static_cast<uint64_t *>(expertTblStage_.map);
+  for (const GuestSlot &g : expertGuest_) {
+    if (g.unit < 0)
+      continue;
+    const size_t u = size_t(g.unit);
+    const ExpertUnit &eu = expertUnit_[u];
+    for (uint32_t t = 0; t < 3; ++t) {
+      const size_t row = (u / X * 3 + t) * X + u % X;
+      tbl[row] = expertTblHost_[row] = expertHost_[eu.arena].address + eu.off[t];
+    }
+  }
+  gpu_.upload(expertTbl_, 0, expertTblHost_.data(), expertTblHost_.size() * 8);
+  guestsLive_ = false;
+}
+
 void Model::qwen4_log_experts(uint32_t layer, const vk::Buffer &src, uint64_t off, uint32_t n, bool counts) {
   if (!expertLog_.buffer || layer >= expertLogKind_.size() || n == 0 || n > 256u)
     return;
@@ -1057,8 +1140,9 @@ void Model::qwen4_expert_cache_tick() {
     auto use = [&](uint32_t e, uint32_t times) {
       const size_t u = size_t(l) * X + e;
       expertHeat_[u] += expertHeatInc_ * times;
-      (expertUnit_[u].vram ? expertHits_ : expertMisses_) += times;
-      if (!expertUnit_[u].vram)
+      const bool served = expert_served(expertUnit_[u]);
+      (served ? expertHits_ : expertMisses_) += times;
+      if (!served)
         wanted.push_back(uint32_t(u));
       picks += times;
     };
@@ -1118,7 +1202,7 @@ void Model::qwen4_expert_cache_tick() {
   std::vector<uint32_t> victims;
   victims.reserve(expertUnit_.size() / 3);
   for (size_t u = 0; u < expertUnit_.size(); ++u)
-    if (expertUnit_[u].vram)
+    if (expert_served(expertUnit_[u]))
       victims.push_back(uint32_t(u));
   maxSwaps = std::min(maxSwaps, victims.size());
   std::partial_sort(victims.begin(), victims.begin() + long(maxSwaps), victims.end(),
@@ -1135,11 +1219,40 @@ void Model::qwen4_expert_cache_tick() {
     if (expertHeat_[hu] < expertHeat_[vu] * margin + expertHeatInc_)
       break;
     ExpertUnit &h = expertUnit_[hu], &v = expertUnit_[vu];
+    if (v.guest >= 0) { // a guest gives its slot up for nothing: one copy in, no copy out
+      if (!recording) {
+        gpu_.begin();
+        recording = true;
+      }
+      GuestSlot &g = expertGuest_[size_t(v.guest)];
+      if (h.guest >= 0) // (kept a slot through a prefill, not live) cannot happen while guests are live
+        expertGuest_[size_t(h.guest)].unit = -1;
+      uint64_t at = g.off;
+      for (uint32_t t = 0; t < 3; ++t) {
+        gpu_.copy(expertHost_[h.arena], h.off[t], g.buf, at, pad64(h.bytes[t]));
+        const size_t rh = (size_t(hu) / X * 3 + t) * X + hu % X, rv = (size_t(vu) / X * 3 + t) * X + vu % X;
+        tbl[rh] = expertTblHost_[rh] = g.buf.address + at;
+        tbl[rv] = expertTblHost_[rv] = expertHost_[v.arena].address + v.off[t];
+        gpu_.copy(expertTblStage_, rh * 8, expertTbl_, rh * 8, 8);
+        gpu_.copy(expertTblStage_, rv * 8, expertTbl_, rv * 8, 8);
+        at += pad64(h.bytes[t]);
+      }
+      gpu_.barrier();
+      g.unit = int32_t(hu);
+      h.guest = v.guest;
+      v.guest = -1;
+      ++expertSwaps_;
+      continue;
+    }
     if (h.bytes[0] != v.bytes[0] || h.bytes[1] != v.bytes[1] || h.bytes[2] != v.bytes[2])
       continue;
     if (!recording) {
       gpu_.begin();
       recording = true;
+    }
+    if (h.guest >= 0) { // moving into VRAM for good: its guest slot is free again
+      expertGuest_[size_t(h.guest)].unit = -1;
+      h.guest = -1;
     }
     const vk::Buffer &vb = expertVram_[v.arena], &hb = expertHost_[h.arena];
     uint64_t tmpAt = 0;
@@ -2765,6 +2878,7 @@ void Model::qwen4_prefill_layer_major(const std::vector<uint32_t> &ids, uint32_t
   const bool lastRange = (c0 + n == nAll);
   const uint32_t posBase = pos_;
   const uint64_t BA = batch_.address;
+  qwen4_guests_evict(); // the store and the stage are needed for what they were made for
   static const char *const names[6] = {"res", "xn", "recd", "hc_inj", "ple_emb", "mtp_emb"};
   struct Restore {
     std::map<std::string, uint64_t> &m;
@@ -3221,6 +3335,7 @@ void Model::qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<Im
     }
     pos_ += Tn;
   }
+  qwen4_guests_fill(); // back into the store and stage a layer-major pass used
   if (const char *rd = std::getenv("ENGINE_RES_DUMP")) { // debug: the last token's residual after every layer
     const uint64_t traceOff = ioLogitsOff_ + uint64_t(mtpEnabled_ ? MaxVerify : 1u) * c.vocab * 4;
     if (FILE *f = std::fopen(rd, "wb")) {

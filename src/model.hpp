@@ -277,7 +277,22 @@ private:
     uint32_t arena = 0;      // index into expertVram_ or expertHost_
     uint64_t off[3] = {};    // gate, up, down inside that arena
     uint32_t bytes[3] = {};
+    int32_t guest = -1;      // slot in expertGuest_ holding a VRAM copy of a host unit, or -1
   };
+  // Guests: VRAM that only a layer-major prefill uses (its store and the expert
+  // stage) holds copies of host-memory units the rest of the time. Giving a
+  // slot up costs nothing (the unit never left host memory); filling one is a
+  // single copy across the bus.
+  struct GuestSlot {
+    vk::Buffer buf;
+    uint64_t off = 0;
+    int32_t unit = -1;
+  };
+  std::vector<GuestSlot> expertGuest_;
+  bool guestsLive_ = false; // table rows of the guests point at their slots
+  void qwen4_guests_fill();
+  void qwen4_guests_evict();
+  bool expert_served(const ExpertUnit &eu) const { return eu.vram || (guestsLive_ && eu.guest >= 0); }
   std::vector<ExpertUnit> expertUnit_; // [layer * experts + expert]; the MTP block is layer `layers`
   std::vector<double> expertHeat_;     // decayed use count per unit
   double expertHeatInc_ = 1.0;
