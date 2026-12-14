@@ -84,7 +84,17 @@ ranges, memory envelopes and reproduction commands:
 
 | Model | Checkpoint | Resident | Why it should work |
 |---|---|---:|---|
-| Qwen4-35B-A3B | [`turboderp/Qwen4-35B-A3B-exl3`](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3) `4.17bpw_h5_ng8` | ~20.9 GiB | same 4-bit expert / 5-bit head kernels; measured on a 780M, untouched here; tight on 32 GB |
+| Qwen4-35B-A3B | [`turboderp`](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3) `3.65bpw_h5_ng8` | ≈18.9 GiB | 3-bit experts + 5-bit head, same kernels; untested here |
+| Qwen4-35B-A3B | [`turboderp`](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3) `4.17bpw_h5_ng8` | ~20.9 GiB | 4-bit experts + 5-bit head; measured on a 780M, untouched here; tight on 32 GB |
+
+**24 GB budget (8 GB carve + ~18 GB GTT):** the three revisions above fit — 16.97 / ≈18.9 / ≈20.9 GiB
+resident, leaving room for KV and batch. Nothing larger does: `5.13bpw_h6` (~24 GiB) and
+`6.08bpw_h6` (~29 GiB) ship a 6-bit `lm_head`, and every community "24 GB" quant checked fails the
+same way — `Mia-AiLab/…-EXL3-24GB` (head 8), `Mia-AiLab/Cyber-Frost-…-24GB` (head 6),
+`SolsticeAI/…-True4bit` (head 6), `ProCreations/…-4.5bpw` (head 8, experts 4/5/6),
+`Kryzern/Ember-4-35B-A3B` (2-bit experts). Also note every `turboderp` revision carries a ~19.4 GiB
+`ngram_embedding.safetensors` that the loader **skips** (`src/exl3_loader.cpp`) — supply
+`--engram` from [unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) or PLE is off.
 
 **Not loadable on RDNA2:**
 
