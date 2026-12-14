@@ -269,7 +269,11 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   pipe_["gdn_conv_b"] = mk("gdn_conv_b", sizeof(ConvBPush), {0u, 0u});
   pipe_["gdn_conv_b_h"] = mk("gdn_conv_b", sizeof(ConvBPush), {1u, 1u});
   pipe_["gdn_rec_q4"] = mk("gdn_rec", sizeof(RecPush), {1u});
-  pipe_["gdn_rec_s_q4"] = mk("gdn_rec_s", sizeof(RecSPush), {1u});
+  { // the pipelined recurrence (same sums): on for AMD's own driver, ENGINE_GDN_REC_PF=0/1
+    bool recPf = gpu_.info().amdProprietary;
+    if (const char *e = std::getenv("ENGINE_GDN_REC_PF"); e && e[0]) recPf = e[0] != '0';
+    pipe_["gdn_rec_s_q4"] = mk(recPf ? "gdn_rec_s_pf" : "gdn_rec_s", sizeof(RecSPush), {1u});
+  }
   if (hasCoop)
     pipe_["gdn_rec_b_q4"] = mk("gdn_rec_b", sizeof(RecBPush), {1u, 1u, 1u, 1u});
 
