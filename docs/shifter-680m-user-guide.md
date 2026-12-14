@@ -59,7 +59,10 @@ weights are decoded on the CPU at load (`decode_exl3_matrix` is bit-generic) and
 6-bit or 8-bit *dense* is fine. The `<N>.<xx>bpw_h<H>` naming means *N-bit experts + H-bit head*, so
 `3.17bpw_h4` = 3/4 and `4.17bpw_h5` = 4/5 work, while `2.17bpw_h3` / `2.65bpw_h4` (2-bit experts) and
 any quant with a 6- or 8-bit head have **no pipeline to dispatch** and fail at the first MoE dispatch,
-not gracefully. See the README for the 16 GB survey (no current checkpoint fits).
+not gracefully. A new width is not a constant change: the trellis tile is `TILE_U32 = 8·BITS` words
+per group, the lane→(row,col) map is derived from `bits`, and 5-bit already needs its own shared-memory
+layout (`shared uint s_tile[4][160]`); 6- or 8-bit needs a new decoder. See the README for the 16 GB
+survey (no current checkpoint fits).
 
 ---
 
