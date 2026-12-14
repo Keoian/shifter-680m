@@ -236,7 +236,9 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
     }
     for (uint32_t b : {3u, 4u}) {
       std::string sb = std::to_string(b);
-      pipe_["exl3_gemv_b2_" + sb + "_r0"] = mk("exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 2u, 0u, 0u, 1u});
+      const char *d3 = std::getenv("ENGINE_DIRECT3");
+      const uint32_t direct3 = (d3 && d3[0]) ? d3[0] != '0' : gpu_.info().amdProprietary;
+      pipe_["exl3_gemv_b2_" + sb + "_r0"] = mk("exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 2u, 0u, 0u, 1u, direct3});
       pipe_["exl3_gemv_b2_" + sb + "_r1"] = mk("exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 2u, 1u, 0u, 2u});
       if (hasCoop) {
         pipe_["exl3_gemm_" + sb + "_64_h"] = mk("exl3_gemm", sizeof(Exl3GemmPush), {b, 64u, 1u});

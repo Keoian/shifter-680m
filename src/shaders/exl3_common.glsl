@@ -26,6 +26,20 @@ uint mul1_hash(uint w) {
   return (w & 0xFFFFu) * 0x83DCD12Du;
 }
 
+// mul1_hash((t >> at) & 0xFFFF). A 32-bit multiply runs at a quarter of the rate
+// of other instructions on RDNA1, a 24-bit one at full rate, so on AMD's own
+// driver (DOT_ACCSAT, see common.glsl) the product is put together from the
+// constant's low 24 bits and its top byte: w * 0x83DCD12D = w * 0xDCD12D +
+// ((w * 0x83) << 24) mod 2^32, checked for all 65,536 codes. Only with at > 0:
+// the compiler (23.9.3) does not see that t & 0xFFFF fits 24 bits and would
+// make two slow multiplies of it.
+uint mul1_hash_at(uint t, uint at) {
+  uint w = (t >> at) & 0xFFFFu;
+  if (DOT_ACCSAT != 0u && at > 0u)
+    return w * 0xDCD12Du + ((w * 0x83u) << 24u);
+  return w * 0x83DCD12Du;
+}
+
 uint decode_mul1_i8_byte(uint w) {
   uint p = mul1_hash(w);
   int s = int(dotPacked4x8EXT(p, 0x01010101u)) - 509;
