@@ -23,6 +23,12 @@ narrower PR #11, which is closed).
 > 8 GB UMA carve). Numbers are specific to that box and that memory subsystem; see the
 > performance page for the full test conditions and caveats.
 
+**Scope: this is an APU engine.** It is designed, measured and tuned around **RDNA2 APUs with one
+unified DRAM pool** (VRAM carve + GTT), where overflowing VRAM into GTT costs nothing extra. `gfx103x`
+dGPUs take the same code path — the gate is a capability, not a device class — but they pay PCIe for
+every spilled expert and have never been executed here. See
+[Other RDNA2 GPUs and APUs](#other-rdna2-gpus-and-apus).
+
 ## Upstream vs This Fork
 
 | | Upstream `shifter-780m` | This fork `shifter-680m` |
@@ -192,12 +198,13 @@ memory is.
 | Radeon 610M (Ryzen 7000 desktop) | iGPU | `gfx1036` | 2 | 2.2 GHz | 89.6 GB/s | ≈ 87 | ≈ 5–10 ‡ | ≈ 10–20 ‡ | Yes on a 32–64 GB desktop (large carve possible), but very slow |
 | Van Gogh / Steam Deck | iGPU | `gfx1033` | 8 | 1.6 GHz | 88 GB/s | ≈ 253 | ≈ 25 † | ≈ 58 † | No — 16 GB shared, weights alone are ~16.6 GiB |
 
-**dGPUs (`gfx1030`/`31`/`32`/`34`): code-compatible, not usable yet.** The same capability gate
-applies (§1), but the verified checkpoint is ~20 GB resident and no consumer RDNA2 card has more than
-16 GB, so its weights land in host memory and are read over PCIe on every token — with no expert
-cache to soften that (§3). Only a 32 GB Radeon Pro W6800 could hold it, untested; we publish no number
-for a configuration we cannot run. A smaller checkpoint would change this, and then the CU × clock and
-bandwidth terms would apply unchanged.
+**dGPUs (`gfx1030`/`31`/`32`/`34`): code-compatible, unverified.** The same capability gate applies
+(§1), and the existing Tier-1-first placement already keeps the always-read ~80 % of per-token traffic
+in VRAM — so a 16 GB card should hold ~70 % of the expert weights and land near **70–80 tok/s**
+1-token (~150 with MTP), while 8–12 GB cards spill most experts and fall to ~20–50. Those are
+estimates from the measured traffic split (§2), not measurements: nothing on this fork has executed on
+a dGPU. The checkpoint crosses PCIe once at load. A smaller checkpoint would change the arithmetic,
+and no GPU here has been tested with one.
 
 † Van Gogh: bandwidth term only; sustained clocks sit under the 1.6 GHz boost.
 ‡ 610M: ALU-bound (see the derivation) — the 25.5 tok/s bandwidth term is unreachable, and `pp` is
@@ -214,7 +221,7 @@ routed `moe.experts.*` cores after. `Gpu::alloc()` falls back to `HOST_VISIBLE`,
 resident and the shaders read it in place through buffer device addresses — all 256 experts per layer
 remain addressable, with no LRU, hot-set tracking, prefetch or promotion. On an **APU** that memory is
 the same DRAM, so overflow costs little; on a **dGPU** it is system RAM behind PCIe, which is why the
-verdict above is "not usable yet". The PLE **engram** (SSD → CPU ring cache → per-token GPU region)
+verdict above is "unverified". The PLE **engram** (SSD → CPU ring cache → per-token GPU region)
 is the only streamer, and it streams an embedding table, not weights.
 
 ### 4. Choosing the device and validating a new part
