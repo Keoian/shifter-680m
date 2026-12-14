@@ -21,8 +21,8 @@ started at 74 C GPU or cooler. Reading = prompt tokens / time to first token.
 | reading, 6K | **515** (513-522) | 286 | 210 (203-238) | 58 |
 | reading, 27K | **510** (501-510) | 279 | 213 (200-214) | 27.6 |
 | reading, 61K | **479** (466-480) | 267 | 213 (183-219) | 17.2 |
-| writing, 1K | **37.9 tok/s** (33.4-38.2) | 25.8 | 29.0 (25.4-29.6) | 12.8 |
-| writing, 6K | **35.5** (35.0-36.0) | 22.4 | 24.2 (22.0-24.8) | 11.8 |
+| writing, 1K | **38.4 tok/s** (33.6-38.6) | 25.8 | 29.0 (25.4-29.6) | 12.8 |
+| writing, 6K | **35.8** (35.5-36.5) | 22.4 | 24.2 (22.0-24.8) | 11.8 |
 | writing, 27K | **31.5** (30.8-31.8) | 19.9 | 24.0 (21.3-24.1) | 11.2 |
 | writing, 61K | **29.1** (27.9-30.5) | 18.5 | 19.5 (18.7-19.6) | 9.0 |
 | time to first token, 1K / 6K | **2.6 s / 12.1 s** | 4.4 s / 22.0 s | 7.3 s / 29.1 s | 13.3 s / 115 s |
@@ -168,11 +168,23 @@ Measured not to pay:
   outlier columns and values staged in LDS (no change). One row a subgroup, as it is, is
   the fastest of what was tried. The 2 ms a round once booked to the n-gram layer was the
   GPU waiting while the rest of the step was recorded, and went with the segmented submit.
+- **Deeper drafts.** An earlier version of this report said depth 6 was no better than 4.
+  That run never tested it: the engine capped the depth at 4 without saying so. With the cap
+  lifted (`ENGINE_MAX_VERIFY`, up to 8 tokens a verify step; it now warns when it caps), the
+  larger steps are correct (same top token as token-by-token decoding at every size, rollback
+  fine, perplexity 3.616 at 6 tokens and 3.614 at 8 against 3.609 at 4), and depth 5 wrote one
+  code prompt 8% faster. Over more text it does not hold up: prose through the server 28.8 /
+  39.4 / 38.8 / 35.9 / 37.0 / 34.1 tok/s at depth 5 against 33.6 / 38.4 / 38.6 / 35.8 / 36.5 /
+  35.5 at 4, depth 7 no better, and the coding test 41.5 against 40.4 tok/s with 22 of 24
+  passed against 23. Depth 4 stays.
+- **The VRAM reserve.** 128 MiB instead of 256 fits one more expert arena: +2% writing on the
+  fixed prompts, taken. 64 MiB places the same arenas. (The 27K and 61K rows above were
+  measured with 256.)
 - **Opting out of Windows power throttling** (`ENGINE_QOS`): no difference by itself; it is
   the sleeping thread, not the process class, that loses the clock.
 - **Other settings.** Cache half-life 80 / 150 / 1,000 / 3,000 tokens against 300; 8, 24,
   64 and 96 swaps a step against 48; a profile prior of 100 tokens against 300; draft confidence thresholds stricter (0.55, 0.25, 0.40) and
-  looser (0.30, 0.10, 0.15) than (0.40, 0.15, 0.25); draft depth 6 against 4; chunks of 512
+  looser (0.30, 0.10, 0.15) than (0.40, 0.15, 0.25); a draft shortlist of 32,768 ids against 65,536 (slower); chunks of 512
   and 1,024 against 2,048; passes of 4, 8 and 16 chunks. The defaults are the best of each
   on the fixed prompts.
 - **Fewer dispatches in the verify path.** A small dispatch with its barrier costs 1.8 us on

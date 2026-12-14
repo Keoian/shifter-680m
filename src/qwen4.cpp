@@ -138,6 +138,9 @@ std::filesystem::path find_engram_file(const std::filesystem::path &modelPath) {
 } // namespace
 
 void Model::qwen4_init(const std::filesystem::path &spv) {
+  if (opt_.specK > max_verify() - 1u)
+    std::fprintf(stderr, "qwen4: --spec-k %u runs at depth %u (ENGINE_MAX_VERIFY=%u allows it)\n", opt_.specK,
+                 max_verify() - 1u, std::min(MaxVerify, opt_.specK + 1u));
   const auto &c = ck_.config();
   if (c.hidden != 2048 || c.hcCount != 4 || c.hcLowrank != 256 || c.headDim != 256 ||
       c.linKeyDim != 128 || c.linValueDim != 128 || c.experts != 256 || c.topK + 1 > A8Slots)
@@ -172,7 +175,7 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   // Decode & verify linear/MoE GEMVs
   pipe_["gemv_i8"] = mk("gemv_i8", sizeof(GemvI8Push), {32u});
   pipe_["gemv_i8_16"] = mk("gemv_i8", sizeof(GemvI8Push), {16u});
-  for (uint32_t bt = 2; bt <= 5; ++bt) {
+  for (uint32_t bt = 2; bt <= std::max(5u, max_verify()); ++bt) {
     pipe_["gemv_i8_b" + std::to_string(bt)] = mk("gemv_i8_b", sizeof(GemvI8BPush), {bt});
     pipe_["gemv_i8_bt" + std::to_string(bt)] = mk("gemv_i8_b_tile", sizeof(GemvI8BPush), {bt});
     pipe_["gemv_bf16_b" + std::to_string(bt)] = mk("gemv_bf16_b", sizeof(Bf16BatchedPush), {bt, 0u});
@@ -181,7 +184,7 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
       pipe_["q4_qsa_attn_b" + std::to_string(bt)] = mk("qwen4_qsa_attn_b", sizeof(QsaAttnBPush), {bt});
     }
   }
-  for (uint32_t bt = 1; bt <= 5; ++bt) {
+  for (uint32_t bt = 1; bt <= std::max(5u, max_verify()); ++bt) {
     pipe_["q4_hc_up_mix_dec" + std::to_string(bt)] = mk("qwen4_hc_up_mix_dec", sizeof(HcUpMixDecPush), {bt, 1u, Rec256});
   }
   pipe_["gemv_bf16"] = mk("gemv_bf16", sizeof(Bf16Push));
@@ -216,7 +219,7 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
       std::string sb = std::to_string(b);
       pipe_["exl3_gemv_" + sb + "_r0"] = mk("exl3_gemv", sizeof(Exl3GemvPush), {b, 0u, 0u, 1u});
       pipe_["exl3_gemv_" + sb + "_r1"] = mk("exl3_gemv", sizeof(Exl3GemvPush), {b, 1u, 0u, 1u});
-      for (uint32_t ft : {2u, 3u, 4u, 5u}) {
+      for (uint32_t ft = 2; ft <= std::max(5u, max_verify()); ++ft) {
         std::string sft = std::to_string(ft);
         uint32_t nwB = (ft >= 5u) ? 4u : 2u; // N_WAVES=2 gives exact 5 full-wave loads for T=2..4; 4 caps VGPRs at T=5!
         pipe_["exl3_gemv_bt" + sft + "_" + sb + "_r1"] =
@@ -942,7 +945,10 @@ void Model::qwen4_place_experts() {
     return a.layer < b.layer;
   });
 
-  uint64_t reserve = 256ull << 20;
+  // VRAM left free for whatever else needs it. 128 MiB: one more expert arena
+  // than with 256 (the KV cache makes its own room now), +2% writing on the
+  // fixed prompts; 64 places the same arenas as 128.
+  uint64_t reserve = 128ull << 20;
   if (const char *r = std::getenv("ENGINE_VRAM_RESERVE_MIB"); r && r[0])
     reserve = uint64_t(std::strtoull(r, nullptr, 10)) << 20;
 

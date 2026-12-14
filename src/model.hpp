@@ -10,6 +10,8 @@
 #endif
 #include "vk.hpp"
 
+#include <cstdlib>
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <functional>
@@ -102,7 +104,15 @@ public:
   // snapshots GDN state, runs all tokens in one GPU submission, returns all T
   // full-vocab logit vectors without advancing pos_. Follow with verify_commit.
   static constexpr uint32_t MaxVerify = 8;
-  uint32_t max_verify() const { return isInkling_ ? 8u : 5u; }
+  // Most tokens a verify step takes (draft depth + 1). Qwen4 has pipelines for
+  // up to MaxVerify; ENGINE_MAX_VERIFY sets it. --spec-k is capped at one less.
+  uint32_t max_verify() const {
+    static const uint32_t env = [] {
+      const char *e = std::getenv("ENGINE_MAX_VERIFY");
+      return (e && e[0]) ? std::min(MaxVerify, std::max(2u, uint32_t(std::atoi(e)))) : 5u;
+    }();
+    return isInkling_ ? 8u : (isQwen4_ ? env : 5u);
+  }
   bool is_inkling() const { return isInkling_; }
   bool is_qwen4() const { return isQwen4_; }
   void verify_forward(const std::vector<uint32_t> &tokens,
