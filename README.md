@@ -95,12 +95,22 @@ ranges, memory envelopes and reproduction commands:
   the SQ/SHI **prefill** GEMMs are WMMA-only, so these are RDNA3 checkpoints.
 - EXL3 `2.17bpw_h3` / `2.65bpw_h4` — 2-bit trellis, no kernel (3/4/5 only). Same
   [`turboderp`](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3) repo, other branches.
-- **Mixed-bit EXL3 quants.** The kernel set is uniform 3/4/5-bit, so a quant that mixes widths cannot
-  dispatch. Example: [`Mia-AiLab/Cyber-Frost-35B-EXL3-16GB`](https://huggingface.co/Mia-AiLab/Cyber-Frost-35B-EXL3-16GB)
-  is a Qwen4-MoE checkpoint whose geometry matches this engine exactly (40 layers, 256 experts,
-  hidden 2048, hc 4/256) — yet it stores **2-bit gate/up experts**, 3-bit down experts, 6-bit dense
-  and 8-bit hyper-connection weights, and its 38 GiB engram is embedded as BF16 tensors rather than
-  the external `.gguf_file` the PLE path expects. Architecture: supported. Quant: not.
+- **Mixed-bit and 2-bit EXL3 quants.** Only the **GPU-decoded** tensors are width-restricted: the
+  routed expert stacks (one width per layer, from expert 0's trellis) and `lm_head` must be **3/4/5**.
+  Everything else — dense projections, shared expert, HC mixers, PLE, MTP dense — is decoded to
+  int8/bf16 on the CPU at load and accepts any integer width, so 6- or 8-bit *dense* is fine.
+  `Mia-AiLab/Cyber-Frost-35B-EXL3-16GB` and `Mia-AiLab/Qwen4-35B-A3B-EXL3-16GB` fail on **2-bit
+  gate/up experts** plus a **6-bit `lm_head`**, despite an otherwise exact Qwen4-MoE geometry
+  (40 layers, 256 experts, hidden 2048, hc 4/256). Architecture: supported. Quant: not.
+
+**16 GB boxes: nothing on HF loads today.** With 16 GiB total, weights must be ≲14 GiB after the OS,
+batch (2.5 GiB at `chunk=4096`, 0.6 GiB at `chunk=1024`) and KV. Every sub-17 GiB Qwen4-EXL3
+checkpoint found so far gets there by mixing unsupported widths: `Mia-AiLab/…-EXL3-16GB` (10.4 GiB,
+2-bit gate/up experts + 6-bit head), `Mia-AiLab/…-EXL3-12GB` (2-bit experts + 6-bit head),
+`toriset/…-2.0bpw-v2` (2-bit), and `tekosML/…-EXL3-16GB` (14.1 GiB — **all experts 3-bit ✓, but a
+6-bit `lm_head`**). The stock `3.17bpw_h4_ng8` is 16.97 GiB, already over budget. The nearest
+loadable-ish candidate is the tekosML checkpoint once its single head tensor is re-quantized to
+4-bit; until then, 16 GB means llama.cpp + GGUF.
 
 **Anything else** — Llama, MiniCPM, Gemma, … — has no loader at all: the graph code is per family
 (`qwen4.cpp`, the Qwen3.6 path in `model.cpp`, `inkling.cpp`). Porting an architecture is a code

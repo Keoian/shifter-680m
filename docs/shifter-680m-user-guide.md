@@ -51,15 +51,15 @@ The SHI4 / SQ4 / SQ6 GEMMs are WMMA-only — `gemm*`/`gemm_sq128` pipelines are 
 dispatch would throw. A SHI4 or SQ4 checkpoint therefore loads on **RDNA3 only**; on RDNA2 download
 EXL3. Measured EXL3-vs-SHI4 numbers on a 780M live in [`qwen4.md`](qwen4.md).
 
-**EXL3 bit widths:** the engine builds EXL3 pipelines for **3, 4 and 5 bits per weight** only
-(`for (uint32_t b : {3u, 4u, 5u})` in `src/qwen4.cpp`; prefill GEMMs `{3u, 4u}`), and the shader's
-trellis decoder branches on `BITS == 3 / 4 / 5`. The `<N>.<xx>bpw_h<H>` naming means *N-bit experts
-+ H-bit head*, so `3.17bpw_h4` = 3/4 and `4.17bpw_h5` = 4/5 both work, while `2.17bpw_h3` (2-bit
-experts, 3-bit head) and `2.65bpw_h4` (2-bit tensors mixed in) have **no pipeline to dispatch** —
-they fail at the first MoE dispatch, not gracefully. The same applies to **mixed-bit** quants such as
-[`Mia-AiLab/Cyber-Frost-35B-EXL3-16GB`](https://huggingface.co/Mia-AiLab/Cyber-Frost-35B-EXL3-16GB)
-(2-bit gate/up experts, 3-bit down experts, 6-bit dense, 8-bit hyper-connections) even though its
-architecture and geometry are plain Qwen4-MoE.
+**EXL3 bit widths:** only the **GPU-decoded** tensors are width-restricted — the routed expert stacks
+(uniform per layer, taken from expert 0's trellis) and `lm_head` must be **3, 4 or 5 bits**
+(`for (uint32_t b : {3u, 4u, 5u})` in `src/qwen4.cpp`; prefill GEMMs `{3u, 4u}`; the shader's decoder
+branches on `BITS == 3 / 4 / 5`). Dense projections, the shared expert, HC mixers, PLE and MTP dense
+weights are decoded on the CPU at load (`decode_exl3_matrix` is bit-generic) and accept any width —
+6-bit or 8-bit *dense* is fine. The `<N>.<xx>bpw_h<H>` naming means *N-bit experts + H-bit head*, so
+`3.17bpw_h4` = 3/4 and `4.17bpw_h5` = 4/5 work, while `2.17bpw_h3` / `2.65bpw_h4` (2-bit experts) and
+any quant with a 6- or 8-bit head have **no pipeline to dispatch** and fail at the first MoE dispatch,
+not gracefully. See the README for the 16 GB survey (no current checkpoint fits).
 
 ---
 
