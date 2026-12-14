@@ -311,10 +311,12 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   bool qsaPf = gpu_.info().amdProprietary;
   if (const char *e = std::getenv("ENGINE_QSA_ATTN_PF"); e && e[0]) qsaPf = e[0] != '0';
   const char *qsaAttnSpv = qsaPf ? "qwen4_qsa_attn_pf" : "qwen4_qsa_attn";
-  pipe_["q4_qsa_attn_dec"] = mk(qsaAttnSpv, sizeof(QsaAttnPush), {1u, 0u});
+  const char *qb = std::getenv("ENGINE_QSA_BATCH_SOFTMAX");
+  const uint32_t qsaBatch = (qsaPf && qb && qb[0] == '1') ? 1u : 0u; // only the pipelined kernel has it
+  pipe_["q4_qsa_attn_dec"] = mk(qsaAttnSpv, sizeof(QsaAttnPush), {1u, 0u, qsaBatch});
   // One workgroup per (KV head, token): the exact sparse attention the decode
   // path uses, for prefill batches. See qsaExactPrefill_.
-  pipe_["q4_qsa_attn_pre_h"] = mk(qsaAttnSpv, sizeof(QsaAttnPush), {0u, 1u});
+  pipe_["q4_qsa_attn_pre_h"] = mk(qsaAttnSpv, sizeof(QsaAttnPush), {0u, 1u, qsaBatch});
   {
     // The grouped sparse prefill (qwen4_qsa_union + qwen4_qsa_fa_rdna2) gives
     // wrong and run-to-run different results on the Radeon Pro 5500M with AMD's
@@ -327,8 +329,8 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
     if (const char *qp = std::getenv("ENGINE_QSA_PREFILL"); qp && qp[0])
       qsaExactPrefill_ = std::strcmp(qp, "exact") == 0;
   }
-  pipe_["q4_qsa_attn_pf"] = mk(qsaAttnSpv, sizeof(QsaAttnPush), {0u, 0u});
-  pipe_["q4_qsa_attn_pf_h"] = mk(qsaAttnSpv, sizeof(QsaAttnPush), {0u, 1u});
+  pipe_["q4_qsa_attn_pf"] = mk(qsaAttnSpv, sizeof(QsaAttnPush), {0u, 0u, qsaBatch});
+  pipe_["q4_qsa_attn_pf_h"] = mk(qsaAttnSpv, sizeof(QsaAttnPush), {0u, 1u, qsaBatch});
 
   // HC + PLE + MTP + MoE routing
   pipe_["q4_hc_replicate"] = mk("qwen4_hc_replicate", sizeof(HcReplicatePush));

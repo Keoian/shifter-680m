@@ -24,6 +24,11 @@
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint DECODE_SPLIT = 1;
 layout(constant_id = 1) const uint OUT_FP16 = 0;
+// 1: one softmax rescale a pool instead of one a cell (ENGINE_QSA_BATCH_SOFTMAX=1).
+// About 9% less time in this kernel; the sums round differently, and past the
+// point where pool selection is near a tie the residuals move visibly (same
+// tokens in the test that was run), so it is off unless asked for.
+layout(constant_id = 2) const uint BATCH_SOFTMAX = 0;
 
 layout(push_constant, scalar) uniform P {
   uint64_t q, kcache, vcache, selPools, partOrOut, gate;
@@ -95,18 +100,42 @@ void main() {
       }
       barrier(); // set `set` is complete and nobody still reads the other set
 
-      [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-        uvec4 kk = sK[set][j][lane];
-        uvec4 vq = sV[set][j][lane];
-        vec4 kv0 = vec4(H4(kk.xy)), kv1 = vec4(H4(kk.zw));
-        float s = subgroupAdd(dot(q0, kv0) + dot(q1, kv1));
-        float mNew = max(m, s);
+      if (BATCH_SOFTMAX == 0u) {
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+          uvec4 kk = sK[set][j][lane];
+          uvec4 vq = sV[set][j][lane];
+          vec4 kv0 = vec4(H4(kk.xy)), kv1 = vec4(H4(kk.zw));
+          float s = subgroupAdd(dot(q0, kv0) + dot(q1, kv1));
+          float mNew = max(m, s);
+          float alpha = exp(m - mNew);
+          float p_ = exp(s - mNew);
+          vec4 vv0 = vec4(H4(vq.xy)), vv1 = vec4(H4(vq.zw));
+          o0 = fma(vec4(p_), vv0, o0 * alpha);
+          o1 = fma(vec4(p_), vv1, o1 * alpha);
+          l = fma(l, alpha, p_);
+          m = mNew;
+        }
+      } else {
+        // One rescale a pool: the four scores first, then one max and one alpha.
+        float s4[4];
+        uvec4 vq4[4];
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+          uvec4 kk = sK[set][j][lane];
+          vq4[j] = sV[set][j][lane];
+          vec4 kv0 = vec4(H4(kk.xy)), kv1 = vec4(H4(kk.zw));
+          s4[j] = subgroupAdd(dot(q0, kv0) + dot(q1, kv1));
+        }
+        float mNew = max(max(m, s4[0]), max(max(s4[1], s4[2]), s4[3]));
         float alpha = exp(m - mNew);
-        float p_ = exp(s - mNew);
-        vec4 vv0 = vec4(H4(vq.xy)), vv1 = vec4(H4(vq.zw));
-        o0 = fma(vec4(p_), vv0, o0 * alpha);
-        o1 = fma(vec4(p_), vv1, o1 * alpha);
-        l = fma(l, alpha, p_);
+        o0 *= alpha;
+        o1 *= alpha;
+        l *= alpha;
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+          float p_ = exp(s4[j] - mNew);
+          o0 = fma(vec4(p_), vec4(H4(vq4[j].xy)), o0);
+          o1 = fma(vec4(p_), vec4(H4(vq4[j].zw)), o1);
+          l += p_;
+        }
         m = mNew;
       }
       if (more) {
