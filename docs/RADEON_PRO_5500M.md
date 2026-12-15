@@ -278,7 +278,18 @@ Measured not to pay:
   Built after all (2026-12-15, `group_s`, `ENGINE_MOE_SMALL=0` off): the experts of 1-5 tokens
   go through the verify kernel with half outputs. Reading 724/727 -> 731.5 tok/s at 6K and
   682/685 -> 691 at 27K (the experts 11.48 -> 11.10 s), same texts; over the 65K text 1.4002
-  against 1.3998, +0.00002 +/- 0.00056 nats a token position by position. Bigger chunks, measured 2026-12-15: 4,096 tokens needs a 2,623 MiB scratch
+  against 1.3998, +0.00002 +/- 0.00056 nats a token position by position.
+- Coding test on the live server with every change up to here (2026-12-15, `cf9e713`): 90 of
+  96 sampled answers (temperature 0.7) and 23 of 24 greedy, against 86 and 22 before the day's
+  changes; 49.1 and 46.5 tok/s over whole requests.
+- **Paused here (2026-12-15)**, at the user's request. Built but not measured: the writing
+  path's pool scorer on `v_dot2c_f32_f16` (`qwen4_qsa_score_lane` constant DOT2, opt-in
+  `ENGINE_QSA_SCORE_DOT2=1`; 639 -> 491 instructions, 58 -> 107 VGPRs; expected 0.5% of
+  writing at 27K to 1.5% at 245K; `build/scoredot2.sh` times it and checks the 65K text).
+  Next after it: 8-bit query x 8-bit key products in sparse attention (`v_dot4`, about 3% of a
+  27K read if the 65K check allows the rounding), the CPU experts' share per layer set from
+  their measured time (they swing 10-13 ms a round), `v_dot2` in the dense attention kernels,
+  and a fresh profile. Bigger chunks, measured 2026-12-15: 4,096 tokens needs a 2,623 MiB scratch
   buffer (over the 2 GiB limit); 3,072 reads 3.3% faster (6K 715 -> 739 tok/s, 27K 672 -> 694;
   the experts 11.5 -> 10.6 s at 27K) but writes 12% slower at 6K (72.4 -> 63.6) and 3% at 27K:
   the larger scratch takes the VRAM that holds experts while writing. The texts change with the

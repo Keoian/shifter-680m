@@ -412,8 +412,13 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   // wave (same scores to the bit). ENGINE_QSA_SCORE_DEC=0: a pool a workgroup and token.
   if (const char *e = std::getenv("ENGINE_QSA_SCORE_DEC"); !(e && e[0] == '0') && max_verify() <= 5u)
     pipe_["q4_qsa_score_dec"] = mk("qwen4_qsa_score_dec", sizeof(QsaScoreTilePush), {5u, 8u});
-  if (max_verify() <= 5u) // a pool a lane (other rounding; on for AMD's driver, see the dispatch)
-    pipe_["q4_qsa_score_lane"] = mk("qwen4_qsa_score_lane", sizeof(QsaScoreTilePush), {5u});
+  if (max_verify() <= 5u) { // a pool a lane (other rounding; on for AMD's driver, see the dispatch)
+    // DOT2: products on v_dot2c_f32_f16 (half x half into float). Opt-in while measured:
+    // ENGINE_QSA_SCORE_DOT2=1.
+    const char *sd2 = std::getenv("ENGINE_QSA_SCORE_DOT2");
+    pipe_["q4_qsa_score_lane"] = mk("qwen4_qsa_score_lane", sizeof(QsaScoreTilePush),
+                                    {5u, (gpu_.info().amdProprietary && sd2 && sd2[0] == '1') ? 1u : 0u});
+  }
   if (hasCoop)
     pipe_["q4_qsa_score_wmma"] = mk("qwen4_qsa_score_wmma", sizeof(QsaScoreWmmaPush));
   pipe_["q4_qsa_topk"] = mk("qwen4_qsa_topk", sizeof(QsaTopkPush));
