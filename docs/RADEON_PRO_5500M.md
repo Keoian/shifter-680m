@@ -6,7 +6,7 @@ Model: Qwen4-35B-A3B, `turboderp/Qwen4-35B-A3B-exl3` revision `3.17bpw_h4_ng8`.
 Branch `radeon-pro-5500m`, local commits only. State of 2026-12-13, late evening.
 
 **Status.** The server on port 8081 runs this build, with four CPU threads computing experts
-that are not in VRAM. Earlier versions of this report said more than once that nothing was left to tune;
+that are not in VRAM and the delta net's weights in 6 bits. Earlier versions of this report said more than once that nothing was left to tune;
 each time something was. Section 6 lists what was tried and did not pay.
 
 ## 1. Numbers
@@ -343,9 +343,22 @@ reads all of them, and the large ones at close to what the memory gives. Simulat
 | 6 for the hyper-connection mixes only | 3.646 | +0.0099 +/- 0.0043 |
 | 6 for the shared experts only | 3.595 | -0.0042 +/- 0.0034 |
 
-The delta net at 6 bits would save 240 MiB of reads a step and as much VRAM for experts: an
-estimated 4-5% in writing, for a loss this test cannot tell from noise. It needs 6-bit
-versions of three kernels (verify step, single token, reading). Not built.
+Built (`ENGINE_DENSE6=1`, on in the start script), rotated first: the input quantizer already
+rotates inputs (signs, then a Hadamard transform in blocks of 512), so the weights are rotated
+the same way before they are rounded, which spreads a row's large weights over all of it (30 dB
+signal to noise at 6 bits instead of 23). Measured on the build:
+
+| delta net | over a 65,536-token text | 24 chunks of 512 |
+|---|---:|---:|
+| 6 bits as plain rows | +0.0040 +/- 0.0009 nats a token | +0.0052 +/- 0.0044 |
+| 6 bits rotated (what is built) | +0.0007 +/- 0.0007 | +0.0041 +/- 0.0019 |
+| 5 bits rotated | +0.0021 +/- 0.0008 | +0.0039 +/- 0.0038 |
+
+The loss does not grow with position. Coding test with the same seeds: 84 of 96 sampled and 21
+of 24 greedy against 86 and 21 with 8 bits. Speed: a verify step 51.8 -> 47.8 ms on the
+command line; through the server, alternating, 45.1 / 44.5 tok/s at 1K / 6K against 44.9 /
+40.1, reading 2-3% faster. 16 codes are packed into 12 bytes (`src/shaders/i6.glsl`); the
+writing and single-token steps read them directly, a reading step unpacks a matrix (24 MiB).
 
 The CPU's experts at other contexts: at most 3 a layer is also best with a cold cache (verify
 step 61.3 ms; 62.5 with 5, 63.5 with 2, 69.5 without a limit) and at 27K (62.7 with 3 and
