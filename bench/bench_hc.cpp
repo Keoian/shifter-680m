@@ -15,6 +15,7 @@
 #include <vector>
 
 struct GemvI8BPush { uint64_t w, a8, scaleOut, out; uint32_t K, rows, a8Stride, outStride; };
+struct GemvI8Push { uint64_t w, a8, scaleOut, out, sel; uint32_t K, rows, a8Stride, outStride; };
 struct HcUpMixDecPush { uint64_t w, a8, scaleOut, xn, out; uint32_t H, pad_; };
 
 int main(int argc, char **argv) {
@@ -58,7 +59,7 @@ int main(int argc, char **argv) {
              DI = gpu.alloc(size_t(BT) * rows * 4, "di"), OUT = gpu.alloc(size_t(BT) * H * 4, "out");
   const uint32_t ahead = std::getenv("HC_AHEAD") ? uint32_t(std::atoi(std::getenv("HC_AHEAD"))) : 1u;
   const bool lds = downSpv.find("_lds.spv") != std::string::npos; // 8 rows a group, codes staged in LDS
-  auto pd = lds ? gpu.pipeline(downSpv, sizeof(GemvI8BPush), {BT, ahead, HCD / 16}) : gpu.pipeline(downSpv, sizeof(GemvI8BPush), {BT, ahead});
+  auto pd = std::getenv("HC_DEC") ? vk::Pipeline{} : lds ? gpu.pipeline(downSpv, sizeof(GemvI8BPush), {BT, ahead, HCD / 16}) : gpu.pipeline(downSpv, sizeof(GemvI8BPush), {BT, ahead});
   auto pu = gpu.pipeline(upSpv, sizeof(HcUpMixDecPush), {BT, 1u, rec256});
   GemvI8BPush gd{WD.address, A8.address, SO.address, DI.address, HCD, rows, rec8k, rows};
   HcUpMixDecPush gu{WU.address, A8U.address, SO.address, XN.address, OUT.address, H, 0};
@@ -74,10 +75,14 @@ int main(int argc, char **argv) {
     return best;
   };
   const uint32_t downGroups = (downSpv.find("_r2.spv") != std::string::npos || lds) ? (rows + 7) / 8 : (rows + 3) / 4; // two rows a subgroup
-  const double td = timeIt([&] { gpu.dispatch(pd, gd, downGroups); });
+  // HC_DEC=1: the single-token kernel (gemv_i8 / gemv_i6, LANES 32) on token 0
+  const bool dec = std::getenv("HC_DEC") != nullptr;
+  auto pdec = dec ? gpu.pipeline(downSpv, sizeof(GemvI8Push), {32u, ahead}) : vk::Pipeline{};
+  GemvI8Push gdec{WD.address, A8.address, SO.address, DI.address, 0, HCD, rows, rec8k, rows};
+  const double td = dec ? timeIt([&] { gpu.dispatch(pdec, gdec, (rows + 3) / 4, 1); }) : timeIt([&] { gpu.dispatch(pd, gd, downGroups); });
   const uint32_t upGrid = upSpv.find("_r.spv") != std::string::npos ? H / 16 : H / 8; // one row a lane, 64 lanes a group
   const double tu = timeIt([&] { gpu.dispatch(pu, gu, upGrid); });
-  const double tb = timeIt([&] { gpu.dispatch(pd, gd, downGroups); gpu.barrier(); gpu.dispatch(pu, gu, upGrid); });
+  const double tb = dec ? 0.0 : timeIt([&] { gpu.dispatch(pd, gd, downGroups); gpu.barrier(); gpu.dispatch(pu, gu, upGrid); });
   if (const char *dump = std::getenv("HC_DUMP")) { // the up kernel's outputs, for cmp
     std::vector<float> ou(size_t(BT) * H);
     gpu.download(OUT, 0, ou.data(), ou.size() * 4);

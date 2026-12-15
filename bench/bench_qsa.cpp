@@ -61,7 +61,15 @@ int main(int argc, char **argv) {
     std::vector<uint32_t> all(real);
     for (uint32_t i = 0; i < real; ++i) all[i] = i;
     std::shuffle(all.begin(), all.end(), rng);
+    // QSA_SAME=1: every token the first token's pools (all of them in cache); QSA_NEAR=P: a
+    // token keeps (100-P)% of its predecessor's pools (neighbours select much the same)
+    if (t > 0 && std::getenv("QSA_SAME")) all.assign(sel.begin(), sel.begin() + topK);
     for (uint32_t i = 0; i < topK; ++i) sel[size_t(t) * topK + i] = all[i];
+    if (t > 0 && std::getenv("QSA_NEAR")) {
+      const int pct = std::atoi(std::getenv("QSA_NEAR"));
+      for (uint32_t i = 0; i < topK; ++i)
+        if (int(rng() % 100) >= pct) sel[size_t(t) * topK + i] = sel[size_t(t - 1) * topK + i];
+    }
   }
   vk::Gpu gpu;
   auto up = [&](const void *p, size_t n_, const char *w) { vk::Buffer b = gpu.alloc(n_, w); gpu.upload(b, 0, p, n_); return b; };

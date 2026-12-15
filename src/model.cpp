@@ -536,7 +536,7 @@ void Model::record_head() {
 }
 
 void Model::stamp(const char *what) {
-  if (!opt_.timing)
+  if (!opt_.timing || stamps_.size() >= 2048) // the query pool holds 2,048
     return;
   gpu_.write_ts(uint32_t(stamps_.size()));
   stamps_.push_back(what);

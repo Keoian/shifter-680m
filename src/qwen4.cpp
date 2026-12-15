@@ -200,17 +200,18 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   pipe_["h512_rot_hh"] = mk("h512_rot", sizeof(H512Push), {c.hidden / 16, 1u, 512u, 1u});
   pipe_["quant_moe_h_2048"] = mk("quant_moe_h512", sizeof(QuantMoePush), {c.hidden / 16, 1u, 512u});
 
-  // Decode & verify linear/MoE GEMVs
-  pipe_["gemv_i8"] = mk("gemv_i8", sizeof(GemvI8Push), {32u});
-  pipe_["gemv_i8_16"] = mk("gemv_i8", sizeof(GemvI8Push), {16u});
   // The small-batch kernels with their independent loads issued first (same
   // bits): on for AMD's own driver. ENGINE_SMALL_PF: 0 off, 1 the mat-vec only,
   // 2 the up-mix only, 3 both.
   uint32_t smallPf = gpu_.info().amdProprietary ? 3u : 0u;
   if (const char *e = std::getenv("ENGINE_SMALL_PF"); e && e[0]) smallPf = uint32_t(std::atoi(e));
-  // Two passes' weights in flight in the batched 8- and 6-bit projections (ENGINE_GEMV_AHEAD=0: one).
+  // Two passes' weights in flight in the 8- and 6-bit projections, batched and
+  // single-token (ENGINE_GEMV_AHEAD=0: one).
   const char *ga = std::getenv("ENGINE_GEMV_AHEAD");
   const uint32_t gemvAhead = ((smallPf & 1u) && !(ga && ga[0] == '0')) ? 1u : 0u;
+  // Decode & verify linear/MoE GEMVs
+  pipe_["gemv_i8"] = mk("gemv_i8", sizeof(GemvI8Push), {32u, gemvAhead});
+  pipe_["gemv_i8_16"] = mk("gemv_i8", sizeof(GemvI8Push), {16u, gemvAhead});
   const char *g2 = std::getenv("ENGINE_GEMV_2ROW"); // ENGINE_GEMV_2ROW=0: one row a subgroup and no LDS codes, always
   const bool gemv2Row = (smallPf & 1u) && !(g2 && g2[0] == '0');
   for (uint32_t bt = 2; bt <= std::max(5u, max_verify()); ++bt) {
@@ -225,7 +226,7 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
     if (gemv2Row && bt >= 3u) // two rows a subgroup: 6-bit, > 4,096 rows, 3+ tokens (gemv_i6_b2.comp)
       pipe_["gemv_i6_b" + std::to_string(bt) + "_2r"] = mk("gemv_i6_b2", sizeof(GemvI8BPush), {bt});
     if (bt == 2) {
-      pipe_["gemv_i6"] = mk("gemv_i6", sizeof(GemvI8Push), {32u});
+      pipe_["gemv_i6"] = mk("gemv_i6", sizeof(GemvI8Push), {32u, gemvAhead});
       pipe_["i6_unpack"] = mk("i6_unpack", 24);
     }
     pipe_["gemv_bf16_b" + std::to_string(bt)] = mk("gemv_bf16_b", sizeof(Bf16BatchedPush), {bt, 0u});
@@ -2160,13 +2161,20 @@ void Model::qwen4_hc_mix(const std::string &prefix, bool hasInject, uint64_t xn,
   if (batchMode) {
     const uint64_t ucols = base + om.at("ucols");
     const uint64_t wu = base + om.at("wu");
+    // ENGINE_HC_STAMPS=1 (with --timing): the batch path's steps timed apart
+    static const bool hcStamps = std::getenv("ENGINE_HC_STAMPS") != nullptr;
+    auto hs = [&](const char *n) { if (hcStamps && opt_.timing) stamp(n); };
+    hs("hc.before");
 
+    hs("hc.b.quant");
     struct { uint64_t a8, ucols; uint32_t T, K; } un{recs, ucols, T, HCD};
     gpu_.dispatch(pipe_["outlier_union_8k"], un, 1);
     gpu_.barrier();
+    hs("hc.b.union8k");
     struct { uint64_t w, ucols, wu; uint32_t K, row0, rows; } ga{addr(wd.core), ucols, wu, HCD, 0, LR};
     gpu_.dispatch(pipe_["outlier_gather"], ga, (LR + 31u) / 32u, HCD / 32u);
     gpu_.barrier();
+    hs("hc.b.gather8k");
 
     const bool use128 = gpu_.info().cooperativeMatrix && (T >= 128u);
     const uint32_t tm = use128 ? 128u : 64u;
@@ -2179,22 +2187,27 @@ void Model::qwen4_hc_mix(const std::string &prefix, bool hasInject, uint64_t xn,
       gpu_.dispatch(pipe_["q4_hc_inject"], gi, (T + 15u) / 16u);
     }
     gpu_.barrier();
+    hs("hc.b.gemm_down");
 
     HcSiluQuantPush sqp{di, 0ull, recs, T, HC, LR, Rec256};
     gpu_.dispatch(pipe_["q4_hc_silu_quant"], sqp, (T + 3u) / 4u);
     gpu_.barrier();
+    hs("hc.b.silu");
 
     struct { uint64_t a8, ucols; uint32_t T, K; } unUp{recs, ucols, T, LR};
     gpu_.dispatch(pipe_["outlier_union_256"], unUp, 1);
     gpu_.barrier();
+    hs("hc.b.union256");
     struct { uint64_t w, ucols, wu; uint32_t K, row0, rows; } gaUp{addr(wuW.core), ucols, wu, LR, 0, HCD};
     gpu_.dispatch(pipe_["outlier_gather"], gaUp, (HCD + 31u) / 32u, LR / 32u);
     gpu_.barrier();
+    hs("hc.b.gather256");
 
     const uint32_t upTm = gpu_.info().cooperativeMatrix ? 128u : 64u;
     HcUpMixGemmPush um{addr(wuW.core), recs, addr(wuW.outputScale), wu, xn, curOut, H, T};
     gpu_.dispatch(pipe_[outFp16 ? "q4_hc_up_mix_gemm_h" : "q4_hc_up_mix_gemm"], um, H / 32u, (T + upTm - 1u) / upTm);
     gpu_.barrier();
+    hs("hc.b.up_mix");
     return;
   }
 
@@ -3289,23 +3302,30 @@ void Model::qwen4_mtp_draft_forward(uint32_t token, uint32_t mtpPos, bool useCha
     bool on;
     std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now(), t1 = t0;
     Model *m;
+    std::chrono::steady_clock::time_point tRec{}, tSub{}, tSubEnd{}, tWait{}; // after the embedding, at submit, submit returned, after the wait
     ~DraftTimer() {
       if (!on) return;
-      static double tick = 0, all = 0, in = 0, moe = 0, head = 0;
+      static double tick = 0, all = 0, in = 0, moe = 0, head = 0, emb = 0, rec = 0, sw = 0, after = 0, subOnly = 0;
       static uint32_t n = 0;
       const auto t2 = std::chrono::steady_clock::now();
+      auto d = [](auto a, auto b) { return std::chrono::duration<double>(b - a).count(); };
+      emb += d(t1, tRec), rec += d(tRec, tSub), sw += d(tSub, tWait), after += d(tWait, t2), subOnly += d(tSub, tSubEnd);
       tick += std::chrono::duration<double>(t1 - t0).count();
       all += std::chrono::duration<double>(t2 - t0).count();
+      static double attn = 0; // the attention code's own stamps (attn.in, attn.core, attn.out)
       for (auto &[k, v] : m->last_timing()) {
         if (k == "mtp.in") in += v;
         else if (k == "mtp.moe") moe += v;
         else if (k == "mtp.head") head += v;
+        else if (k.rfind("attn.", 0) == 0) attn += v;
       }
       if ((++n & 63u) == 0) {
-        std::fprintf(stderr, "drafts: %.2f ms each = cache tick %.2f + GPU (in %.2f, layer %.2f, head %.2f) + the rest %.2f\n",
-                     1e3 * all / 64, 1e3 * tick / 64, in / 64, moe / 64, head / 64,
-                     1e3 * (all - tick) / 64 - (in + moe + head) / 64);
-        tick = all = in = moe = head = 0;
+        std::fprintf(stderr, "drafts: %.2f ms each = cache tick %.2f + GPU (in %.2f, attention %.2f, layer %.2f, head %.2f) + the rest %.2f\n",
+                     1e3 * all / 64, 1e3 * tick / 64, in / 64, attn / 64, moe / 64, head / 64,
+                     1e3 * (all - tick) / 64 - (in + attn + moe + head) / 64);
+        std::fprintf(stderr, "drafts, CPU side: embedding %.3f, recording %.3f, submit to wait's end %.3f (the submit call %.3f, GPU %.3f), after %.3f ms\n",
+                     1e3 * emb / 64, 1e3 * rec / 64, 1e3 * sw / 64, 1e3 * subOnly / 64, (in + attn + moe + head) / 64, 1e3 * after / 64);
+        tick = all = in = moe = head = emb = rec = sw = after = subOnly = attn = 0;
       }
     }
   } draftTimer{draftTimes, std::chrono::steady_clock::now(), std::chrono::steady_clock::now(), this};
@@ -3329,6 +3349,7 @@ void Model::qwen4_mtp_draft_forward(uint32_t token, uint32_t mtpPos, bool useCha
 
   const bool doShort = useShortlist && !mtpVocabIds_.empty() && mtpHeadCore_.buffer != VK_NULL_HANDLE;
   const uint32_t outRows = doShort ? uint32_t(mtpVocabIds_.size()) : c.vocab;
+  if (draftTimes) draftTimer.tRec = std::chrono::steady_clock::now();
   ensure_kv(mtpPos + 1);
   DmaHold hold(gpu_); // only the draft head's own experts
   if (mropeActive_) {
@@ -3514,9 +3535,12 @@ void Model::qwen4_mtp_draft_forward(uint32_t token, uint32_t mtpPos, bool useCha
 
   stamp("mtp.head");
   gpu_.host_barrier();
+  if (draftTimes) draftTimer.tSub = std::chrono::steady_clock::now();
   gpu_.submit();
+  if (draftTimes) draftTimer.tSubEnd = std::chrono::steady_clock::now();
   if (pleTable_) pleTable_->prefetch(token, prefPrev);
   gpu_.wait();
+  if (draftTimes) draftTimer.tWait = std::chrono::steady_clock::now();
   collect_timing();
   static const bool countEach = !(std::getenv("ENGINE_DRAFT_COUNT") && std::getenv("ENGINE_DRAFT_COUNT")[0] == '0');
   if (countEach)
