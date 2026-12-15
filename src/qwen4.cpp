@@ -2113,7 +2113,7 @@ void Model::qwen4_linear(const std::string &name, uint64_t in, uint32_t T, uint6
       if (a >= b) return;
       const std::string key = (w.packed6 ? "gemv_i6_b" : "gemv_i8_b") + std::to_string(T);
       const bool wide = b - a > 4096u;
-      const bool twoRows = w.packed6 && wide && pipe_.count(key + "_2r");
+      const bool twoRows = w.packed6 && b - a >= 4096u && pipe_.count(key + "_2r"); // 4,096 rows: 3-6% too
       const bool ldsCodes = !w.packed6 && wide && K == 2048u && pipe_.count(key + "_lds");
       const auto &gp = pipe_.at(twoRows ? key + "_2r" : ldsCodes ? key + "_lds" : key + (!w.packed6 && wide ? "_wide" : ""));
       GemvI8BPush g{addr(w.core) + a * rowBytes, recs, addr(w.outputScale) + a * 2,
@@ -2486,9 +2486,14 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
         }
       }
       gpu_.barrier();
+      // ENGINE_ATTN_STAMPS=1 (with --timing): the sparse prefill's scores, top-k and
+      // attention timed apart (98K tokens: top-k 2.1 s, scores about 7 s of 156)
+      static const bool attnStamps = std::getenv("ENGINE_ATTN_STAMPS") != nullptr;
+      if (attnStamps && opt_.timing) stamp("attn.score");
       QsaTopkPush tk{R("qsa_scores"), R("qsa_sel"), bPos0, scoreStride, QsaTopPools};
       gpu_.dispatch(pipe_["q4_qsa_topk"], tk, bt);
       gpu_.barrier();
+      if (attnStamps && opt_.timing) stamp("attn.topk");
       if (qsaExactPrefill_) {
         QsaAttnPush sa{R("q") + uint64_t(t0) * c.heads * 256u * 4u, kc, vc, R("qsa_sel"),
                        R("attn_o") + uint64_t(t0) * c.heads * 256u * 2u, gateBase + uint64_t(t0) * QW * 4u,
@@ -2497,6 +2502,7 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
         sa.vscale = vs;
         gpu_.dispatch(pipe_["q4_qsa_attn_pre_h"], sa, c.kvHeads, bt);
         gpu_.barrier();
+        if (attnStamps && opt_.timing) stamp("attn.sparse");
         continue;
       }
       const uint32_t numTiles = (bt + 15u) / 16u;
