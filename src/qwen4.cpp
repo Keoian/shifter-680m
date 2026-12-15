@@ -89,6 +89,7 @@ struct Q4MtpPrepPush { uint64_t emb, hid, enorm, hnorm, out; uint32_t H, hc; flo
 struct QsaPrepPush { uint64_t qk, qNorm, iqr, rawK; uint32_t pos0, rot, qkStride; float eps, theta; uint64_t ropePosBuf = 0; int32_t ropeOffset = 0; uint32_t ropeBufBase = 0; };
 struct QsaPoolPush { uint64_t rawK, kNorm, pooledK; uint32_t firstPool, rot; float eps, theta; uint64_t ropePosBuf = 0; int32_t ropeOffset = 0; uint32_t ropeBufBase = 0; };
 struct QsaScorePush { uint64_t iqr, pooledK, scores; uint32_t pos0, scoreStride; };
+struct QsaScoreTilePush { uint64_t iqr, pooledK, scores; uint32_t pos0, scoreStride, tokens, pools; };
 struct QsaScoreWmmaPush { uint64_t iqr, pooledK, scores; uint32_t pos0, scoreStride, bt, maxRealPools; };
 struct QsaTopkPush { uint64_t scores, selPools; uint32_t pos0, scoreStride, topK; };
 struct QsaUnionPush { uint64_t selPools, unionBuf, unionCnt; uint32_t pos0, bt, topK, maxUnion; };
@@ -339,6 +340,7 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   pipe_["q4_qsa_prep"] = mk("qwen4_qsa_prep", sizeof(QsaPrepPush));
   pipe_["q4_qsa_pool"] = mk("qwen4_qsa_pool", sizeof(QsaPoolPush));
   pipe_["q4_qsa_score"] = mk("qwen4_qsa_score", sizeof(QsaScorePush));
+  pipe_["q4_qsa_score_tile"] = mk("qwen4_qsa_score_tile", sizeof(QsaScoreTilePush));
   if (hasCoop)
     pipe_["q4_qsa_score_wmma"] = mk("qwen4_qsa_score_wmma", sizeof(QsaScoreWmmaPush));
   pipe_["q4_qsa_topk"] = mk("qwen4_qsa_topk", sizeof(QsaTopkPush));
@@ -2340,9 +2342,15 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
           gpu_.dispatch(pipe_["q4_qsa_score"], sc, (maxRealPools + 3u) / 4u, bt);
         }
       } else {
-        // RDNA2: always the non-WMMA pool scorer (grid y = token sub-batch).
-        QsaScorePush sc{R("iqr") + uint64_t(t0) * 4u * 256u, pooledK, R("qsa_scores"), bPos0, scoreStride};
-        gpu_.dispatch(pipe_["q4_qsa_score"], sc, (maxRealPools + 3u) / 4u, bt);
+        // Without cooperative matrices: the tiled scorer (ENGINE_QSA_TILE=0: a pool a wave)
+        static const bool tile = [] { const char *e = std::getenv("ENGINE_QSA_TILE"); return !(e && e[0] == '0'); }();
+        if (tile) {
+          QsaScoreTilePush sc{R("iqr") + uint64_t(t0) * 4u * 256u, pooledK, R("qsa_scores"), bPos0, scoreStride, bt, maxRealPools};
+          gpu_.dispatch(pipe_["q4_qsa_score_tile"], sc, (maxRealPools + 63u) / 64u, (bt + 31u) / 32u);
+        } else {
+          QsaScorePush sc{R("iqr") + uint64_t(t0) * 4u * 256u, pooledK, R("qsa_scores"), bPos0, scoreStride};
+          gpu_.dispatch(pipe_["q4_qsa_score"], sc, (maxRealPools + 3u) / 4u, bt);
+        }
       }
       gpu_.barrier();
       QsaTopkPush tk{R("qsa_scores"), R("qsa_sel"), bPos0, scoreStride, QsaTopPools};

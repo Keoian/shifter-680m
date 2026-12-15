@@ -1,0 +1,76 @@
+#version 460
+// qwen4_qsa_score.comp for a reading step: the same scores,
+//   score[t, p] = sum_{h=0..3} max(0, dot(iqr[t, h], pooledK[p])) / sqrt(128),
+// as a tiled product. A workgroup takes 32 tokens x 64 pools; their query and key
+// slices go through shared memory 32 dimensions at a time, and a thread keeps 2
+// tokens x 8 pools x 4 heads of dot products in registers. The one-pool-a-wave
+// kernel spent its time starting workgroups and reducing across lanes (10.7 of
+// 13 s of attention at 27K tokens). Float sums in another order: last bits differ.
+// Grid: ((pools + 63) / 64, (tokens + 31) / 32).
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 128) in;
+layout(push_constant, scalar) uniform P {
+  uint64_t iqr, pooledK, scores;
+  uint pos0, scoreStride, tokens, pools;
+} p;
+
+const uint TT = 32u, TP = 64u, DC = 32u; // tokens, pools, dimensions a slice
+shared vec2 sQ[TT * 4u][DC / 2u + 1u];    // [token * 4 + head][dimension pair]; +1 against bank conflicts
+shared vec2 sK[TP][DC / 2u + 1u];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint t0 = gl_WorkGroupID.y * TT, p0 = gl_WorkGroupID.x * TP;
+  uint ty = tid / 8u, px = tid % 8u; // tokens t0 + 2 ty + {0,1}; pools p0 + px + 8 j
+  float acc[2][8][4];
+  [[unroll]] for (uint a = 0u; a < 2u; ++a)
+    [[unroll]] for (uint j = 0u; j < 8u; ++j)
+      [[unroll]] for (uint h = 0u; h < 4u; ++h) acc[a][j][h] = 0.0;
+
+  for (uint d0 = 0u; d0 < 128u; d0 += DC) {
+    // queries: 128 rows x 16 pairs, one row a thread
+    {
+      uint row = tid, t = t0 + row / 4u, h = row % 4u;
+      uint64_t src = p.iqr + (uint64_t(t) * 4u + h) * 256u + d0 * 2u;
+      [[unroll]] for (uint i = 0u; i < DC / 2u; i += 2u) {
+        uvec2 v = t < p.tokens ? V2U(src).v[i / 2u] : uvec2(0u);
+        sQ[row][i] = unpackHalf2x16(v.x);
+        sQ[row][i + 1u] = unpackHalf2x16(v.y);
+      }
+    }
+    // keys: 64 rows x 16 pairs, half a row a thread
+    {
+      uint row = tid / 2u, half_ = tid % 2u, pl = p0 + row;
+      uint64_t src = p.pooledK + uint64_t(pl) * 256u + (d0 + half_ * 16u) * 2u;
+      [[unroll]] for (uint i = 0u; i < 8u; i += 2u) {
+        uvec2 v = pl < p.pools ? V2U(src).v[i / 2u] : uvec2(0u);
+        sK[row][half_ * 8u + i] = unpackHalf2x16(v.x);
+        sK[row][half_ * 8u + i + 1u] = unpackHalf2x16(v.y);
+      }
+    }
+    barrier();
+    [[unroll]] for (uint i = 0u; i < DC / 2u; ++i) {
+      vec2 k[8];
+      [[unroll]] for (uint j = 0u; j < 8u; ++j) k[j] = sK[px + 8u * j][i];
+      [[unroll]] for (uint a = 0u; a < 2u; ++a)
+        [[unroll]] for (uint h = 0u; h < 4u; ++h) {
+          vec2 q = sQ[(2u * ty + a) * 4u + h][i];
+          [[unroll]] for (uint j = 0u; j < 8u; ++j) acc[a][j][h] = fma(q.y, k[j].y, fma(q.x, k[j].x, acc[a][j][h]));
+        }
+    }
+    barrier();
+  }
+  [[unroll]] for (uint a = 0u; a < 2u; ++a) {
+    uint t = t0 + 2u * ty + a;
+    if (t >= p.tokens) continue;
+    uint realPools = (p.pos0 + t + 1u) >> 2;
+    [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+      uint pl = p0 + px + 8u * j;
+      if (pl >= realPools) continue;
+      float sc = 0.0;
+      [[unroll]] for (uint h = 0u; h < 4u; ++h) sc += max(acc[a][j][h], 0.0);
+      F32(p.scores + uint64_t(t) * p.scoreStride * 4u).v[pl] = sc * inversesqrt(128.0);
+    }
+  }
+}
