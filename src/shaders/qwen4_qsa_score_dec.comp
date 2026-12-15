@@ -1,0 +1,50 @@
+#version 460
+// qwen4_qsa_score.comp for a decode or verify step (T <= MAXT tokens), the same
+// scores to the bit: each pool's key is loaded once for all T tokens and a wave
+// takes POOLS_W pools, so the grid is maxPools / (4 POOLS_W) groups instead of
+// maxPools / 4 x T (20,000 groups a layer at 65K, which spent their time
+// starting). The arithmetic of a (pool, token) is unchanged: lane l holds
+// dimensions 4l .. 4l+3, a head's dot is one subgroupAdd, heads in order 0..3.
+//   score[t, p] = sum_{h=0..3} max(0.0, dot(iqr[t, h], pooledK[p])) * rsqrt(128.0)
+// Grid = ((maxPools + 4 POOLS_W - 1) / (4 POOLS_W)), local_size_x = 128.
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint MAXT = 5;
+layout(constant_id = 1) const uint POOLS_W = 8;
+layout(push_constant, scalar) uniform P {
+  uint64_t iqr, pooledK, scores;
+  uint pos0, scoreStride, tokens, pools;
+} p;
+
+void main() {
+  uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+  uint pool0 = (gl_WorkGroupID.x * 4u + sg) * POOLS_W;
+  uint T = min(p.tokens, MAXT);
+
+  vec4 q[MAXT][4];
+  [[unroll]] for (uint t = 0u; t < MAXT; ++t) {
+    uint64_t qBase = p.iqr + uint64_t(t) * 4u * 256u;
+    [[unroll]] for (uint h = 0u; h < 4u; ++h) {
+      uvec2 q2 = t < T ? V2U(qBase + uint64_t(h) * 256u).v[lane] : uvec2(0u);
+      q[t][h] = vec4(unpackHalf2x16(q2.x), unpackHalf2x16(q2.y));
+    }
+  }
+
+  for (uint k = 0u; k < POOLS_W; ++k) {
+    uint pool = pool0 + k;
+    if (pool >= p.pools) break;
+    uvec2 pk2 = V2U(p.pooledK + uint64_t(pool) * 256u).v[lane];
+    vec4 kv = vec4(unpackHalf2x16(pk2.x), unpackHalf2x16(pk2.y));
+    [[unroll]] for (uint t = 0u; t < MAXT; ++t) {
+      if (t >= T || pool >= ((p.pos0 + t + 1u) >> 2)) continue;
+      float sc = 0.0;
+      [[unroll]] for (uint h = 0u; h < 4u; ++h) {
+        float d = subgroupAdd(dot(q[t][h], kv));
+        sc += max(d, 0.0);
+      }
+      if (lane == 0u)
+        F32(p.scores + uint64_t(t) * p.scoreStride * 4u).v[pool] = sc * inversesqrt(128.0);
+    }
+  }
+}

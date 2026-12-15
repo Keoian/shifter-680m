@@ -394,6 +394,10 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   pipe_["q4_qsa_pool"] = mk("qwen4_qsa_pool", sizeof(QsaPoolPush));
   pipe_["q4_qsa_score"] = mk("qwen4_qsa_score", sizeof(QsaScorePush));
   pipe_["q4_qsa_score_tile"] = mk("qwen4_qsa_score_tile", sizeof(QsaScoreTilePush));
+  // Decode and verify (up to 5 tokens): a pool's key once for all tokens, 8 pools a
+  // wave (same scores to the bit). ENGINE_QSA_SCORE_DEC=0: a pool a workgroup and token.
+  if (const char *e = std::getenv("ENGINE_QSA_SCORE_DEC"); !(e && e[0] == '0') && max_verify() <= 5u)
+    pipe_["q4_qsa_score_dec"] = mk("qwen4_qsa_score_dec", sizeof(QsaScoreTilePush), {5u, 8u});
   if (hasCoop)
     pipe_["q4_qsa_score_wmma"] = mk("qwen4_qsa_score_wmma", sizeof(QsaScoreWmmaPush));
   pipe_["q4_qsa_topk"] = mk("qwen4_qsa_topk", sizeof(QsaTopkPush));
@@ -2398,12 +2402,27 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
       // Long context (pos + 1 > 2051): QSA score -> radix top-512 -> O(1) sparse attention!
       const uint32_t maxRealPools = (pos0 + T) >> 2;
       const uint32_t scoreStride = (opt_.capacity + 3u) / 4u;
-      QsaScorePush sc{R("iqr"), pooledK, R("qsa_scores"), pos0, scoreStride};
-      gpu_.dispatch(pipe_["q4_qsa_score"], sc, (maxRealPools + 3u) / 4u, T);
+      // ENGINE_ATTN_STAMPS=1: decode/verify scores and top-k timed apart too
+      static const bool attnStampsDec = std::getenv("ENGINE_ATTN_STAMPS") != nullptr;
+      if (attnStampsDec && opt_.timing) stamp("attn.pre");
+      // ENGINE_QSA_TILE_DEC=1: the tiled scorer of prefill for these few tokens too
+      static const bool tileDec = [] { const char *e = std::getenv("ENGINE_QSA_TILE_DEC"); return e && e[0] == '1'; }();
+      if (tileDec && pipe_.count("q4_qsa_score_tile")) {
+        QsaScoreTilePush sc{R("iqr"), pooledK, R("qsa_scores"), pos0, scoreStride, T, maxRealPools};
+        gpu_.dispatch(pipe_["q4_qsa_score_tile"], sc, (maxRealPools + 63u) / 64u, (T + 31u) / 32u);
+      } else if (T <= 5u && pipe_.count("q4_qsa_score_dec")) {
+        QsaScoreTilePush sc{R("iqr"), pooledK, R("qsa_scores"), pos0, scoreStride, T, maxRealPools};
+        gpu_.dispatch(pipe_["q4_qsa_score_dec"], sc, (maxRealPools + 31u) / 32u);
+      } else {
+        QsaScorePush sc{R("iqr"), pooledK, R("qsa_scores"), pos0, scoreStride};
+        gpu_.dispatch(pipe_["q4_qsa_score"], sc, (maxRealPools + 3u) / 4u, T);
+      }
       gpu_.barrier();
+      if (attnStampsDec && opt_.timing) stamp("attn.dscore");
       QsaTopkPush tk{R("qsa_scores"), R("qsa_sel"), pos0, scoreStride, QsaTopPools};
       gpu_.dispatch(pipe_["q4_qsa_topk"], tk, T);
       gpu_.barrier();
+      if (attnStampsDec && opt_.timing) stamp("attn.dtopk");
       if (!verifyMode || !gpu_.info().cooperativeMatrix) {
         const uint32_t chunks = QsaTopPools / 32u; // 16 chunks of 32 pools (128 cells each)
         QsaAttnPush sa{R("q"), kc, vc, R("qsa_sel"), R("part"), gateBase,
