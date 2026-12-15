@@ -85,6 +85,9 @@ bit widths it cannot read. The losing quants were deleted.
 C:\git\ai\shifter-680m\run-qwen4-8081.bat
 ```
 
+`run-qwen4-8081-cpu6.bat` is the same with six CPU threads on the experts instead of four (about 3%
+faster writing, two more cores busy while it writes).
+
 `http://127.0.0.1:8081/v1`, OpenAI-compatible, streaming, tool calls, model name
 `qwen4-35b-a3b`. Loopback only unless a key is on one line in `api-key.txt` beside the
 script. It runs `serve.py` with `--capacity 131072 --chunk 2048 --spec-k 4 --mtp-vocab 65536
@@ -141,6 +144,7 @@ tracking: `all` after a header change), shaders with `sh src/shaders/build.sh bu
 | Expert swaps on the copy queue, beside sampling, the commit and the drafts (they took 4-10 ms of every round with the GPU idle) | 6K 52.7 -> 55.0 tok/s, 27K 41.6 -> 43.8 (code) |
 | Every draft's expert picks count in the cache (each draft overwrote the one before, so the draft head's experts earned a third of their heat) | server, same text: drafts 9.4 -> 7.4 ms a round, answers +1.5% (after the table in section 1) |
 | The 3-bit decode in four instructions a weight (a packed 16-bit multiply into a 24-bit multiply-add, no 32-bit multiply), each lane loading both words its codes lie in, the next tile row loaded a step ahead | gate and up about -12%, down -9%, output head -9%, the experts of a reading step -2.5%; same tokens |
+| The sparse attention's pool scores in a reading step as a tiled product (32 tokens x 64 pools a workgroup through shared memory) instead of a wave for every (token, pool) pair | 27K prompt: scores 2.07 -> 0.53 s, reading 47.0 -> 45.4 s; over a 65K text +0.00014 +/- 0.00046 nats a token |
 | An expert picked by several tokens is read and decoded once for all of them, not once for every two | gate and up -12%, down -6% |
 | A step's experts grouped with prefix sums instead of a loop over all 256 in one lane | router stage 1.9 -> 0.8 ms a round |
 | **Experts that are not in VRAM computed by the CPU** (`ENGINE_CPU_EXPERTS=4`, at most `ENGINE_CPU_MAX=3` a layer, the ones the fewest tokens picked; the rest crosses the bus). The CPU makes only the integer sums, the card everything that rounds, so the output is the card's to the bit (`ENGINE_CPU_CHECK=1`: 0 of 31.9 million values differ) | +8-10% at every context size, for four busy threads while it writes |
@@ -246,6 +250,10 @@ estimate from other code is not a measurement.
 
 Measured not to pay:
 
+- **The grouped sparse prefill** (keys shared by 16 tokens, `ENGINE_QSA_PREFILL=grouped`), which
+  this card does not use because it gives wrong results here: it is also slower, 16.6 s of
+  attention at 27K tokens against 11.6 for the exact per-token kernel. Not worth repairing.
+  The exact kernel is now the largest part of a long read (about 10.5 s of 45 at 27K).
 - **A hyper-connection row split over four waves** (260 rows of 8,192, one row a workgroup
   instead of one a wave): 3.03 -> 3.67 ms a round for the attention side, same text. The
   synchronisation cost more than the waves won. Also measured and left: the CPU kernel with
