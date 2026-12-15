@@ -1,0 +1,50 @@
+#version 460
+// The decode/verify pool scorer with a pool a lane: the T (<= MAXT) tokens' four
+// query heads in LDS (every lane reads the same address), each lane walks its
+// pool's 128-dimension key 8 values at a time and keeps the 4 T dot products in
+// registers: no cross-lane sums (qwen4_qsa_score_dec spends 20 32-lane
+// reductions a pool). The dot products are summed in another order (dimension by
+// dimension): the last bits of the scores differ.
+//   score[t, p] = sum_{h=0..3} max(0.0, dot(iqr[t, h], pooledK[p])) * rsqrt(128.0)
+// Grid = ((maxPools + 127) / 128), local_size_x = 128.
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint MAXT = 5;
+layout(push_constant, scalar) uniform P {
+  uint64_t iqr, pooledK, scores;
+  uint pos0, scoreStride, tokens, pools;
+} p;
+
+shared vec4 sQ[MAXT * 4u][32]; // [token * 4 + head][dimension / 4]
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint T = min(p.tokens, MAXT);
+  for (uint e = tid; e < MAXT * 4u * 32u; e += 128u) {
+    uint row = e >> 5, c = e & 31u; // row = token * 4 + head
+    uvec2 q2 = (row >> 2) < T ? V2U(p.iqr + uint64_t(row) * 256u).v[c] : uvec2(0u);
+    sQ[row][c] = vec4(unpackHalf2x16(q2.x), unpackHalf2x16(q2.y));
+  }
+  barrier();
+  uint pool = gl_WorkGroupID.x * 128u + tid;
+  if (pool >= p.pools) return;
+  V4 K = V4(p.pooledK + uint64_t(pool) * 256u);
+  float acc[MAXT][4];
+  [[unroll]] for (uint t = 0u; t < MAXT; ++t)
+    [[unroll]] for (uint h = 0u; h < 4u; ++h) acc[t][h] = 0.0;
+  [[unroll]] for (uint c = 0u; c < 16u; ++c) { // 8 dimensions a step
+    uvec4 k4 = K.v[c];
+    vec4 ka = vec4(unpackHalf2x16(k4.x), unpackHalf2x16(k4.y));
+    vec4 kb = vec4(unpackHalf2x16(k4.z), unpackHalf2x16(k4.w));
+    [[unroll]] for (uint t = 0u; t < MAXT; ++t)
+      [[unroll]] for (uint h = 0u; h < 4u; ++h)
+        acc[t][h] += dot(sQ[t * 4u + h][2u * c], ka) + dot(sQ[t * 4u + h][2u * c + 1u], kb);
+  }
+  [[unroll]] for (uint t = 0u; t < MAXT; ++t) {
+    if (t >= T || pool >= ((p.pos0 + t + 1u) >> 2)) continue;
+    float sc = 0.0;
+    [[unroll]] for (uint h = 0u; h < 4u; ++h) sc += max(acc[t][h], 0.0);
+    F32(p.scores + uint64_t(t) * p.scoreStride * 4u).v[pool] = sc * inversesqrt(128.0);
+  }
+}
