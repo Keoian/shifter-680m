@@ -20,6 +20,8 @@
 // the memory latency of 512 scattered pools out of the loop and leaves one
 // barrier a pool instead of two. Used on AMD's own driver (ENGINE_QSA_ATTN_PF).
 #include "common.glsl"
+#include "kv8.glsl"
+layout(constant_id = 20) const uint KV8 = 0; // 1: the cache in 8 bits (kv8.glsl)
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint DECODE_SPLIT = 1;
@@ -33,6 +35,7 @@ layout(constant_id = 2) const uint BATCH_SOFTMAX = 0;
 layout(push_constant, scalar) uniform P {
   uint64_t q, kcache, vcache, selPools, partOrOut, gate;
   uint nh, nkv, pos0, capacity, chunks, topK, gateStride;
+  uint64_t kscale, vscale; // KV8: the scale arrays of this layer (all KV heads)
 } p;
 
 // A lane sums dims [lane * 4, +4) and [(lane + 32) * 4, +4) of a cell: both
@@ -66,8 +69,10 @@ void main() {
   vec4 o0 = vec4(0.0), o1 = vec4(0.0);
   float m = -1e30, l = 0.0;
 
-  uint64_t kBase = p.kcache + uint64_t(kvh) * p.capacity * 512u;
-  uint64_t vBase = p.vcache + uint64_t(kvh) * p.capacity * 512u;
+  const uint CELL = KV8 != 0u ? 256u : 512u;
+  uint64_t kBase = p.kcache + uint64_t(kvh) * p.capacity * CELL;
+  uint64_t vBase = p.vcache + uint64_t(kvh) * p.capacity * CELL;
+  uint64_t kSc = p.kscale + uint64_t(kvh) * p.capacity * 4u, vSc = p.vscale + uint64_t(kvh) * p.capacity * 4u;
   U32 SEL = U32(p.selPools + uint64_t(t) * p.topK * 4u);
 
   uint pStart = (DECODE_SPLIT != 0u) ? (chunk * 32u) : 0u;
@@ -82,9 +87,9 @@ void main() {
     if (tid < bCnt) sPools[tid] = SEL.v[pb + tid];
     barrier();
     {
-      uint64_t cellOff = uint64_t(sPools[0] * 4u + cIdxP) * 512u;
-      uvec2 kp = V2U(kBase + cellOff).v[tiP];
-      uvec2 vp = V2U(vBase + cellOff).v[tiP];
+      uint cellRow = sPools[0] * 4u + cIdxP; uint64_t cellOff = uint64_t(cellRow) * CELL;
+      uvec2 kp = KV8 != 0u ? kv8_4(kBase, cellRow, tiP, kv8_scale(kSc, cellRow)) : V2U(kBase + cellOff).v[tiP];
+      uvec2 vp = KV8 != 0u ? kv8_4(vBase, cellRow, tiP, kv8_scale(vSc, cellRow)) : V2U(vBase + cellOff).v[tiP];
       if (tiP < 32u) { sK[0][cIdxP][tiP].xy = kp; sV[0][cIdxP][tiP].xy = vp; }
       else { sK[0][cIdxP][tiP - 32u].zw = kp; sV[0][cIdxP][tiP - 32u].zw = vp; }
     }
@@ -94,9 +99,9 @@ void main() {
       bool more = bi + 1u < bCnt;
       uvec2 nkp = uvec2(0u), nvp = uvec2(0u);
       if (more) { // ask for the next pool now; it is stored after this pool's sums
-        uint64_t cellOff = uint64_t(sPools[bi + 1u] * 4u + cIdxP) * 512u;
-        nkp = V2U(kBase + cellOff).v[tiP];
-        nvp = V2U(vBase + cellOff).v[tiP];
+        uint cellRow = sPools[bi + 1u] * 4u + cIdxP; uint64_t cellOff = uint64_t(cellRow) * CELL;
+        nkp = KV8 != 0u ? kv8_4(kBase, cellRow, tiP, kv8_scale(kSc, cellRow)) : V2U(kBase + cellOff).v[tiP];
+        nvp = KV8 != 0u ? kv8_4(vBase, cellRow, tiP, kv8_scale(vSc, cellRow)) : V2U(vBase + cellOff).v[tiP];
       }
       barrier(); // set `set` is complete and nobody still reads the other set
 
@@ -151,9 +156,9 @@ void main() {
   if (doTail && tail > 0u) {
     uint cell0 = realPools * 4u;
     if (cIdxP < tail) {
-      uint64_t cellOff = uint64_t(cell0 + cIdxP) * 512u;
-      uvec2 kp = V2U(kBase + cellOff).v[tiP];
-      uvec2 vp = V2U(vBase + cellOff).v[tiP];
+      uint cellRow = cell0 + cIdxP; uint64_t cellOff = uint64_t(cellRow) * CELL;
+      uvec2 kp = KV8 != 0u ? kv8_4(kBase, cellRow, tiP, kv8_scale(kSc, cellRow)) : V2U(kBase + cellOff).v[tiP];
+      uvec2 vp = KV8 != 0u ? kv8_4(vBase, cellRow, tiP, kv8_scale(vSc, cellRow)) : V2U(vBase + cellOff).v[tiP];
       if (tiP < 32u) { sK[0][cIdxP][tiP].xy = kp; sV[0][cIdxP][tiP].xy = vp; }
       else { sK[0][cIdxP][tiP - 32u].zw = kp; sV[0][cIdxP][tiP - 32u].zw = vp; }
     }

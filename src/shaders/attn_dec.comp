@@ -11,11 +11,14 @@
 //   FP16 V), zero unpackHalf2x16 conversions, full FP32 Q precision.
 // - exp2() with log2(e) folded into scale (direct hardware V_EXP_F32).
 #include "common.glsl"
+#include "kv8.glsl"
+layout(constant_id = 20) const uint KV8 = 0; // 1: the cache in 8 bits (kv8.glsl)
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 256) in;
 layout(push_constant, scalar) uniform P {
   uint64_t q, kcache, vcache, part;
   uint nh, nkv, n, capacity, chunks;
+  uint64_t kscale, vscale; // KV8: the scale arrays of this layer (all KV heads)
 } p;
 
 struct H8 { f16vec4 a, b; };
@@ -47,7 +50,9 @@ void main() {
   }
   barrier();
 
-  F16V8 K = F16V8(p.kcache + uint64_t(kvh) * p.capacity * 512);
+  const uint CELL = KV8 != 0u ? 256u : 512u;
+  uint64_t kB = p.kcache + uint64_t(kvh) * p.capacity * CELL, kSc = p.kscale + uint64_t(kvh) * p.capacity * 4u;
+  F16V8 K = F16V8(kB);
   float mySc[G];
   [[unroll]] for (uint h = 0; h < G; ++h) mySc[h] = -1e30;
   uint pos0 = chunk * CHUNK + sg * 16u;
@@ -57,7 +62,14 @@ void main() {
     H8 k[4];
     [[unroll]] for (uint u = 0; u < 4u; ++u) {
       uint pos = pos0 + p0 + u;
-      if (pos < p.n) k[u] = K.v[pos * 32u + lane];
+      if (pos < p.n) {
+        if (KV8 != 0u) {
+          uvec4 w = kv8_8(kB, pos, lane, kv8_scale(kSc, pos));
+          k[u] = H8(f16vec4(unpackFloat2x16(w.x), unpackFloat2x16(w.y)), f16vec4(unpackFloat2x16(w.z), unpackFloat2x16(w.w)));
+        } else {
+          k[u] = K.v[pos * 32u + lane];
+        }
+      }
     }
     for (uint h = 0u; h < G; ++h) {
       float q0 = os[h][0u * 32u + lane], q1 = os[h][1u * 32u + lane];
@@ -106,6 +118,7 @@ void main() {
   barrier();
 
   uint count = min(CHUNK, p.n - chunk * CHUNK);
+  uint64_t vB = p.vcache + uint64_t(kvh) * p.capacity * CELL, vSc = p.vscale + uint64_t(kvh) * p.capacity * 4u;
   F16V2 V = F16V2(p.vcache + (uint64_t(kvh) * p.capacity + chunk * CHUNK) * 512);
   uint dp = t & 127u, hf = t >> 7;
   uint i0 = hf * (CHUNK / 2), i1 = min(count, i0 + CHUNK / 2);
@@ -114,7 +127,10 @@ void main() {
   uint i = i0;
   for (; i + 8 <= i1; i += 8) {
     f16vec2 v[8];
-    [[unroll]] for (uint k = 0; k < 8; ++k) v[k] = V.v[(i + k) * 128 + dp];
+    [[unroll]] for (uint k = 0; k < 8; ++k) {
+      uint row = chunk * CHUNK + i + k;
+      v[k] = KV8 != 0u ? kv8_2(vB, row, dp, kv8_scale(vSc, row)) : V.v[(i + k) * 128 + dp];
+    }
     [[unroll]] for (uint h = 0; h < G; ++h) {
       vec2 oh = o[h];
       [[unroll]] for (uint k = 0; k < 8; ++k) {
@@ -126,7 +142,7 @@ void main() {
     }
   }
   for (; i < i1; ++i) {
-    f16vec2 v = V.v[i * 128 + dp];
+    f16vec2 v = KV8 != 0u ? kv8_2(vB, chunk * CHUNK + i, dp, kv8_scale(vSc, chunk * CHUNK + i)) : V.v[i * 128 + dp];
     [[unroll]] for (uint h = 0; h < G; ++h) {
       float w = pr[h][i];
       o[h].x = fma(w, float(v.x), o[h].x);

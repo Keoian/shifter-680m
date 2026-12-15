@@ -43,10 +43,10 @@ struct ConvBPush { uint64_t x, w, ring, y, ringOut; uint32_t C, qkHeads, dk, T, 
 struct RecPush { uint64_t qkv, ab, alog, dtb, state, out, normW, gate; uint32_t qkHeads, vHeads; float eps; };
 struct RecBPush { uint64_t qkv, ab, alog, dtb, state, out, normW, gate; uint32_t qkHeads, vHeads, T, C; float eps; };
 struct RecSPush { uint64_t qkv, ab, alog, dtb, stateIn, stateOut, out, normW, gate; uint32_t qkHeads, vHeads, T, C, gateStride; float eps; };
-struct PrepPush { uint64_t x, qnorm, knorm, q, kcache, vcache, qh; uint32_t nh, nkv, pos0, capacity, rot, xStride; float eps, theta; uint64_t ropePosBuf = 0; int32_t ropeOffset = 0; uint32_t ropeBufBase = 0; };
-struct AttnPush { uint64_t q, kcache, vcache, part; uint32_t nh, nkv, n, capacity, chunks; };
+struct PrepPush { uint64_t x, qnorm, knorm, q, kcache, vcache, qh; uint32_t nh, nkv, pos0, capacity, rot, xStride; float eps, theta; uint64_t ropePosBuf = 0; int32_t ropeOffset = 0; uint32_t ropeBufBase = 0; uint64_t kscale = 0, vscale = 0; };
+struct AttnPush { uint64_t q, kcache, vcache, part; uint32_t nh, nkv, n, capacity, chunks; uint64_t kscale = 0, vscale = 0; };
 struct MergePush { uint64_t part, gate, out; uint32_t chunks, n0, gateStride, nh, chunkSize; };
-struct FaPush { uint64_t qh, kcache, vcache, gate, out; uint32_t nh, nkv, pos0, capacity, T, gateStride; uint64_t part = 0; uint32_t kbPer = 0, pad = 0; };
+struct FaPush { uint64_t qh, kcache, vcache, gate, out; uint32_t nh, nkv, pos0, capacity, T, gateStride; uint64_t part = 0; uint32_t kbPer = 0, pad = 0; uint64_t kscale = 0, vscale = 0; };
 struct FaMergePush { uint64_t part, gate, out; uint32_t splits, T, nh, gateStride; };
 struct TopkPush { uint64_t logits, sel, wts; uint32_t E, K; };
 struct H512Push { uint64_t x, signs, y; uint32_t K; };
@@ -96,7 +96,7 @@ struct QsaUnionPush { uint64_t selPools, unionBuf, unionCnt; uint32_t pos0, bt, 
 struct QsaFaPush { uint64_t qh, kcache, vcache, unionBuf, unionCnt, gate, out; uint32_t nh, nkv, pos0, capacity, bt, gateStride, maxUnion; };
 struct QsaAttnBPush { uint64_t q, kcache, vcache, unionBuf, unionCnt, part; uint32_t nh, nkv, pos0, capacity, chunks, pad_; };
 struct QsaMergePush { uint64_t part, gate, out, unionCnt; uint32_t chunks, gateStride, nh, pad_; };
-struct QsaAttnPush { uint64_t q, kcache, vcache, selPools, partOrOut, gate; uint32_t nh, nkv, pos0, capacity, chunks, topK, gateStride; };
+struct QsaAttnPush { uint64_t q, kcache, vcache, selPools, partOrOut, gate; uint32_t nh, nkv, pos0, capacity, chunks, topK, gateStride;  uint64_t kscale = 0, vscale = 0; };
 
 constexpr uint32_t Rec256 = 768;  // 512 header + 256 codes (compact HC low-rank A8)
 constexpr uint32_t Rec4k = 4608;
@@ -168,6 +168,18 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
 
   // Pipelines built from cooperative-matrix/WMMA shaders (RDNA3 only).
   const bool hasCoop = gpu_.info().cooperativeMatrix;
+  // ENGINE_KV8=1: the attention cache in 8 bits (kv8.glsl), with the kernels this card runs
+  // (the pipelined sparse attention, the exact per-token prefill); before any pipeline is made.
+  {
+    bool pf = gpu_.info().amdProprietary;
+    if (const char *e = std::getenv("ENGINE_QSA_ATTN_PF"); e && e[0]) pf = e[0] != '0';
+    const char *e = std::getenv("ENGINE_KV8");
+    kv8_ = e && e[0] == '1' && !hasCoop && pf;
+    if (e && e[0] == '1' && !kv8_)
+      std::fprintf(stderr, "qwen4: ENGINE_KV8 needs the pipelined sparse attention and no cooperative matrices; off\n");
+    gpu_.set_kv8(kv8_);
+    if (kv8_) kvElemBytes_ = 256;
+  }
   // Discrete GPU: the prefill scratch scales with the chunk (2.5 GiB at 4,096
   // tokens, past the 2 GiB a buffer may have on AMD's Windows driver), and
   // VRAM it takes is VRAM the routed experts do not get.
@@ -328,13 +340,13 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   pipe_["attn_dec"] = mk("attn_dec", sizeof(AttnPush));
   pipe_["attn_merge"] = mk("attn_merge", sizeof(MergePush));
   if (hasCoop) {
-    pipe_["attn_fa"] = mk("attn_fa", 80, {0u, 0u});
-    pipe_["attn_fa_h"] = mk("attn_fa", 80, {1u, 0u});
-    pipe_["attn_fa_s"] = mk("attn_fa", 80, {1u, 1u});
+    pipe_["attn_fa"] = mk("attn_fa", sizeof(FaPush), {0u, 0u});
+    pipe_["attn_fa_h"] = mk("attn_fa", sizeof(FaPush), {1u, 0u});
+    pipe_["attn_fa_s"] = mk("attn_fa", sizeof(FaPush), {1u, 1u});
   } else {
     // RDNA2 dense prefill attention: Wave32 FP32-FMA FlashAttention (no WMMA).
-    pipe_["attn_fa_h"] = mk("attn_fa_rdna2", 80, {1u, 0u});
-    pipe_["attn_fa_s"] = mk("attn_fa_rdna2", 80, {1u, 1u});
+    pipe_["attn_fa_h"] = mk("attn_fa_rdna2", sizeof(FaPush), {1u, 0u});
+    pipe_["attn_fa_s"] = mk("attn_fa_rdna2", sizeof(FaPush), {1u, 1u});
   }
   pipe_["attn_fa_merge_h"] = mk("attn_fa_merge", 40, {1u});
   pipe_["q4_qsa_prep"] = mk("qwen4_qsa_prep", sizeof(QsaPrepPush));
@@ -372,6 +384,7 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
 #endif
     if (const char *qp = std::getenv("ENGINE_QSA_PREFILL"); qp && qp[0])
       qsaExactPrefill_ = std::strcmp(qp, "exact") == 0;
+    if (kv8_) qsaExactPrefill_ = true; // the grouped kernels read the FP16 cache
   }
   pipe_["q4_qsa_attn_pf"] = mk(qsaAttnSpv, sizeof(QsaAttnPush), {0u, 0u, qsaBatch});
   pipe_["q4_qsa_attn_pf_h"] = mk(qsaAttnSpv, sizeof(QsaAttnPush), {0u, 1u, qsaBatch});
@@ -563,9 +576,14 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
 void Model::qwen4_alloc_kv() {
   const auto &c = ck_.config();
   // Attention KV cache (sparse virtual paged when supported)
-  uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * 256 * 2 * 2;
+  uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * kvElemBytes_ * 2;
   uint64_t kvTotalBytes = uint64_t(qsaLayers_) * kvBytes;
-  uint64_t sliceStride = uint64_t(opt_.capacity) * 256 * 2;
+  uint64_t sliceStride = uint64_t(opt_.capacity) * kvElemBytes_;
+  if (kv8_ && !kvScale_.buffer) { // kept across qwen4_trim_kv; VRAM, before the experts take it
+    const uint64_t sb = uint64_t(qsaLayers_) * 2 * c.kvHeads * opt_.capacity * 4;
+    kvScale_ = gpu_.alloc_local(sb, "kv cache scales", 0);
+    if (!kvScale_.buffer) kvScale_ = gpu_.alloc(sb, "kv cache scales");
+  }
   // One sparse buffer a layer where one for all layers would pass the
   // device's buffer size limit (2 GiB on AMD's Windows driver: 81,920
   // positions); ENGINE_KV_SPLIT=1 forces it, =0 keeps the single buffer.
@@ -575,7 +593,7 @@ void Model::qwen4_alloc_kv() {
   if (kvSplit && !std::getenv("ENGINE_EAGER_KV")) {
     for (uint32_t l = 0; l < qsaLayers_; ++l) {
       vk::Buffer sp = gpu_.alloc_sparse(kvBytes, "kv cache (one layer)");
-      if (!(sp.sparseAlign > 0 && (sliceStride % sp.sparseAlign) == 0 && (uint64_t(1024) * 512 % sp.sparseAlign) == 0))
+      if (!(sp.sparseAlign > 0 && (sliceStride % sp.sparseAlign) == 0 && (uint64_t(1024) * kvElemBytes_ % sp.sparseAlign) == 0))
         throw sq::Error("the KV cache cannot be split a layer at this capacity (sparse page alignment)");
       kvLayer_.push_back(std::move(sp));
     }
@@ -583,7 +601,7 @@ void Model::qwen4_alloc_kv() {
   } else if (gpu_.info().sparseBuffer && !std::getenv("ENGINE_EAGER_KV")) {
     vk::Buffer sp = gpu_.alloc_sparse(kvTotalBytes, "kv cache");
     if (sp.sparseAlign > 0 && (sliceStride % sp.sparseAlign) == 0 &&
-        (uint64_t(1024) * 512 % sp.sparseAlign) == 0) {
+        (uint64_t(1024) * kvElemBytes_ % sp.sparseAlign) == 0) {
       kv_ = std::move(sp);
       kvCommitted_ = 0;
     } else {
@@ -622,6 +640,12 @@ void Model::qwen4_alloc_kv() {
     qsaPooledK_ = gpu_.alloc(poolTotal, "qsa pooledK");
     qsaCommitted_ = opt_.capacity;
   }
+}
+
+uint64_t Model::kv_scale_addr(uint32_t layer, bool v) const {
+  if (!kv8_) return 0;
+  const auto &c = ck_.config();
+  return kvScale_.address + (uint64_t(layer) * 2 + (v ? 1 : 0)) * c.kvHeads * opt_.capacity * 4;
 }
 
 // After a long context: give the KV cache's pages back (a reset zero-filled
@@ -2177,8 +2201,9 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
   auto R = [&](const char *n) { return base + om.at(n); };
 
   const uint32_t QW = (2 * c.heads + 2 * c.kvHeads) * 256;
-  const uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * 256 * 2;
+  const uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * kvElemBytes_;
   const uint64_t kc = kv_layer_addr(attnIdx, 2 * kvBytes), vc = kc + kvBytes;
+  const uint64_t ks = kv_scale_addr(attnIdx, false), vs = kv_scale_addr(attnIdx, true);
   const uint64_t rawK = qsaRawK_.address + uint64_t(attnIdx) * uint64_t(opt_.capacity) * 256u;
   const uint64_t pooledK = qsaPooledK_.address + uint64_t(attnIdx) * uint64_t(opt_.capacity / 4u) * 256u;
 
@@ -2206,6 +2231,8 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
   PrepPush pp{R("big"), addr(p + "attention.query_norm"), addr(p + "attention.key_norm"),
               R("q"), kc, vc, batchMode ? R("qh") : 0ull,
               c.heads, c.kvHeads, pos0, opt_.capacity, c.rotaryDim, QW, c.eps, c.ropeTheta, rpBuf, 0, 0u};
+  pp.kscale = ks;
+  pp.vscale = vs;
   gpu_.dispatch(pipe_["attn_prep"], pp, c.heads + 2 * c.kvHeads, T);
   QsaPrepPush qp{R("iqk"), addr(p + "indexer.q_norm"), R("iqr"), rawK,
                  pos0, c.rotaryDim, 640u, c.eps, c.ropeTheta, rpBuf, 0, 0u};
@@ -2230,6 +2257,8 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
       if (!verifyMode) {
         uint32_t chunks = (maxPos + AttnChunk - 1) / AttnChunk;
         AttnPush at{R("q"), kc, vc, R("part"), c.heads, c.kvHeads, maxPos, opt_.capacity, chunks};
+        at.kscale = ks;
+        at.vscale = vs;
         gpu_.dispatch(pipe_["attn_dec"], at, c.kvHeads, chunks);
         gpu_.barrier();
         MergePush mg{R("part"), gateBase, R("attn_o"), chunks, maxPos, 0, c.heads, AttnChunk};
@@ -2238,6 +2267,8 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
         const uint32_t chunks = (maxPos + AttnChunk - 1) / AttnChunk;
         if (gpu_.info().cooperativeMatrix) {
           AttnPush at{R("q"), kc, vc, R("part"), c.heads, c.kvHeads, pos0, opt_.capacity, chunks};
+          at.kscale = ks;
+          at.vscale = vs;
           gpu_.dispatch(pipe_.at("attn_dec_b" + std::to_string(T)), at, c.kvHeads, chunks);
         } else {
           // RDNA2: one attn_dec dispatch per verify token. chunksT <= chunks so
@@ -2248,6 +2279,8 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
             AttnPush at{R("q") + uint64_t(t) * c.heads * 256u * 4u, kc, vc,
                         R("part") + uint64_t(t) * c.heads * chunks * 258u * 4u,
                         c.heads, c.kvHeads, nt, opt_.capacity, chunks};
+            at.kscale = ks;
+            at.vscale = vs;
             gpu_.dispatch(pipe_["attn_dec"], at, c.kvHeads, chunksT);
           }
         }
@@ -2269,6 +2302,8 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
         const uint32_t chunks = QsaTopPools / 32u; // 16 chunks of 32 pools (128 cells each)
         QsaAttnPush sa{R("q"), kc, vc, R("qsa_sel"), R("part"), gateBase,
                        c.heads, c.kvHeads, pos0, opt_.capacity, chunks, QsaTopPools, QW};
+        sa.kscale = ks;
+        sa.vscale = vs;
         gpu_.dispatch(pipe_["q4_qsa_attn_dec"], sa, c.kvHeads, chunks, T);
         gpu_.barrier();
         // Verify tokens are gated per row, so gateStride must be QW (not 0).
@@ -2311,6 +2346,8 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
       if (splits > 1) {
         FaPush fa{R("qh"), kc, vc, gateBase, R("attn_o"),
                   c.heads, c.kvHeads, pos0, opt_.capacity, denseT, QW, R("part"), kbPer, 0};
+        fa.kscale = ks;
+        fa.vscale = vs;
         gpu_.dispatch(pipe_["attn_fa_s"], fa, (denseT + 15u) / 16u, c.kvHeads, splits);
         gpu_.barrier();
         FaMergePush mg{R("part"), gateBase, R("attn_o"), splits, denseT, c.heads, QW};
@@ -2318,6 +2355,8 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
       } else {
         FaPush fa{R("qh"), kc, vc, gateBase, R("attn_o"),
                   c.heads, c.kvHeads, pos0, opt_.capacity, denseT, QW};
+        fa.kscale = ks;
+        fa.vscale = vs;
         gpu_.dispatch(pipe_["attn_fa_h"], fa, (denseT + 15u) / 16u, c.kvHeads);
       }
       gpu_.barrier();
@@ -2327,6 +2366,8 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
       if (splits > 1) {
         FaPush fa{R("qh"), kc, vc, gateBase, R("attn_o"),
                   c.heads, c.kvHeads, pos0, opt_.capacity, denseT, QW, R("part"), kbPer, 0};
+        fa.kscale = ks;
+        fa.vscale = vs;
         gpu_.dispatch(pipe_["attn_fa_s"], fa, (denseT + 15u) / 16u, c.kvHeads, splits);
         gpu_.barrier();
         FaMergePush mg{R("part"), gateBase, R("attn_o"), splits, denseT, c.heads, QW};
@@ -2334,6 +2375,8 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
       } else {
         FaPush fa{R("qh"), kc, vc, gateBase, R("attn_o"),
                   c.heads, c.kvHeads, pos0, opt_.capacity, denseT, QW};
+        fa.kscale = ks;
+        fa.vscale = vs;
         gpu_.dispatch(pipe_["attn_fa_h"], fa, (denseT + 15u) / 16u, c.kvHeads);
       }
       gpu_.barrier();
@@ -2377,6 +2420,8 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
         QsaAttnPush sa{R("q") + uint64_t(t0) * c.heads * 256u * 4u, kc, vc, R("qsa_sel"),
                        R("attn_o") + uint64_t(t0) * c.heads * 256u * 2u, gateBase + uint64_t(t0) * QW * 4u,
                        c.heads, c.kvHeads, bPos0, opt_.capacity, 0u, QsaTopPools, QW};
+        sa.kscale = ks;
+        sa.vscale = vs;
         gpu_.dispatch(pipe_["q4_qsa_attn_pre_h"], sa, c.kvHeads, bt);
         gpu_.barrier();
         continue;
@@ -3182,14 +3227,17 @@ void Model::qwen4_mtp_kv(uint64_t embAddr, uint64_t hidAddr, uint32_t T, uint32_
   }
   gpu_.barrier();
 
-  const uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * 256 * 2;
+  const uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * kvElemBytes_;
   const uint64_t kc = kv_layer_addr(mtpKvLayer_, 2 * kvBytes), vc = kc + kvBytes;
+  const uint64_t ks = kv_scale_addr(mtpKvLayer_, false), vs = kv_scale_addr(mtpKvLayer_, true);
   const uint64_t rawK = qsaRawK_.address + uint64_t(mtpKvLayer_) * uint64_t(opt_.capacity) * 256u;
   const uint64_t pooledK = qsaPooledK_.address + uint64_t(mtpKvLayer_) * uint64_t(opt_.capacity / 4u) * 256u;
   const uint64_t rpBuf = mropeActive_ ? ropePosBuf_.address : 0ull;
   PrepPush pp{R("big"), addr("mtp.layers.0.attention.query_norm"), addr("mtp.layers.0.attention.key_norm"),
               R("q"), kc, vc, 0ull, c.heads, c.kvHeads, mtpPos0, opt_.capacity, c.rotaryDim, QW, c.eps, c.ropeTheta,
               rpBuf, 0, 0u};
+  pp.kscale = ks;
+  pp.vscale = vs;
   gpu_.dispatch(pipe_["attn_prep"], pp, c.heads + 2 * c.kvHeads, T);
   QsaPrepPush qp{R("iqk"), addr("mtp.layers.0.indexer.q_norm"), R("iqr"), rawK,
                  mtpPos0, c.rotaryDim, 640u, c.eps, c.ropeTheta, rpBuf, 0, 0u};

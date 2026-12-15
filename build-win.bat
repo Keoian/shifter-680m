@@ -30,11 +30,13 @@ for %%s in (vk checkpoint exl3_loader model prefill inkling cpu_experts qwen4 vi
     "%CLANGXX%" %FLAGS% -include compat/win/win_compat.h -c src/%%s.cpp -o build/%%s.o || exit /b 1
   )
 )
-"%CLANGXX%" -g %OBJS% build/win_compat.o -o build/engine.exe %VKLIB% || exit /b 1
-for %%b in (bench_attn bench_fa bench_gemm_vk bench_moe_vk bench_dispatch bench_experts bench_handoff bench_cpu_expert) do (
+rem ENGINE_OUT: another name for the executable (a running server keeps build\engine.exe locked)
+if "%ENGINE_OUT%"=="" set "ENGINE_OUT=build/engine.exe"
+"%CLANGXX%" -g %OBJS% build/win_compat.o -o %ENGINE_OUT% %VKLIB% || exit /b 1
+for %%b in (bench_attn bench_fa bench_gemm_vk bench_moe_vk bench_dispatch bench_experts bench_handoff bench_cpu_expert bench_kv8) do (
   if not exist build\%%b.exe (
     "%CLANGXX%" %FLAGS% -include compat/win/win_compat.h bench/%%b.cpp build/vk.o build/cpu_experts.o build/win_compat.o -o build/%%b.exe %VKLIB% || exit /b 1
   )
 )
 copy /y build\headers.now build\headers.last >nul
-echo built build\engine.exe
+echo built %ENGINE_OUT%

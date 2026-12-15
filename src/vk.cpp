@@ -1069,6 +1069,10 @@ Pipeline Gpu::pipeline(const std::filesystem::path &spv, uint32_t pushBytes,
     entries.push_back({31u, uint32_t(specData.size() * 4), 4});
     specData.push_back(1u);
   }
+  if (kv8_) { // constant 20: kv8.glsl's KV8
+    entries.push_back({20u, uint32_t(specData.size() * 4), 4});
+    specData.push_back(1u);
+  }
   if (skipIdleTiles_) { // constant 30: exl3_gemm_rdna2's SKIP_IDLE
     entries.push_back({30u, uint32_t(specData.size() * 4), 4});
     specData.push_back(1u);

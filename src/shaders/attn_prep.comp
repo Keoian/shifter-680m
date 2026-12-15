@@ -5,6 +5,8 @@
 // k/v are stored as FP16 into the cache at [kvHead][pos][256].
 // Input layout (projection rows): q [0,4096) k [4096,4608) gate [4608,8704) v [8704,9216).
 #include "common.glsl"
+#include "kv8.glsl"
+layout(constant_id = 20) const uint KV8 = 0; // 1: the cache in 8 bits (kv8.glsl)
 layout(local_size_x = 256) in;
 layout(push_constant, scalar) uniform P {
   uint64_t x, qnorm, knorm, q, kcache, vcache, qh;
@@ -13,9 +15,26 @@ layout(push_constant, scalar) uniform P {
   uint64_t ropePosBuf;
   int ropeOffset;
   uint ropeBufBase;
+  uint64_t kscale, vscale; // KV8: the scale arrays of this layer (all KV heads)
 } p;
 shared float red[8];
+shared float redMax[8];
 shared float vals[256];
+// KV8: one row of a KV head in 8 bits. The scale is the row's largest magnitude
+// over 127, taken from the half-float value the FP16 cache would have held.
+void store8(uint64_t cache, uint64_t scales, uint kvh, uint pos, uint d, float v) {
+  float hv = float(float16_t(v));
+  float mx = subgroupMax(abs(hv));
+  if (subgroupElect()) redMax[gl_SubgroupID] = mx;
+  barrier();
+  mx = 0.0;
+  for (uint i = 0; i < gl_NumSubgroups; ++i) mx = max(mx, redMax[i]);
+  float s = mx / 127.0;
+  int q = s > 0.0 ? clamp(int(round(hv / s)), -127, 127) : 0;
+  I8(cache + (uint64_t(kvh) * p.capacity + pos) * 256u).v[d] = int8_t(q);
+  if (d == 0u) KvScale(scales + (uint64_t(kvh) * p.capacity + pos) * 4u).v[0] = s;
+}
+
 void main() {
   uint h = gl_WorkGroupID.x, d = gl_LocalInvocationID.x, t = gl_WorkGroupID.y;
   uint pos = p.pos0 + t;
@@ -23,7 +42,9 @@ void main() {
   uint qOff = 0, kOff = p.nh * 256, vOff = kOff + p.nkv * 256 + p.nh * 256;
   if (h >= p.nh + p.nkv) {
     uint vh = h - p.nh - p.nkv;
-    F16(p.vcache + (uint64_t(vh) * p.capacity + pos) * 512).v[d] = float16_t(x.v[vOff + vh * 256 + d]);
+    float v = x.v[vOff + vh * 256 + d];
+    if (KV8 != 0u) store8(p.vcache, p.vscale, vh, pos, d, v);
+    else F16(p.vcache + (uint64_t(vh) * p.capacity + pos) * 512).v[d] = float16_t(v);
     return;
   }
   bool isQ = h < p.nh;
@@ -50,5 +71,6 @@ void main() {
     F32(p.q + uint64_t(t) * p.nh * 256 * 4).v[h * 256 + d] = a;
     if (p.qh != 0) F16(p.qh + (uint64_t(t) * p.nh * 256 + h * 256 + d) * 2).v[0] = float16_t(a);
   }
+  else if (KV8 != 0u) store8(p.kcache, p.kscale, h - p.nh, pos, d, a);
   else F16(p.kcache + (uint64_t(h - p.nh) * p.capacity + pos) * 512).v[d] = float16_t(a);
 }

@@ -10,6 +10,8 @@
 //   streams all 16-key blocks of V through KVw[sg] (zero WG barriers in V
 //   loop, zero online-softmax O rescaling).
 #include "common.glsl"
+#include "kv8.glsl"
+layout(constant_id = 20) const uint KV8 = 0; // 1: the cache in 8 bits (kv8.glsl)
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_shader_subgroup_vote : require
@@ -20,6 +22,7 @@ layout(constant_id = 0) const uint BT = 4;
 layout(push_constant, scalar) uniform P {
   uint64_t q, kcache, vcache, part;
   uint nh, nkv, pos0, capacity, chunks;
+  uint64_t kscale, vscale; // KV8: the scale arrays of this layer (all KV heads)
 } p;
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer F2 { vec2 v[]; };
 
@@ -69,8 +72,11 @@ void main() {
   }
   barrier(); // Barrier #1: Q is ready in QP.
 
-  V4 K = V4(p.kcache + uint64_t(kvh) * p.capacity * 512u);
-  V4 V = V4(p.vcache + uint64_t(kvh) * p.capacity * 512u);
+  const uint CELL = KV8 != 0u ? 256u : 512u;
+  uint64_t kB = p.kcache + uint64_t(kvh) * p.capacity * CELL, vB = p.vcache + uint64_t(kvh) * p.capacity * CELL;
+  uint64_t kSc = p.kscale + uint64_t(kvh) * p.capacity * 4u, vSc = p.vscale + uint64_t(kvh) * p.capacity * 4u;
+  V4 K = V4(kB);
+  V4 V = V4(vB);
 
   uint q_local = lane & 15u;
   uint halfId = lane >> 4;
@@ -91,8 +97,8 @@ void main() {
   if (waveActive) {
     uint r0 = min(kbBase + lr, maxRow);
     uint r1 = min(kbBase + 8u + lr, maxRow);
-    uvec4 nk0 = K.v[r0 * 32u + lc];
-    uvec4 nk1 = K.v[r1 * 32u + lc];
+    uvec4 nk0 = (KV8 != 0u ? kv8_8(kB, r0, lc, kv8_scale(kSc, r0)) : K.v[r0 * 32u + lc]);
+    uvec4 nk1 = (KV8 != 0u ? kv8_8(kB, r1, lc, kv8_scale(kSc, r1)) : K.v[r1 * 32u + lc]);
 
     [[unroll]] for (uint d = 0; d < 8u; ++d) {
       KVw[sg][lr * KS + lc] = nk0;
@@ -102,8 +108,8 @@ void main() {
 
       if (d + 1u < 8u) {
         uint nextOff = (d + 1u) * 4u + lc;
-        nk0 = K.v[r0 * 32u + nextOff];
-        nk1 = K.v[r1 * 32u + nextOff];
+        nk0 = (KV8 != 0u ? kv8_8(kB, r0, nextOff, kv8_scale(kSc, r0)) : K.v[r0 * 32u + nextOff]);
+        nk1 = (KV8 != 0u ? kv8_8(kB, r1, nextOff, kv8_scale(kSc, r1)) : K.v[r1 * 32u + nextOff]);
       }
 
       coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ak0, ak1;
@@ -187,8 +193,8 @@ void main() {
   }
 
   uint vCol = sg * 4u + lc;
-  uvec4 nv0 = V.v[min(chunkBase + lr, maxRow) * 32u + vCol];
-  uvec4 nv1 = V.v[min(chunkBase + 8u + lr, maxRow) * 32u + vCol];
+  uvec4 nv0 = (KV8 != 0u ? kv8_8(vB, min(chunkBase + lr, maxRow), vCol, kv8_scale(vSc, min(chunkBase + lr, maxRow))) : V.v[min(chunkBase + lr, maxRow) * 32u + vCol]);
+  uvec4 nv1 = (KV8 != 0u ? kv8_8(vB, min(chunkBase + 8u + lr, maxRow), vCol, kv8_scale(vSc, min(chunkBase + 8u + lr, maxRow))) : V.v[min(chunkBase + 8u + lr, maxRow) * 32u + vCol]);
 
   for (uint kb = 0; kb < nkb; ++kb) {
     KVw[sg][lr * KS + lc] = nv0;
@@ -198,8 +204,8 @@ void main() {
 
     if (kb + 1u < nkb) {
       uint nb = chunkBase + (kb + 1u) * 16u;
-      nv0 = V.v[min(nb + lr, maxRow) * 32u + vCol];
-      nv1 = V.v[min(nb + 8u + lr, maxRow) * 32u + vCol];
+      nv0 = (KV8 != 0u ? kv8_8(vB, min(nb + lr, maxRow), vCol, kv8_scale(vSc, min(nb + lr, maxRow))) : V.v[min(nb + lr, maxRow) * 32u + vCol]);
+      nv1 = (KV8 != 0u ? kv8_8(vB, min(nb + 8u + lr, maxRow), vCol, kv8_scale(vSc, min(nb + 8u + lr, maxRow))) : V.v[min(nb + 8u + lr, maxRow) * 32u + vCol]);
     }
 
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> av0, av1;

@@ -35,7 +35,7 @@ static std::vector<uint32_t> parse_ids(const std::string &s) {
 }
 
 int main(int argc, char **argv) try {
-  bool checkDecode = false, checkMtp = false, checkVerify = false;
+  bool checkDecode = false, checkMtp = false, checkVerify = false, checkSnapshot = false;
   std::string model, spv, logitsFile, hiddenFile, traceFile, probeW, probeIn, probeOut;
   uint32_t probeE = 0;
   bool serve = false, prefillMode = false;
@@ -94,6 +94,7 @@ int main(int argc, char **argv) try {
     else if (a == "--mtp-vocab") { o.mtpVocab = uint32_t(std::stoul(next())); o.mtpVocabSet = true; }
     else if (a == "--check-mtp") { checkMtp = true; o.mtp = true; }
     else if (a == "--check-verify") { checkVerify = true; o.mtp = true; }
+    else if (a == "--check-snapshot") checkSnapshot = true;
     else throw std::runtime_error("unknown argument " + a);
   }
   if (!layersIn.empty()) {
@@ -442,6 +443,30 @@ int main(int argc, char **argv) try {
         std::fprintf(stderr, "   %-14s %8.3f ms (full %8.3f ms)\n", k.c_str(), v / ngen, fullAcc[k] / ngen);
     }
     return 0;
+  }
+  if (checkSnapshot) {
+    // Does a snapshot bring the cache back? The prompt but its last token, a
+    // snapshot and a step; then a different prompt over the same positions; then
+    // the snapshot again and the same step. Same path both times: the same bits.
+    if (ids.size() < 64)
+      throw std::runtime_error("check-snapshot needs at least 64 ids");
+    std::vector<uint32_t> head(ids.begin(), ids.end() - 1), other(head.rbegin(), head.rend());
+    m.prefill(head);
+    m.snapshot(0, true);
+    std::vector<float> a = m.step(ids.back());
+    m.reset();
+    m.prefill(other);
+    if (!m.restore(0))
+      throw std::runtime_error("check-snapshot: restore failed");
+    std::vector<float> b = m.step(ids.back());
+    size_t differ = 0;
+    double worst = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+      differ += a[i] != b[i];
+      worst = std::max(worst, double(std::fabs(a[i] - b[i])));
+    }
+    std::printf("check-snapshot: %zu of %zu logits differ after the restore (largest difference %.3g)\n", differ, a.size(), worst);
+    return differ ? 1 : 0;
   }
   if (checkVerify) {
     // Check verify_forward(T=2..maxV) + state rollback against sequential step().

@@ -16,6 +16,8 @@
 // - Shared LDS: KV[64 * 33] H8 (33,792 B, 0-way conflict for 128-bit K/V loads & stores)
 //   + Ps[16][2][64] f16vec4 (16,384 B, 0-way conflict write / broadcast read) = 50,176 B (49.0 KiB).
 #include "common.glsl"
+#include "kv8.glsl"
+layout(constant_id = 20) const uint KV8 = 0; // 1: the cache in 8 bits (kv8.glsl)
 #extension GL_KHR_shader_subgroup_vote : require
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 512) in;
@@ -29,6 +31,7 @@ layout(push_constant, scalar) uniform P {
   uint nh, nkv, pos0, capacity, T, gateStride;
   uint64_t part;
   uint kbPer, pad_;
+  uint64_t kscale, vscale; // KV8: the scale arrays of this layer (all KV heads)
 } p;
 
 struct H8 { f16vec4 a, b; };
@@ -39,6 +42,10 @@ layout(buffer_reference, std430, buffer_reference_align = 16) buffer F16V8 { H8 
 const uint RS8 = 33u;
 shared H8 KV[64u * RS8];          // 33,792 B
 shared f16vec4 Ps[16u][2u][64u];  // 16,384 B -> 50,176 B total (49.0 KiB)
+
+H8 h8_of(uvec4 w) {
+  return H8(f16vec4(unpackFloat2x16(w.x), unpackFloat2x16(w.y)), f16vec4(unpackFloat2x16(w.z), unpackFloat2x16(w.w)));
+}
 
 float dot8(H8 q, H8 k, float acc) {
   acc = fma(float(q.a.x), float(k.a.x), fma(float(q.a.y), float(k.a.y), acc));
@@ -79,8 +86,11 @@ void main() {
 
   uint qStride8 = p.nh * 32u;
   F16V8 Q8 = F16V8(p.qh + (uint64_t(tok0) * p.nh + hSafe) * 512u);
-  F16V8 K8 = F16V8(p.kcache + uint64_t(kvh) * p.capacity * 512u);
-  F16V8 V8 = F16V8(p.vcache + uint64_t(kvh) * p.capacity * 512u);
+  const uint CELL = KV8 != 0u ? 256u : 512u;
+  uint64_t kB = p.kcache + uint64_t(kvh) * p.capacity * CELL, vB = p.vcache + uint64_t(kvh) * p.capacity * CELL;
+  uint64_t kSc = p.kscale + uint64_t(kvh) * p.capacity * 4u, vSc = p.vscale + uint64_t(kvh) * p.capacity * 4u;
+  F16V8 K8 = F16V8(kB);
+  F16V8 V8 = F16V8(vB);
 
   uint qOff0 = min(waveQHalf * 8u + qg * 4u + 0u, rows - 1u) * qStride8;
   uint qOff1 = min(waveQHalf * 8u + qg * 4u + 1u, rows - 1u) * qStride8;
@@ -99,10 +109,10 @@ void main() {
   H8 nk0, nk1, nk2, nk3;
   if (kbStart < nkb) {
     uint kBase0 = kbStart * 64u;
-    nk0 = K8.v[min(kBase0 +  0u + sg, maxRow) * 32u + lane];
-    nk1 = K8.v[min(kBase0 + 16u + sg, maxRow) * 32u + lane];
-    nk2 = K8.v[min(kBase0 + 32u + sg, maxRow) * 32u + lane];
-    nk3 = K8.v[min(kBase0 + 48u + sg, maxRow) * 32u + lane];
+    nk0 = (KV8 != 0u ? h8_of(kv8_8(kB, min(kBase0 +  0u + sg, maxRow), lane, kv8_scale(kSc, min(kBase0 +  0u + sg, maxRow)))) : K8.v[min(kBase0 +  0u + sg, maxRow) * 32u + lane]);
+    nk1 = (KV8 != 0u ? h8_of(kv8_8(kB, min(kBase0 + 16u + sg, maxRow), lane, kv8_scale(kSc, min(kBase0 + 16u + sg, maxRow)))) : K8.v[min(kBase0 + 16u + sg, maxRow) * 32u + lane]);
+    nk2 = (KV8 != 0u ? h8_of(kv8_8(kB, min(kBase0 + 32u + sg, maxRow), lane, kv8_scale(kSc, min(kBase0 + 32u + sg, maxRow)))) : K8.v[min(kBase0 + 32u + sg, maxRow) * 32u + lane]);
+    nk3 = (KV8 != 0u ? h8_of(kv8_8(kB, min(kBase0 + 48u + sg, maxRow), lane, kv8_scale(kSc, min(kBase0 + 48u + sg, maxRow)))) : K8.v[min(kBase0 + 48u + sg, maxRow) * 32u + lane]);
   }
 
   for (uint kb = kbStart; kb < nkb; ++kb) {
@@ -134,10 +144,10 @@ void main() {
     }
 
     // Prefetch V block into registers while softmax runs (q/rk registers now dead).
-    H8 vr0 = V8.v[min(kbBase +  0u + sg, maxRow) * 32u + lane];
-    H8 vr1 = V8.v[min(kbBase + 16u + sg, maxRow) * 32u + lane];
-    H8 vr2 = V8.v[min(kbBase + 32u + sg, maxRow) * 32u + lane];
-    H8 vr3 = V8.v[min(kbBase + 48u + sg, maxRow) * 32u + lane];
+    H8 vr0 = (KV8 != 0u ? h8_of(kv8_8(vB, min(kbBase +  0u + sg, maxRow), lane, kv8_scale(vSc, min(kbBase +  0u + sg, maxRow)))) : V8.v[min(kbBase +  0u + sg, maxRow) * 32u + lane]);
+    H8 vr1 = (KV8 != 0u ? h8_of(kv8_8(vB, min(kbBase + 16u + sg, maxRow), lane, kv8_scale(vSc, min(kbBase + 16u + sg, maxRow)))) : V8.v[min(kbBase + 16u + sg, maxRow) * 32u + lane]);
+    H8 vr2 = (KV8 != 0u ? h8_of(kv8_8(vB, min(kbBase + 32u + sg, maxRow), lane, kv8_scale(vSc, min(kbBase + 32u + sg, maxRow)))) : V8.v[min(kbBase + 32u + sg, maxRow) * 32u + lane]);
+    H8 vr3 = (KV8 != 0u ? h8_of(kv8_8(vB, min(kbBase + 48u + sg, maxRow), lane, kv8_scale(vSc, min(kbBase + 48u + sg, maxRow)))) : V8.v[min(kbBase + 48u + sg, maxRow) * 32u + lane]);
 
     // 2. Online log2-domain softmax (16-lane half-wave reductions).
     // Manually unrolled per query row (QI = 0..3) with inline wave-uniform O
@@ -233,10 +243,10 @@ void main() {
 
     // Branchless next-K prefetch overlapped with PV FMAs (kills prior nk live range).
     uint nkbBase = min(kb + 1u, nkb - 1u) * 64u;
-    nk0 = K8.v[min(nkbBase +  0u + sg, maxRow) * 32u + lane];
-    nk1 = K8.v[min(nkbBase + 16u + sg, maxRow) * 32u + lane];
-    nk2 = K8.v[min(nkbBase + 32u + sg, maxRow) * 32u + lane];
-    nk3 = K8.v[min(nkbBase + 48u + sg, maxRow) * 32u + lane];
+    nk0 = (KV8 != 0u ? h8_of(kv8_8(kB, min(nkbBase +  0u + sg, maxRow), lane, kv8_scale(kSc, min(nkbBase +  0u + sg, maxRow)))) : K8.v[min(nkbBase +  0u + sg, maxRow) * 32u + lane]);
+    nk1 = (KV8 != 0u ? h8_of(kv8_8(kB, min(nkbBase + 16u + sg, maxRow), lane, kv8_scale(kSc, min(nkbBase + 16u + sg, maxRow)))) : K8.v[min(nkbBase + 16u + sg, maxRow) * 32u + lane]);
+    nk2 = (KV8 != 0u ? h8_of(kv8_8(kB, min(nkbBase + 32u + sg, maxRow), lane, kv8_scale(kSc, min(nkbBase + 32u + sg, maxRow)))) : K8.v[min(nkbBase + 32u + sg, maxRow) * 32u + lane]);
+    nk3 = (KV8 != 0u ? h8_of(kv8_8(kB, min(nkbBase + 48u + sg, maxRow), lane, kv8_scale(kSc, min(nkbBase + 48u + sg, maxRow)))) : K8.v[min(nkbBase + 48u + sg, maxRow) * 32u + lane]);
 
     // 3. PV: 4 queries x 16 dims per lane over BN = 64 keys (64 FMAs / key).
     [[dont_unroll]] for (uint k = 0u; k < 64u; ++k) {

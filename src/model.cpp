@@ -20,8 +20,8 @@ struct NormPush { uint64_t x, w, y, gate; uint32_t n, offset; float eps; };
 struct Bf16Push { uint64_t w, x, y; uint32_t K, rows; };
 struct ConvPush { uint64_t x, w, ring, y; uint32_t C, qkHeads, dk; float eps; };
 struct RecPush { uint64_t qkv, ab, alog, dtb, state, out, normW, gate; uint32_t qkHeads, vHeads; float eps; };
-struct PrepPush { uint64_t x, qnorm, knorm, q, kcache, vcache, qh; uint32_t nh, nkv, pos0, capacity, rot, xStride; float eps, theta; uint64_t ropePosBuf = 0; int32_t ropeOffset = 0; uint32_t ropeBufBase = 0; };
-struct AttnPush { uint64_t q, kcache, vcache, part; uint32_t nh, nkv, n, capacity, chunks; };
+struct PrepPush { uint64_t x, qnorm, knorm, q, kcache, vcache, qh; uint32_t nh, nkv, pos0, capacity, rot, xStride; float eps, theta; uint64_t ropePosBuf = 0; int32_t ropeOffset = 0; uint32_t ropeBufBase = 0; uint64_t kscale = 0, vscale = 0; };
+struct AttnPush { uint64_t q, kcache, vcache, part; uint32_t nh, nkv, n, capacity, chunks; uint64_t kscale = 0, vscale = 0; };
 struct MergePush { uint64_t part, gate, out; uint32_t chunks, n0, gateStride, nh, chunkSize; };
 struct TopkPush { uint64_t logits, sel, wts; uint32_t E, K; };
 struct SwigluPush { uint64_t gu, act; uint32_t F; };
@@ -139,9 +139,10 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
   pipe_["gdn_conv_b_h"] = mk("gdn_conv_b", sizeof(ConvBPush), {1u, 1u});
   if (hasCoop) {
     pipe_["gdn_rec_b"] = mk("gdn_rec_b", sizeof(RecBPush), {1u, 1u, 1u});
-    pipe_["attn_fa"] = mk("attn_fa", 80, {0u, 0u});
-    pipe_["attn_fa_h"] = mk("attn_fa", 80, {1u, 0u});
-    pipe_["attn_fa_s"] = mk("attn_fa", 80, {1u, 1u});
+    // 96: prefill.cpp's FaPush, with the 8-bit cache's scale addresses at the end
+    pipe_["attn_fa"] = mk("attn_fa", 96, {0u, 0u});
+    pipe_["attn_fa_h"] = mk("attn_fa", 96, {1u, 0u});
+    pipe_["attn_fa_s"] = mk("attn_fa", 96, {1u, 1u});
   }
   pipe_["attn_fa_merge_h"] = mk("attn_fa_merge", 40, {1u});
   if (hasCoop)
@@ -271,6 +272,7 @@ Model::~Model() {
     gpu_.free(sn.dsparkKv);
     gpu_.free(sn.qsaRawK);
     gpu_.free(sn.qsaPooledK);
+    gpu_.free(sn.kvScale);
   }
   for (auto &b : arenas_)
     gpu_.free(b);
@@ -1085,6 +1087,11 @@ void Model::snapshot(uint32_t slot, bool saveKv) {
         gpu_.free(sn.qsaPooledK);
         sn.qsaPooledK = gpu_.alloc(pNeed, "snapshot qsa pooled");
       }
+      const uint64_t sNeed = kv8_ ? uint64_t(qsaLayers_) * 2 * ck_.config().kvHeads * pos_ * 4 : 0;
+      if (sNeed && sn.kvScale.size < sNeed) {
+        gpu_.free(sn.kvScale);
+        sn.kvScale = gpu_.alloc(sNeed, "snapshot kv scales");
+      }
     }
   }
   const uint32_t H = ck_.config().hidden;
@@ -1108,6 +1115,9 @@ void Model::snapshot(uint32_t slot, bool saveKv) {
         if (poolBytes > 0)
           gpu_.copy(qsaPooledK_, uint64_t(l) * poolStride, sn.qsaPooledK, uint64_t(l) * poolBytes, poolBytes);
       }
+      if (kv8_) // the 8-bit cache's scales: a row of `capacity` floats a (layer, K/V, KV head)
+        for (uint32_t r = 0; r < qsaLayers_ * 2 * ck_.config().kvHeads; ++r)
+          gpu_.copy(kvScale_, uint64_t(r) * opt_.capacity * 4, sn.kvScale, uint64_t(r) * pos_ * 4, uint64_t(pos_) * 4);
     }
   }
   if (mtpEnabled_ && !isInkling_ && pos_ > 0) {
@@ -1166,6 +1176,9 @@ bool Model::restore(uint32_t slot) {
         if (poolBytes > 0)
           gpu_.copy(sn.qsaPooledK, uint64_t(l) * poolBytes, qsaPooledK_, uint64_t(l) * poolStride, poolBytes);
       }
+      if (kv8_ && sn.kvScale.buffer)
+        for (uint32_t r = 0; r < qsaLayers_ * 2 * ck_.config().kvHeads; ++r)
+          gpu_.copy(sn.kvScale, uint64_t(r) * sn.pos * 4, kvScale_, uint64_t(r) * opt_.capacity * 4, uint64_t(sn.pos) * 4);
     }
   }
   if (!dspark_ && mtpEnabled_ && !isInkling_ && sn.lastHidden.size() == hidElems)
@@ -1199,6 +1212,7 @@ void Model::free_snapshot(uint32_t slot) {
   gpu_.free(sn.dsparkKv);
   gpu_.free(sn.qsaRawK);
   gpu_.free(sn.qsaPooledK);
+  gpu_.free(sn.kvScale);
   sn.logits.clear();
   sn.logits.shrink_to_fit();
   sn.lastHidden.clear();
@@ -1229,6 +1243,8 @@ constexpr char kKvSnapMagic[8] = {'S', 'H', 'F', 'T', 'K', 'V', '0', '1'};
 } // namespace
 
 bool Model::save_snapshot(uint32_t slot, const std::filesystem::path &path) {
+  if (kv8_) // the file format has no place for the 8-bit cache's scales yet: recomputed instead
+    return false;
   if (slot >= snapshots_.size() || !snapshots_[slot].valid || !snapshots_[slot].hasKv ||
       snapshots_[slot].pos == 0 || snapshots_[slot].mropeActive)
     return false;
@@ -1324,6 +1340,8 @@ bool Model::save_snapshot(uint32_t slot, const std::filesystem::path &path) {
 }
 
 bool Model::load_snapshot(uint32_t slot, const std::filesystem::path &path) {
+  if (kv8_) // see save_snapshot
+    return false;
   std::ifstream in(path, std::ios::binary);
   if (!in)
     return false;
@@ -1375,6 +1393,7 @@ bool Model::load_snapshot(uint32_t slot, const std::filesystem::path &path) {
   }
   if (qsaPoolBytes > 0 && sn.qsaPooledK.size < qsaPoolBytes) {
     gpu_.free(sn.qsaPooledK);
+    gpu_.free(sn.kvScale);
     sn.qsaPooledK = gpu_.alloc(qsaPoolBytes, "snapshot qsa pooled");
   }
 

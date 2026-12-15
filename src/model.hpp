@@ -444,6 +444,10 @@ private:
   std::vector<std::array<uint32_t, 4>> ropeCoords_;
   uint32_t qsaCommitted_ = 0;
   uint32_t kvElemBytes_ = 512;
+  // ENGINE_KV8=1 (Qwen4): the attention cache in 8 bits, a float scale a row in kvScale_ (kv8.glsl)
+  bool kv8_ = false;
+  vk::Buffer kvScale_;
+  uint64_t kv_scale_addr(uint32_t layer, bool v) const;
   bool mtpEnabled_ = false;
   uint32_t mtpKvLayer_ = 0;
   uint32_t gdnLayers_ = 0;
@@ -485,6 +489,7 @@ private:
     vk::Buffer dsparkKv;
     vk::Buffer qsaRawK;
     vk::Buffer qsaPooledK;
+    vk::Buffer kvScale;   // the 8-bit cache's scales of [0, pos)
     uint32_t pos = 0;
     bool hasKv = false;
     int32_t pleTokenRing[2] = {-1, -1};
