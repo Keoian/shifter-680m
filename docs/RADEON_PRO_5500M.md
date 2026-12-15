@@ -507,6 +507,13 @@ Measured, and not worth the change:
   and a pair of pools requested a stage ahead. `bench_qsa`, 512 tokens at 27K: 8-bit cache 17.2
   -> 16.3 ms, 16-bit 16.5 -> 16.2. Engine, alternating, same text: attention 9.10 -> 8.53 s on a
   27K read (629/657 -> 666 tok/s), a writing round's attention 3.30 -> 3.18 ms.
+- **Prefill HC up-mix: the outliers staged in LDS** (`SPARSE_LDS`, `ENGINE_HC_SPARSE_LDS=0` off): each
+  token's first 8 outliers (union rank, value) are copied to LDS once a workgroup (4 KB, still
+  two workgroups a CU), so an outlier costs a broadcast LDS read and two byte loads at 32-bit
+  offsets instead of two cross-lane shuffles of lists loaded 16 at a time. Same bits.
+  `bench_hcgemm`: 2,048 tokens with 2 outliers each 2.03 -> 1.84 ms (3: 2.22 -> 1.99, 8: 3.05 ->
+  2.75; 32, through the old path past 8, slower). Engine, alternating, same texts: the HC mixes
+  of a 27K read 4.33 -> 4.14 s (672 -> 675 tok/s).
 - **The delta-net recurrence over two workgroups a head** (`gdn_rec_s_pf` JSPLIT, `gdn_norm_gate`;
   `ENGINE_GDN_SPLIT=1` keeps one): each of a head's 128 columns has its own recurrence, only the
   output norm needs all of them, so the columns go to 2 groups (64 instead of 32 on the card)

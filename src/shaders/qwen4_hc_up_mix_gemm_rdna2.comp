@@ -20,6 +20,12 @@ layout(constant_id = 0) const uint XN_FP16 = 1;
 layout(constant_id = 1) const uint A8_REC_STRIDE = 768; // 512 header + 256 codes
 layout(constant_id = 2) const uint SW = 4;
 layout(constant_id = 3) const uint OUT_FP16 = 0;
+// 1: each token's first 8 outliers (union rank, value) staged in LDS once a
+// workgroup; the epilogue reads them with one broadcast LDS read each instead of
+// two cross-lane shuffles of lists loaded per 16, and loads the weight bytes at
+// 32-bit offsets. Outliers past 8 as before. Same sums in the same order.
+layout(constant_id = 4) const uint SPARSE_LDS = 0;
+const uint SL_N = 8u;
 
 layout(push_constant, scalar) uniform P {
   uint64_t w, a8, scaleOut, wu, xn, out_;
@@ -34,6 +40,7 @@ shared uint sMix[2][4][16][16];    // 8,192 B (packHalf2x16(mA, mB))
 shared float tokScale[TM];         //   256 B
 shared uint tokRec[TM];            //   256 B
 shared uint tokNo[TM];             //   256 B -> 26,368 B total (2 WGs/CU)
+shared uvec2 sOut[SPARSE_LDS != 0u ? TM : 1u][SL_N]; // SPARSE_LDS: (rank, value bits), 4 KB
 
 void main() {
   uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
@@ -62,6 +69,16 @@ void main() {
     tokNo[tid] = U32(a8).v[1];
   }
   barrier();
+  if (SPARSE_LDS != 0u) {
+    for (uint e = tid; e < TM * SL_N; e += 256u) {
+      uint t = e / SL_N, q = e % SL_N;
+      if (q < tokNo[t]) {
+        uint64_t a8 = p.a8 + uint64_t(tokRec[t]) * A8_REC_STRIDE;
+        sOut[t][q] = uvec2(U32(a8 + (66u + q) * 4u).v[0], U32(a8 + (34u + q) * 4u).v[0]);
+      }
+    }
+    // made visible by the K loop's barriers before the epilogue reads it
+  }
 
   uint sgN = sg & 3u, sgM = sg >> 2;
   uint cLoc = (lane & 7u) * 2u;
@@ -174,7 +191,32 @@ void main() {
         uint no = tOk ? tokNo[t] : 0u;
         uint maxNo = subgroupMax(no);
         float spA = 0.0, spB = 0.0;
-        if (maxNo != 0u) {
+        if (SPARSE_LDS != 0u && maxNo != 0u) {
+          // the old loop's steps: q < maxNo for every lane, terms only where q < no
+          uint qL = min(maxNo, SL_N);
+          for (uint q = 0u; q < qL; ++q) {
+            uvec2 ov = sOut[tOk ? t : 0u][q];
+            bool qIn = tOk && q < no;
+            uint ui = qIn ? ov.x : 0u;
+            float vl = qIn ? uintBitsToFloat(ov.y) : 0.0;
+            if (tOk) {
+              spA = fma(float(I8(p.wu).v[ui * N + wrA]), vl, spA);
+              spB = fma(float(I8(p.wu).v[ui * N + wrB]), vl, spB);
+            }
+          }
+          if (maxNo > SL_N) {
+            uint64_t a8 = p.a8 + uint64_t(tOk ? tokRec[t] : 0u) * A8_REC_STRIDE;
+            for (uint q = SL_N; q < maxNo; ++q) {
+              bool qIn = tOk && q < no;
+              uint ui = qIn ? U32(a8 + (66u + q) * 4u).v[0] : 0u;
+              float vl = qIn ? F32(a8 + (34u + q) * 4u).v[0] : 0.0;
+              if (tOk) {
+                spA = fma(float(I8(p.wu).v[ui * N + wrA]), vl, spA);
+                spB = fma(float(I8(p.wu).v[ui * N + wrB]), vl, spB);
+              }
+            }
+          }
+        } else if (maxNo != 0u) {
           uint64_t a8 = p.a8 + uint64_t(tOk ? tokRec[t] : 0u) * A8_REC_STRIDE;
           for (uint q0 = 0u; q0 < maxNo; q0 += 16u) {
             bool qIn = tOk && (q0 + col < no);

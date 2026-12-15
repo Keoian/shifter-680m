@@ -442,8 +442,12 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
     pipe_["q4_hc_up_mix_gemm"] = mk("qwen4_hc_up_mix_gemm", sizeof(HcUpMixGemmPush), {1u, Rec256, 16u, 0u});
     pipe_["q4_hc_up_mix_gemm_h"] = mk("qwen4_hc_up_mix_gemm", sizeof(HcUpMixGemmPush), {1u, Rec256, 16u, 1u});
   } else {
-    pipe_["q4_hc_up_mix_gemm"] = mk("qwen4_hc_up_mix_gemm_rdna2", sizeof(HcUpMixGemmPush), {1u, Rec256, 16u, 0u});
-    pipe_["q4_hc_up_mix_gemm_h"] = mk("qwen4_hc_up_mix_gemm_rdna2", sizeof(HcUpMixGemmPush), {1u, Rec256, 16u, 1u});
+    // The outliers staged in LDS (SPARSE_LDS; same bits; 2 outliers a token 2.03 -> 1.84 ms a
+    // 2,048-token chunk in bench_hcgemm). AMD's driver; ENGINE_HC_SPARSE_LDS=0 off.
+    const char *hsl = std::getenv("ENGINE_HC_SPARSE_LDS");
+    const uint32_t hcSl = (gpu_.info().amdProprietary && !(hsl && hsl[0] == '0')) ? 1u : 0u;
+    pipe_["q4_hc_up_mix_gemm"] = mk("qwen4_hc_up_mix_gemm_rdna2", sizeof(HcUpMixGemmPush), {1u, Rec256, 16u, 0u, hcSl});
+    pipe_["q4_hc_up_mix_gemm_h"] = mk("qwen4_hc_up_mix_gemm_rdna2", sizeof(HcUpMixGemmPush), {1u, Rec256, 16u, 1u, hcSl});
   }
   pipe_["q4_hc_mix"] = mk("qwen4_hc_mix", sizeof(HcMixPush), {0u, 0u});
   pipe_["q4_hc_mix_h"] = mk("qwen4_hc_mix", sizeof(HcMixPush), {1u, 0u});
