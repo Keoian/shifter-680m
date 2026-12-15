@@ -263,6 +263,14 @@ Measured not to pay:
   the kernel is bound by arithmetic and its barrier a pool, not by memory.
 - **Two rows a subgroup for 8-bit projections**: 30-60% slower at every shape (it pays for
   6-bit ones, where unpacking dominates and the codes are 5x the weights).
+- **The delta-net state through LDS in coalesced pieces** (verify recurrence): its thread
+  layout reads a column of 32 rows as 32 loads 512 bytes apart, and the state's 2 MB in and out
+  take 53 us that way against 27.5 coalesced (`bench_gdn`, `build/gdnx`). Staged a quarter at
+  a time the kernel went 52.8 -> 44.1 us for one token and 71.1 -> 62.9 for five, the same
+  bits, but in the engine the round's delta-net core moved 2.445 -> 2.421 ms only. All four
+  quarters at once (48.6 us) and 8 rows of each quarter a pass (71.2 at five tokens) were
+  worse. A state layout in thread order would make the loads coalesced outright, but the
+  decode kernel and the snapshot files share the layout.
 - **The draft step's submission**: the 0.8 ms booked as "the rest" of a draft was its attention
   (timed under the attention code's own stamps); the round trip is 0.16 ms (`bench_submit`: 121
   us spinning for an empty one), so chaining drafts in one submission would gain under 0.5 ms a
