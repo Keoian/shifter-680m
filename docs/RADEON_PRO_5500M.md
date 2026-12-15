@@ -263,6 +263,11 @@ Measured not to pay:
   the kernel is bound by arithmetic and its barrier a pool, not by memory.
 - **Two rows a subgroup for 8-bit projections**: 30-60% slower at every shape (it pays for
   6-bit ones, where unpacking dominates and the codes are 5x the weights).
+- **The prefill expert GEMM with 128-token tiles** (16 waves sharing one decoded weight tile,
+  so an expert's weights are decoded once for every 128 of its tokens instead of 64;
+  `build/tried/exl3_gemm_rdna2_t2.comp`, `bench_moegemm.cpp`): the same bits but slower at every
+  size (about 256 tokens an expert: gate/up 4.61 -> 5.34 ms, down 5.00 -> 6.07). The 64-token
+  kernel reaches 7-7.6 TOPS alone, so repeated decoding is not what holds it back.
 - **The delta-net state through LDS in coalesced pieces** (verify recurrence): its thread
   layout reads a column of 32 rows as 32 loads 512 bytes apart, and the state's 2 MB in and out
   take 53 us that way against 27.5 coalesced (`bench_gdn`, `build/gdnx`). Staged a quarter at
@@ -461,6 +466,10 @@ Measured, and not worth the change:
   60.5 ms, the expert cache still cold).
 - **Coding test on the live server after all of the above** (2026-12-15, capacity 262,144, 8-bit
   cache, mode 2, HC a row a lane): 86 of 96 sampled (84 before), 22 of 24 greedy (22).
+- **The final build at the extremes** (2026-12-15 morning): `--check-snapshot` with the 8-bit
+  cache 0 of 248,320 logits differ at 1K and 6K; a 245,760-token prompt reads at 501.9 tok/s
+  (485.7 before the night's changes) and writes at 23.3 tok/s, 135 ms a round against 143
+  (3.15 tokens a round this time against 3.52); RAM free at least 13.4 GB.
 - **262,144 positions** (the start script's capacity now; the 8-bit cache makes it fit): a
   262,144-token text (27 distinct PolyStrata source files) scored with its whole context against
   its second half alone, 16K blocks from 131K to 262K: -0.182, -0.078, -0.039, -0.042, -0.021,
