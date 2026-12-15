@@ -275,7 +275,13 @@ Measured not to pay:
   buffer (over the 2 GiB limit); 3,072 reads 3.3% faster (6K 715 -> 739 tok/s, 27K 672 -> 694;
   the experts 11.5 -> 10.6 s at 27K) but writes 12% slower at 6K (72.4 -> 63.6) and 3% at 27K:
   the larger scratch takes the VRAM that holds experts while writing. The texts change with the
-  chunk boundaries too. 2,048 stays.
+  chunk boundaries too. 2,048 stays. Smaller: 1,024 leaves 2,373 experts in VRAM instead of 1,808 and writes 2-3%
+  faster (6K 72.3 -> 74.2, 27K 60.9 -> 62.1, same texts) but reads 8% slower (715 -> 655, 672 ->
+  620): for agent turns, which read far more than they write, 2,048 stays. Over 1,200 tokens
+  2,048 is the faster writer too (84.9 against 83.1 tok/s), once guests fill its scratch: the
+  hit rate is 93-94% from the second 64 steps. The first window's 64.4% counts the prefill's
+  own reads (staged, not served by the cache), and guest copies of 64, 128 or 256 experts a
+  round did not change it.
 - **The prefill expert GEMM with 128-token tiles** (16 waves sharing one decoded weight tile,
   so an expert's weights are decoded once for every 128 of its tokens instead of 64;
   `build/tried/exl3_gemm_rdna2_t2.comp`, `bench_moegemm.cpp`): the same bits but slower at every
