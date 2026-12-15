@@ -583,7 +583,22 @@ void Checkpoint::load_exl3_dir(const std::filesystem::path &dir) {
     // each row, codes that are multiples of 4, packed 16 to 12 bytes
     // (src/shaders/i6.glsl). A quarter less to read in every step.
     static const bool dense6 = [] { const char *e = std::getenv("ENGINE_DENSE6"); return e && e[0] == '1'; }();
-    if (dense6 && name.find("gdn.") != std::string::npos && K % 512 == 0) {
+    // ENGINE_DENSE6_NAMES: which (comma-separated parts of names), default the delta net
+    static const std::vector<std::string> d6names = [] {
+      std::vector<std::string> v;
+      const char *e = std::getenv("ENGINE_DENSE6_NAMES");
+      std::string str = e && e[0] ? e : "gdn.";
+      for (size_t i = 0; i <= str.size();) {
+        size_t j = str.find(',', i);
+        if (j == std::string::npos) j = str.size();
+        if (j > i) v.push_back(str.substr(i, j - i));
+        i = j + 1;
+      }
+      return v;
+    }();
+    bool d6match = false;
+    for (const auto &part : d6names) d6match |= name.find(part) != std::string::npos;
+    if (dense6 && d6match && name.rfind("text.layers.", 0) == 0 && K % 512 == 0) {
       std::vector<uint16_t> sg(K);
       uint32_t hsh = 2166136261u;
       for (char ch : name) hsh = (hsh ^ uint8_t(ch)) * 16777619u;
