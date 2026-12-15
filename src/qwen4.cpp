@@ -4468,6 +4468,8 @@ void Model::qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<Im
 
 // ---- Experts on the CPU (cpu_experts.hpp) ----
 
+static double cpu_speed_probe_us();
+
 void Model::qwen4_cpu_setup() {
   const char *e = std::getenv("ENGINE_CPU_EXPERTS");
   const auto &c = ck_.config();
@@ -4502,6 +4504,12 @@ void Model::qwen4_cpu_setup() {
         const ExpertUnit &u = expertUnit_[size_t(l) * X + x];
         return reinterpret_cast<const uint32_t *>(static_cast<const uint8_t *>(expertHost_[u.arena].map) + u.off[part]);
       });
+  // ENGINE_CPU_ADAPT=0: always cpuMaxExperts_ (see qwen4_cpu_adapt).
+  if (const char *a = std::getenv("ENGINE_CPU_ADAPT"); gpu_.info().amdProprietary && !(a && a[0] == '0') && cpuMaxExperts_ > 0) {
+    cpuAdapt_.on = true;
+    cpuAdapt_.max = cpuAdapt_.cur = cpuMaxExperts_;
+    cpuAdapt_.best = cpu_speed_probe_us(); // while loading: the CPU at its own clock
+  }
   if (const char *m = std::getenv("ENGINE_CPU_MAIN"); !(m && m[0] == '0')) // the thread that polls the fence helps
     gpu_.set_spin_work([this] { return cpuPool_ && cpuSeq_ != 0 && cpuPool_->help(); });
   if (opt_.verbose)
@@ -4513,6 +4521,10 @@ void Model::qwen4_cpu_setup() {
 void Model::qwen4_cpu_arm() {
   if (!cpuPool_)
     return;
+  if (cpuMaxExperts_ == 0) { // off for now (set_cpu_max_experts): the threads sleep, every expert goes to the card
+    cpuSeq_ = 0;
+    return;
+  }
   const uint32_t layers = ck_.config().layers;
   static uint32_t next = 1;
   if (next > 0xF0000000u) next = 1;
@@ -4528,6 +4540,123 @@ void Model::qwen4_cpu_arm() {
              reinterpret_cast<int32_t *>(m + (down ? CpuSumsDnOff : CpuSumsGuOff))};
   }
   cpuPool_->arm(std::move(st));
+}
+
+// The CPU's speed now: a dependent chain of 20,000 multiply-adds (about 80,000 cycles),
+// the faster of two tries, in microseconds.
+static double cpu_speed_probe_us() {
+  static volatile uint64_t sink = 0;
+  double bestUs = 1e30;
+  for (int k = 0; k < 2; ++k) {
+    uint64_t x = sink + 0x9E3779B97F4A7C15ull;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 20000; ++i)
+      x = x * 6364136223846793005ull + 1442695040888963407ull;
+    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    sink = x;
+    bestUs = std::min(bestUs, us);
+  }
+  return bestUs;
+}
+
+// Called after every verify step with its time. Blocks of 16 rounds. Untriggered: the
+// set number, and the CPU's speed is checked once a block. A block's time is the mean of
+// its middle 8 rounds, and a new request (the position jumps) starts the block and any
+// comparison over, so a block never mixes two answers or the slow rounds after a read. Triggered (the CPU slower than
+// 1.8 times its best; released below 1.5): a block at the current number, one at a
+// neighbour, one at the current again; the neighbour is taken if 3% faster than each of
+// the two around it (the card switches between a fast and a slow state when hot, some
+// rounds taking 70 ms and others 115: one switch inside a comparison then cannot pass for
+// a gain), then 3 blocks are held before the next probe (6, then 12, after probes that
+// found nothing better, so a CPU slow enough to trigger but already at its best number
+// spends about one block in 15 on probes). The experts' results are the
+// same to the bit wherever they are computed, so the rounds compared write the same text.
+void Model::qwen4_cpu_adapt(double verifySec) {
+  CpuAdapt &a = cpuAdapt_;
+  if (!a.on || !cpuPool_)
+    return;
+  constexpr uint32_t Block = 16;
+  const uint32_t pos = pos_;
+  const bool fresh = pos < a.lastPos || pos > a.lastPos + 64;
+  a.lastPos = pos;
+  if (fresh) { // another request: start the block over, and a comparison under way
+    a.n = 0;
+    if (a.phase == 1 || a.phase == 2) {
+      a.phase = 0;
+      cpuMaxExperts_ = a.trig ? a.cur : a.max;
+    }
+    return;
+  }
+  a.t[a.n] = verifySec;
+  if (++a.n < Block)
+    return;
+  a.n = 0;
+  double sorted[Block];
+  std::copy(a.t, a.t + Block, sorted);
+  std::sort(sorted, sorted + Block);
+  double mean = 0;
+  for (uint32_t k = Block / 4; k < Block - Block / 4; ++k) mean += sorted[k];
+  mean /= double(Block / 2);
+  const double us = cpu_speed_probe_us();
+  a.best = std::min(a.best, us);
+  a.ratio = us / a.best;
+  static const bool log = [] { const char *e = std::getenv("ENGINE_CPU_ADAPT_LOG"); return e && e[0] == '1'; }();
+  if (!a.trig) {
+    if (a.ratio > 1.8) {
+      a.trig = true;
+      a.phase = 0;
+      a.dir = -1;
+      if (log) std::fprintf(stderr, "cpu adapt: CPU at 1/%.1f of its best speed: choosing by round time\n", a.ratio);
+    }
+    cpuMaxExperts_ = a.max;
+    return;
+  }
+  if (a.ratio < 1.5) {
+    a.trig = false;
+    a.fails = 0;
+    a.cur = cpuMaxExperts_ = a.max;
+    if (log) std::fprintf(stderr, "cpu adapt: CPU back to 1/%.1f of its best: %u experts a layer\n", a.ratio, a.max);
+    return;
+  }
+  switch (a.phase) {
+  case 0: { // a block at the current number ends: try a neighbour
+    a.tA = mean;
+    int p = int(a.cur) + a.dir;
+    if (p < 0 || p > int(a.max)) { a.dir = -a.dir; p = int(a.cur) + a.dir; }
+    if (p < 0 || p > int(a.max)) { a.phase = 3; a.hold = 3; break; }
+    a.probe = uint32_t(p);
+    cpuMaxExperts_ = a.probe;
+    a.phase = 1;
+    break;
+  }
+  case 1: // the neighbour's block ends
+    a.tB = mean;
+    cpuMaxExperts_ = a.cur;
+    a.phase = 2;
+    break;
+  case 2: { // the current number again
+    const double around = std::min(a.tA, mean);
+    if (log) std::fprintf(stderr, "cpu adapt: probe %u against %u: %.1f against %.1f ms (CPU at 1/%.1f)\n", a.probe, a.cur,
+                          1e3 * a.tB, 1e3 * around, a.ratio);
+    if (a.tB < 0.97 * around) {
+      if (log) std::fprintf(stderr, "cpu adapt: %u -> %u experts a layer (verify %.1f -> %.1f ms, CPU at 1/%.1f)\n",
+                            a.cur, a.probe, 1e3 * around, 1e3 * a.tB, a.ratio);
+      a.cur = a.probe; // keep going the same way next time
+      a.fails = 0;
+    } else {
+      a.dir = -a.dir;
+      a.fails = std::min(a.fails + 1, 2u);
+    }
+    cpuMaxExperts_ = a.cur;
+    a.phase = 3;
+    a.hold = 3u << a.fails;
+    break;
+  }
+  default: // holding
+    cpuMaxExperts_ = a.cur;
+    if (--a.hold == 0) a.phase = 0;
+    break;
+  }
 }
 
 void Model::qwen4_cpu_stop() {
@@ -4578,6 +4707,7 @@ void Model::qwen4_verify_forward(const std::vector<uint32_t> &tokens,
   }
 
   cpux::leaving::enter();
+  const auto adaptT0 = std::chrono::steady_clock::now();
   qwen4_cpu_arm();
   stamps_.clear();
   timing_.clear();
@@ -4631,6 +4761,7 @@ void Model::qwen4_verify_forward(const std::vector<uint32_t> &tokens,
   collect_timing();
   qwen4_cpu_stop();
   cpux::leaving::exit();
+  qwen4_cpu_adapt(std::chrono::duration<double>(std::chrono::steady_clock::now() - adaptT0).count());
 
   lastVerifyT_ = Tn;
   // The picks are in: swap experts on the copy queue while the CPU samples and

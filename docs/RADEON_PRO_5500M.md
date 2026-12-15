@@ -289,7 +289,50 @@ Measured not to pay:
   Next after it: 8-bit query x 8-bit key products in sparse attention (`v_dot4`, about 3% of a
   27K read if the 65K check allows the rounding), the CPU experts' share per layer set from
   their measured time (they swing 10-13 ms a round), `v_dot2` in the dense attention kernels,
-  and a fresh profile. Bigger chunks, measured 2026-12-15: 4,096 tokens needs a 2,623 MiB scratch
+  and a fresh profile.
+
+### Heat: the laptop without its cooling pad (2026-12-15)
+
+40 minutes of requests back to back through the server (a 6K and a 27K document and a short
+greedy question each cycle, `build/thermal.py`, temperature and CPU clock logged):
+
+| | first request (card at 51 C) | after 5 minutes (median) |
+|---|---:|---:|
+| reading, 6K / 27K | 641 / 650 tok/s | 428 / 433 |
+| writing, 6K / 27K | 44.1 / 46.5 tok/s | 33.3 / 30.6 (each 22-40) |
+| GPU | 51 -> 98 C in the first minute | held at about 82 C |
+| CPU clock | 120% of its 2.4 GHz base | 40% (33% at the least) |
+
+The answer to the check question was the same in all 26 cycles; RAM stayed above 15.1 GB
+free. Once the laptop is hot the CPU drops to about 1 GHz whenever the card works (it comes
+back while the card idles), and the card itself slows: reading lost a third after about 9
+minutes in this run, though not in every later run (another soak kept 661 / 515 tok/s). Hot
+rounds take either about 70 or about 115 ms, in two states, whatever the engine does, with
+the same tokens: the driver reports no clocks (D3DKMT gives the memory clock as 0), so the
+cause is the card's own power or clock state.
+
+**The CPU's experts by measurement when the CPU is throttled** (`ENGINE_CPU_ADAPT`, on with
+the CPU experts on AMD's driver, `=0` off, `ENGINE_CPU_ADAPT_LOG=1` prints its choices). Three
+experts a layer is right for a CPU at full clock (the card waits for it about 10 ms a round
+even then, and still gains 8-10%), wrong at a third of it: rotated every 8 rounds on the hot
+laptop, 27K, `ENGINE_ALT` (`main.cpp`): 3 a layer 83.5 ms a round, 2 74.8, 1 68.1, 0 68.4
+(49 -> 62 tok/s). The best number depends on how throttled the CPU and the card each are, so
+it is measured: a 20,000-step multiply chain timed once every 16 rounds against its fastest
+(taken at load) gives the CPU's speed; slower than 1.8 times (released below 1.5) the
+verify step compares a block of 16 rounds at the current number, one at a neighbour and one
+at the current again, and takes the neighbour only if it is 3% faster than both (blocks: the
+mean of the middle 8 rounds, started over at each request). Untriggered it changes nothing:
+the set number, and the timing (about 50 us a second). A number of 0 leaves the CPU's threads
+asleep and every expert to the card. Tokens are the same to the bit whatever it picks (the
+same text in every run below; the server's drafts accepted per answer identical).
+- Command line, hot, alternating on / off / off / on, 27K and 3,000 tokens: 65.1, 57.7,
+  54.6, 57.6 tok/s: +9.3%.
+- Server, 20 minutes each, same prompts paired by cycle, against a soak with it off:
+  27K writing +22% +/- 8% (first version) and +25% +/- 7.5% (blocks per request, trimmed);
+  6K +9% +/- 9.5% and -4.5% +/- 9.3%, within the noise of the two states above. The
+  comparison is weakened by the card's own state differing between soaks (reading 428-436
+  in the soak without, 515-661 in the last).
+- Still to check: a cooled laptop (pad on) should never trigger it. Bigger chunks, measured 2026-12-15: 4,096 tokens needs a 2,623 MiB scratch
   buffer (over the 2 GiB limit); 3,072 reads 3.3% faster (6K 715 -> 739 tok/s, 27K 672 -> 694;
   the experts 11.5 -> 10.6 s at 27K) but writes 12% slower at 6K (72.4 -> 63.6) and 3% at 27K:
   the larger scratch takes the VRAM that holds experts while writing. The texts change with the

@@ -314,6 +314,26 @@ private:
   std::vector<VkEvent> cpuEvents_;     // two a layer
   uint32_t cpuSeq_ = 0;                // number of the round's first request
   uint32_t cpuMaxExperts_ = 0, cpuMaxRows_ = 0;
+  // A throttled CPU (a hot laptop: the CPU then runs at a third of its clock while the
+  // card works) makes the card wait for its experts. Below 1/1.8 of its best speed the
+  // experts a layer it takes are chosen by measured round time; otherwise the set number.
+  struct CpuAdapt {
+    bool on = false, trig = false;
+    uint32_t max = 0, cur = 0, probe = 0, n = 0, phase = 0, hold = 0, fails = 0;
+    int dir = -1;
+    double tA = 0, tB = 0, best = 1e30, ratio = 1;
+    double t[16] = {};
+    uint32_t lastPos = 0;
+  } cpuAdapt_;
+  void qwen4_cpu_adapt(double verifySec);
+
+public:
+  // Settings that may change between rounds (ENGINE_ALT in main.cpp measures them alternately).
+  void set_cpu_max_experts(uint32_t n) { if (cpuPool_) { cpuMaxExperts_ = n; cpuAdapt_.on = false; } }
+  uint32_t cpu_max_experts() const { return cpuMaxExperts_; }
+  void force_spin(int v) { gpu_.force_spin(v); }
+
+private:
   bool cpuCheck_ = false;
   uint64_t cpuCheckedValues_ = 0, cpuWrongValues_ = 0;
   void qwen4_cpu_setup();

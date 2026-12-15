@@ -562,7 +562,39 @@ int main(int argc, char **argv) try {
     std::map<std::string, double> verifyAcc;
     auto gt0 = std::chrono::steady_clock::now();
     uint32_t nextTok = tok;
+    // ENGINE_ALT=<rounds>: rotate settings every that many rounds, listed in ENGINE_ALT_CPU
+    // (experts a layer on the CPU) and ENGINE_ALT_SPIN (1/0: poll the fence), and report the
+    // time a token under each. Neither changes the tokens, so all settings see the same text
+    // and the same heat.
+    const char *altEnv = std::getenv("ENGINE_ALT");
+    const uint32_t altPeriod = altEnv ? uint32_t(std::max(1, std::atoi(altEnv))) : 0u;
+    auto parseList = [](const char *e) {
+      std::vector<int> v;
+      for (const char *p = e; p && *p;) { v.push_back(std::atoi(p)); p = std::strchr(p, ','); if (p) ++p; }
+      return v;
+    };
+    const std::vector<int> altCpu = parseList(std::getenv("ENGINE_ALT_CPU")), altSpin = parseList(std::getenv("ENGINE_ALT_SPIN"));
+    const size_t altN = std::max<size_t>({1, altCpu.size(), altSpin.size()});
+    std::vector<double> altSec(altN, 0.0);
+    std::vector<size_t> altTok(altN, 0), altRounds(altN, 0);
+    int altCur = -1;
+    size_t altOut0 = 0;
+    auto altT0 = std::chrono::steady_clock::now();
+    auto altClose = [&] {
+      if (altCur < 0) return;
+      altSec[altCur] += std::chrono::duration<double>(std::chrono::steady_clock::now() - altT0).count();
+      altTok[altCur] += out.size() - altOut0;
+      ++altRounds[altCur];
+    };
     while (int(out.size()) < gen && m.position() < m.capacity()) {
+      if (altPeriod) {
+        altClose();
+        altCur = int((rounds / altPeriod) % altN);
+        if (!altCpu.empty()) m.set_cpu_max_experts(uint32_t(altCpu[altCur % altCpu.size()]));
+        if (!altSpin.empty()) m.force_spin(altSpin[altCur % altSpin.size()]);
+        altOut0 = out.size();
+        altT0 = std::chrono::steady_clock::now();
+      }
       uint32_t rem = uint32_t(gen - int(out.size()));
       uint32_t remCap = m.capacity() - m.position();
       uint32_t K = (m.position() > 0 && rem > 1 && remCap > 1)
@@ -644,6 +676,14 @@ int main(int argc, char **argv) try {
       out.push_back(nextTok);
     }
     double gsec = std::chrono::duration<double>(std::chrono::steady_clock::now() - gt0).count();
+    if (altPeriod) {
+      altClose();
+      for (size_t i = 0; i < altN; ++i)
+        std::fprintf(stderr, "alt cpu=%d spin=%d: %zu rounds, %zu tokens in %.3f s: %.2f ms a round, %.1f tok/s\n",
+                     altCpu.empty() ? -1 : altCpu[i % altCpu.size()], altSpin.empty() ? -1 : altSpin[i % altSpin.size()],
+                     altRounds[i], altTok[i], altSec[i], 1e3 * altSec[i] / std::max<size_t>(1, altRounds[i]),
+                     altTok[i] / std::max(1e-9, altSec[i]));
+    }
     std::fprintf(stderr, "spec decode (K=%u, vocab=%zu): %zu tokens in %.3f s (%.1f tok/s), "
                  "rounds=%u avg=%.2f tok/round accept=%u/%u (%.1f%%)\n",
                  m.spec_k(), sl.size(), out.size() - 1, gsec, (out.size() - 1) / gsec,

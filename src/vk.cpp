@@ -908,7 +908,7 @@ void Gpu::wait() {
     const char *e = std::getenv("ENGINE_SPIN_WAIT");
     return (e && e[0]) ? (e[0] == '0' ? 0 : 1) : -1;
   }();
-  if (spinEnv == 1 || (spinEnv == -1 && spin_)) {
+  if (spinForce_ >= 0 ? spinForce_ == 1 : (spinEnv == 1 || (spinEnv == -1 && spin_))) {
     while (vkGetFenceStatus(device_, fence_) == VK_NOT_READY)
       for (int i = 0; i < 64; ++i) {
         if (spinWork_ && spinWork_()) break; // did a piece of work: look at the fence again

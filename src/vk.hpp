@@ -128,6 +128,7 @@ public:
   void dma_wait();                              // on the CPU
   void dma_hold(bool on) { dmaHold_ = on; }     // submissions from here on need not wait for the copies
   void set_spin(bool on) { spin_ = on; } // poll the fence in wait() (the writing path)
+  void force_spin(int v) { spinForce_ = v; } // -1: as set_spin and ENGINE_SPIN_WAIT say; 0 off; 1 on
   void dispatch(const Pipeline &p, const void *push, uint32_t gx, uint32_t gy = 1,
                 uint32_t gz = 1);
   void dispatch_indirect(const Pipeline &p, const void *push, const Buffer &buf, std::size_t off);
@@ -208,6 +209,7 @@ private:
   std::array<VkCommandBuffer, 24> cmdRing_{};
   size_t ringNext_ = 0;
   bool spin_ = false;
+  int spinForce_ = -1;
   uint32_t dmaFamily_ = UINT32_MAX;
   VkQueue dmaQueue_ = VK_NULL_HANDLE;
   VkCommandPool dmaPool_ = VK_NULL_HANDLE;
