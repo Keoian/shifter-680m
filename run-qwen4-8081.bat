@@ -26,6 +26,9 @@ if "%ENGINE_DENSE6%"=="" set "ENGINE_DENSE6=1"
 rem The attention cache in 8 bits a value instead of 16: same perplexity and coding test, half the VRAM
 rem for long contexts (+12% writing at 65K). Conversation snapshots stay in memory, not on disk. 0 keeps 16 bits.
 if "%ENGINE_KV8%"=="" set "ENGINE_KV8=1"
+rem Sparse attention rescales its running sum once a pool of 4 positions instead of once a position:
+rem -9% attention time, -4% on a 27K read; perplexity over a 65K text within noise. 0 for once a position.
+if "%ENGINE_QSA_BATCH_SOFTMAX%"=="" set "ENGINE_QSA_BATCH_SOFTMAX=1"
 if exist api-key.txt set /p SHIFTER_API_KEY=<api-key.txt
 set "SHIFTER_HOST=127.0.0.1"
 if not "%SHIFTER_API_KEY%"=="" set "SHIFTER_HOST=0.0.0.0"

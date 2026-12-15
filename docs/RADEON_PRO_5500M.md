@@ -379,7 +379,16 @@ Measured, and not worth the change:
   not the 3-4 bits of the experts, so keeping them as stored would free an eighth of their
   VRAM, about 170 MiB, and would need a 7-bit kernel family that does not exist. (An earlier
   version of this report assumed 3-4 bits and 0.8 GiB.)
-- **An 8-bit KV cache**: worth more at long contexts than the 27K measurement below suggests.
+- **The 8-bit KV cache, built** (`ENGINE_KV8=1`, on in the start script): int8 a value with a float
+  scale a row (`src/shaders/kv8.glsl`). Against the FP16 cache: perplexity within noise on 24 x
+  512 tokens (both paths) and over a 65K text (1.4005 against 1.4004); coding test 84 of 96 and
+  22 of 24 (84, 21); snapshot restore exact (`--check-snapshot`). At 65K, writing 46.6 -> 52.1
+  tok/s; a 27K read 4% slower (attention converts every row it loads). Snapshot files are not
+  written with it.
+- **One softmax rescale a pool in sparse attention** (`ENGINE_QSA_BATCH_SOFTMAX=1`, now on in the
+  start script): attention 13.0 -> 11.8 s at 27K, the read 46.7 -> 44.8 s; over a 65K text
+  +0.0005 +/- 0.0005 nats a token.
+- **An 8-bit KV cache** (as first measured): worth more at long contexts than the 27K measurement below suggests.
   At 65,536 tokens, 750 MiB of VRAM taken from the experts (about what 8 bits would free there)
   took expert reads from VRAM from 42.6% to 21.4% and writing from 46.4 to 37.9 tok/s (-18%), and
   the reading step had to halve its chunks. Being built.
