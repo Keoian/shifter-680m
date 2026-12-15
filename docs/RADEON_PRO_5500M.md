@@ -291,6 +291,15 @@ Measured not to pay:
   `build/tried/exl3_gemm_rdna2_t2.comp`, `bench_moegemm.cpp`): the same bits but slower at every
   size (about 256 tokens an expert: gate/up 4.61 -> 5.34 ms, down 5.00 -> 6.07). The 64-token
   kernel reaches 7-7.6 TOPS alone, so repeated decoding is not what holds it back.
+- **The delta-net state in thread order** (`TORDER` in `gdn_rec` and `gdn_rec_s_pf`, its only readers
+  and writers on this card; `ENGINE_GDN_TORDER=0` row-major): row i = part * 32 + m, column j
+  of a head at float ((m / 4) * 512 + (j / 8) * 32 + part * 8 + j % 8) * 4 + m % 4, so a wave
+  loads 4 rows as 512 consecutive bytes. The same values (`--check-decode` the same KL and
+  argmax; same texts). `bench_gdn` 5 tokens 59.2 -> 46.7 us; in the engine a writing round's
+  recurrence 2.20-2.25 -> 1.91-1.95 ms (6K writing 71.8 -> 72.3 tok/s). Snapshot files are not
+  written with it (their format has no mark for the layout; the 8-bit cache turns them off too).
+  A first try with only the pipelined kernel changed broke a 6K text: the decode kernel shares
+  the state.
 - **The delta-net state through LDS in coalesced pieces** (verify recurrence): its thread
   layout reads a column of 32 rows as 32 loads 512 bytes apart, and the state's 2 MB in and out
   take 53 us that way against 27.5 coalesced (`bench_gdn`, `build/gdnx`). Staged a quarter at

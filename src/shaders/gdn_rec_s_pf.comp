@@ -20,6 +20,11 @@ layout(constant_id = 0) const uint QWEN4 = 0;
 // gdn_norm_gate.comp norms and gates them as wave 0 does below.
 layout(constant_id = 1) const uint JSPLIT = 1;
 layout(constant_id = 2) const uint WGS = 512;
+// 1: the state in thread order (see gdn_rec.comp's TORDER): a thread's 32 values are 8
+// vec4s 8 KB apart and a wave's loads are 512 consecutive bytes, where the row-major
+// layout made them 4-byte loads 512 bytes apart (53 us for a step's 2 MB in and out
+// against 27.5 coalesced). Thread th = (j / 8) * 32 + lane whatever JSPLIT is.
+layout(constant_id = 3) const uint TORDER = 0;
 layout(push_constant, scalar) uniform P {
   uint64_t qkv, ab, alog, dtb, stateIn, stateOut, out_, normW, gate;
   uint qkHeads, vHeads, T, C, gateStride;
@@ -42,14 +47,21 @@ void main() {
   uint64_t hOff = (uint64_t(h) * 16384u + uint64_t(i0) * 128u + uint64_t(j)) * 4u;
   F32 SIn = F32(p.stateIn + hOff);
   F32 SOut = F32(p.stateOut + hOff);
+  uint th = (j >> 3u) * 32u + lane;
+  F4 TIn = F4(p.stateIn + uint64_t(h) * 65536u), TOut = F4(p.stateOut + uint64_t(h) * 65536u);
 
   float s[32];
   [[unroll]] for (uint m = 0; m < 8; ++m) {
     uint b0 = m * 4u;
-    s[b0 + 0u] = SIn.v[(b0 + 0u) * 128u];
-    s[b0 + 1u] = SIn.v[(b0 + 1u) * 128u];
-    s[b0 + 2u] = SIn.v[(b0 + 2u) * 128u];
-    s[b0 + 3u] = SIn.v[(b0 + 3u) * 128u];
+    if (TORDER != 0u) {
+      vec4 x = TIn.v[m * 512u + th];
+      s[b0 + 0u] = x.x; s[b0 + 1u] = x.y; s[b0 + 2u] = x.z; s[b0 + 3u] = x.w;
+    } else {
+      s[b0 + 0u] = SIn.v[(b0 + 0u) * 128u];
+      s[b0 + 1u] = SIn.v[(b0 + 1u) * 128u];
+      s[b0 + 2u] = SIn.v[(b0 + 2u) * 128u];
+      s[b0 + 3u] = SIn.v[(b0 + 3u) * 128u];
+    }
   }
 
   // Token 0's inputs.
@@ -174,9 +186,13 @@ void main() {
 
   [[unroll]] for (uint m = 0; m < 8; ++m) {
     uint b0 = m * 4u;
-    SOut.v[(b0 + 0u) * 128u] = s[b0 + 0u];
-    SOut.v[(b0 + 1u) * 128u] = s[b0 + 1u];
-    SOut.v[(b0 + 2u) * 128u] = s[b0 + 2u];
-    SOut.v[(b0 + 3u) * 128u] = s[b0 + 3u];
+    if (TORDER != 0u) {
+      TOut.v[m * 512u + th] = vec4(s[b0 + 0u], s[b0 + 1u], s[b0 + 2u], s[b0 + 3u]);
+    } else {
+      SOut.v[(b0 + 0u) * 128u] = s[b0 + 0u];
+      SOut.v[(b0 + 1u) * 128u] = s[b0 + 1u];
+      SOut.v[(b0 + 2u) * 128u] = s[b0 + 2u];
+      SOut.v[(b0 + 3u) * 128u] = s[b0 + 3u];
+    }
   }
 }

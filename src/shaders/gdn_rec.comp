@@ -8,6 +8,10 @@
 #include "common.glsl"
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 512) in;
+// 1: the state in thread order (gdn_rec_s_pf's TORDER): row i = part * 32 + m, column
+// j of a head at float ((m / 4) * 512 + (j / 8) * 32 + part * 8 + j % 8) * 4 + m % 4,
+// so a wave's loads of 4 rows are 512 consecutive bytes. The same values.
+layout(constant_id = 1) const uint TORDER = 0;
 layout(constant_id = 0) const uint QWEN4 = 0;
 layout(push_constant, scalar) uniform P {
   uint64_t qkv, ab, alog, dtb, state, out_, normW, gate;
@@ -42,10 +46,18 @@ void main() {
   float kv0 = 0.0, kv1 = 0.0, kv2 = 0.0, kv3 = 0.0;
   [[unroll]] for (uint m = 0; m < 8; ++m) {
     uint b0 = m * 4u;
-    s[b0 + 0u] = S.v[(b0 + 0u) * 128u] * g;
-    s[b0 + 1u] = S.v[(b0 + 1u) * 128u] * g;
-    s[b0 + 2u] = S.v[(b0 + 2u) * 128u] * g;
-    s[b0 + 3u] = S.v[(b0 + 3u) * 128u] * g;
+    if (TORDER != 0u) {
+      vec4 x = F4(p.state + uint64_t(h) * 65536u).v[m * 512u + tid];
+      s[b0 + 0u] = x.x * g;
+      s[b0 + 1u] = x.y * g;
+      s[b0 + 2u] = x.z * g;
+      s[b0 + 3u] = x.w * g;
+    } else {
+      s[b0 + 0u] = S.v[(b0 + 0u) * 128u] * g;
+      s[b0 + 1u] = S.v[(b0 + 1u) * 128u] * g;
+      s[b0 + 2u] = S.v[(b0 + 2u) * 128u] * g;
+      s[b0 + 3u] = S.v[(b0 + 3u) * 128u] * g;
+    }
     kv0 = fma(kq[128u + i0 + b0 + 0u], s[b0 + 0u], kv0);
     kv1 = fma(kq[128u + i0 + b0 + 1u], s[b0 + 1u], kv1);
     kv2 = fma(kq[128u + i0 + b0 + 2u], s[b0 + 2u], kv2);
@@ -68,10 +80,14 @@ void main() {
     o1 = fma(kq[i0 + b0 + 1u], s[b0 + 1u], o1);
     o2 = fma(kq[i0 + b0 + 2u], s[b0 + 2u], o2);
     o3 = fma(kq[i0 + b0 + 3u], s[b0 + 3u], o3);
-    S.v[(b0 + 0u) * 128u] = s[b0 + 0u];
-    S.v[(b0 + 1u) * 128u] = s[b0 + 1u];
-    S.v[(b0 + 2u) * 128u] = s[b0 + 2u];
-    S.v[(b0 + 3u) * 128u] = s[b0 + 3u];
+    if (TORDER != 0u) {
+      F4(p.state + uint64_t(h) * 65536u).v[m * 512u + tid] = vec4(s[b0 + 0u], s[b0 + 1u], s[b0 + 2u], s[b0 + 3u]);
+    } else {
+      S.v[(b0 + 0u) * 128u] = s[b0 + 0u];
+      S.v[(b0 + 1u) * 128u] = s[b0 + 1u];
+      S.v[(b0 + 2u) * 128u] = s[b0 + 2u];
+      S.v[(b0 + 3u) * 128u] = s[b0 + 3u];
+    }
   }
   float o = (o0 + o1) + (o2 + o3);
   o += subgroupShuffleXor(o, 8);

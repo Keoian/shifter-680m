@@ -1243,8 +1243,8 @@ constexpr char kKvSnapMagic[8] = {'S', 'H', 'F', 'T', 'K', 'V', '0', '1'};
 } // namespace
 
 bool Model::save_snapshot(uint32_t slot, const std::filesystem::path &path) {
-  if (kv8_) // the file format has no place for the 8-bit cache's scales yet: recomputed instead
-    return false;
+  if (kv8_ || gdnTorder_) // the file format has no place for the 8-bit cache's scales yet, nor
+    return false;          // a mark for the delta-net state's layout: recomputed instead
   if (slot >= snapshots_.size() || !snapshots_[slot].valid || !snapshots_[slot].hasKv ||
       snapshots_[slot].pos == 0 || snapshots_[slot].mropeActive)
     return false;
@@ -1340,7 +1340,7 @@ bool Model::save_snapshot(uint32_t slot, const std::filesystem::path &path) {
 }
 
 bool Model::load_snapshot(uint32_t slot, const std::filesystem::path &path) {
-  if (kv8_) // see save_snapshot
+  if (kv8_ || gdnTorder_) // see save_snapshot
     return false;
   std::ifstream in(path, std::ios::binary);
   if (!in)

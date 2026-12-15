@@ -290,6 +290,7 @@ private:
   // addresses, one row per (tensor, expert). See qwen4_place_experts().
   bool qsaExactPrefill_ = false; // per-token sparse attention in prefill (see qwen4_init)
   uint32_t gdnSplit_ = 1;        // workgroups a head in gdn_rec_s_pf (JSPLIT)
+  bool gdnTorder_ = false;       // the delta-net state in thread order (TORDER); disk snapshots off
   uint32_t hcRowLane_ = 0;       // bit T: the HC up-projection for T tokens takes a row a lane (H / 16 groups)
   bool expertTable_ = false;
   vk::Buffer expertTbl_;

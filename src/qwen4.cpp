@@ -355,17 +355,22 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   pipe_["gdn_conv"] = mk("gdn_conv", sizeof(ConvPush));
   pipe_["gdn_conv_b"] = mk("gdn_conv_b", sizeof(ConvBPush), {0u, 0u});
   pipe_["gdn_conv_b_h"] = mk("gdn_conv_b", sizeof(ConvBPush), {1u, 1u});
-  pipe_["gdn_rec_q4"] = mk("gdn_rec", sizeof(RecPush), {1u});
   { // the pipelined recurrence (same sums): on for AMD's own driver, ENGINE_GDN_REC_PF=0/1
     bool recPf = gpu_.info().amdProprietary;
     if (const char *e = std::getenv("ENGINE_GDN_REC_PF"); e && e[0]) recPf = e[0] != '0';
+    // The delta-net state in thread order (TORDER in gdn_rec and gdn_rec_s_pf, which then
+    // are its only readers and writers here): coalesced loads; same values. A writing
+    // round's recurrence 2.24 -> 1.93 ms at 27K. ENGINE_GDN_TORDER=0: row-major.
+    const char *gto = std::getenv("ENGINE_GDN_TORDER");
+    gdnTorder_ = recPf && !hasCoop && gpu_.info().amdProprietary && !(gto && gto[0] == '0');
+    pipe_["gdn_rec_q4"] = mk("gdn_rec", sizeof(RecPush), {1u, gdnTorder_ ? 1u : 0u});
     // The pipelined kernel with a head's columns over gdnSplit_ workgroups (same bits;
     // 5 tokens 70.4 -> 58.9 us, 64 tokens 340 -> 281 in bench_gdn), the norm then in
     // gdn_norm_gate. ENGINE_GDN_SPLIT=1: one workgroup a head.
     const char *gsp = std::getenv("ENGINE_GDN_SPLIT");
     gdnSplit_ = (recPf && gpu_.info().amdProprietary) ? 2u : 1u;
     if (recPf && gsp && gsp[0]) gdnSplit_ = std::max(1u, std::min(4u, uint32_t(std::atoi(gsp))));
-    pipe_["gdn_rec_s_q4"] = mk(recPf ? "gdn_rec_s_pf" : "gdn_rec_s", sizeof(RecSPush), {1u, gdnSplit_, 512u / gdnSplit_});
+    pipe_["gdn_rec_s_q4"] = mk(recPf ? "gdn_rec_s_pf" : "gdn_rec_s", sizeof(RecSPush), {1u, gdnSplit_, 512u / gdnSplit_, gdnTorder_ ? 1u : 0u});
     if (gdnSplit_ > 1u) pipe_["gdn_norm_gate"] = mk("gdn_norm_gate", sizeof(GdnNormPush), {1u});
   }
   if (hasCoop)
