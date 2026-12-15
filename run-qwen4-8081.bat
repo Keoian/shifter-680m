@@ -20,6 +20,9 @@ rem the bus: 8-10% faster writing, same text, four busy threads while it writes.
 if "%ENGINE_CPU_EXPERTS%"=="" set "ENGINE_CPU_EXPERTS=4"
 rem At most this many experts a layer; the rest still crosses the bus (best with 4 threads: 3).
 if "%ENGINE_CPU_MAX%"=="" set "ENGINE_CPU_MAX=3"
+rem The delta net's weights rotated and stored in 6 bits instead of 8: same coding test and perplexity,
+rem 240 MiB less to read a step and as much more VRAM for experts. 0 keeps 8 bits.
+if "%ENGINE_DENSE6%"=="" set "ENGINE_DENSE6=1"
 if exist api-key.txt set /p SHIFTER_API_KEY=<api-key.txt
 set "SHIFTER_HOST=127.0.0.1"
 if not "%SHIFTER_API_KEY%"=="" set "SHIFTER_HOST=0.0.0.0"
