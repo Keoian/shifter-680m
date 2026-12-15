@@ -250,6 +250,24 @@ estimate from other code is not a measurement.
 
 Measured not to pay:
 
+- **Prefill HC up-mix, outliers four at a time** (2026-12-15): the epilogue costs 0.6 of the 2.0 ms
+  a 2,048-token chunk takes with the two outliers a token real data has (`bench_hcgemm`: 1.44 ms
+  without outliers, 2.04 with 2, 3.07 with 8), but issuing four outliers' loads together was
+  slower at 2 (2.08 ms) and only helped from 3 up: the cost is the per-token loop, not the
+  latency. Staging the union's rows per workgroup would be the next try (about 1% of a read).
+- **The HC combine with 128 or 256 threads a token**: bit-identical, no faster (1.33 / 1.35 ms
+  against 1.30 for 2,048 tokens; 64 threads 2.6 ms). The 512-thread kernel already moves 145
+  GB/s in isolation; the 1.19 s first booked to it at 27K included other steps between stamps.
+- **Sparse attention sharing pools between neighbouring tokens**: every token on the same 512
+  pools is only 14% faster in `bench_qsa` (16.7 -> 14.3 ms), pools changing 10% a token 12%:
+  the kernel is bound by arithmetic and its barrier a pool, not by memory.
+- **Two rows a subgroup for 8-bit projections**: 30-60% slower at every shape (it pays for
+  6-bit ones, where unpacking dominates and the codes are 5x the weights).
+- **The draft step's submission**: the 0.8 ms booked as "the rest" of a draft was its attention
+  (timed under the attention code's own stamps); the round trip is 0.16 ms (`bench_submit`: 121
+  us spinning for an empty one), so chaining drafts in one submission would gain under 0.5 ms a
+  round.
+
 - **Five drafts a step instead of four**, again, now that a verify step is cheaper (through the
   server, fixed prompts, alternating): 48.0 / 45.1 / 40.9 tok/s at 1K / 6K / 27K against 47.7 /
   49.8 / 41.4. Four stays.
@@ -421,6 +439,8 @@ Measured, and not worth the change:
   outputs on that data; 32 outliers 38.1 -> 40.7). In the engine HC 5.97 -> 5.19 ms a round at
   6K; the outliers' sum order differs, so the text changes: writing path over 24 x 512 tokens
   3.6135 against 3.6265 (-0.0036 +/- 0.0027 nats a token).
+- **Coding test on the live server after all of the above** (2026-12-15, capacity 262,144, 8-bit
+  cache, mode 2, HC a row a lane): 86 of 96 sampled (84 before), 22 of 24 greedy (22).
 - **262,144 positions** (the start script's capacity now; the 8-bit cache makes it fit): a
   262,144-token text (27 distinct PolyStrata source files) scored with its whole context against
   its second half alone, 16K blocks from 131K to 262K: -0.182, -0.078, -0.039, -0.042, -0.021,
