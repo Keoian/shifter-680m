@@ -1,0 +1,93 @@
+#version 460
+// Qwen4 HC up-projection + sigmoid gate + 4-stream collapse for decode (BT=1)
+// and verify (BT=2..5), one weight row a lane:
+//   gate[t, s, c] = (W_up[s*H + c] @ a8_lo[t]) * scaleOut[s*H + c]   (K = 256)
+//   cur[t, c]     = 0.25 * sum_{s=0..3} xn[t, s, c] * sigmoid(gate[t, s, c])
+// qwen4_hc_up_mix_dec(_pf) gives a row 16 lanes and pays two 16-lane
+// reductions, branches and dependent outlier loads for every stream and token
+// (1,841 instructions a wave for 5 tokens: the kernel was instruction-bound at
+// 60-70 GB/s). Here lane 4c+s holds row s*H + c whole (16 x 16 bytes, all
+// requested at once), the activation codes are the same for every lane (scalar
+// loads), and the four streams of a channel are four neighbouring lanes, summed
+// in the same order as before (s = 0, 1, 2, 3). An outlier's weight comes from
+// the row in registers (its column is the same in every lane), not from memory. The integer sums are exact; the
+// outliers are summed one after the other (a 16-lane tree before), so a gate
+// with outliers can differ in its last bits.
+// Grid = (H / 16), local_size_x = 64 (16 channels a workgroup).
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_quad : require
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint BT = 1;
+layout(constant_id = 1) const uint XN_FP16 = 1;
+layout(constant_id = 2) const uint A8_REC_STRIDE = 768;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t w, a8, scaleOut, xn, out_;
+  uint H, pad_;
+} p;
+
+const float LOG2E = 1.4426950408889634;
+// The activation records staged in LDS once a workgroup: AMD's compiler loads
+// through buffer references in every lane even at a uniform address (read-only
+// or not), and then cannot tell an outlier's column is uniform.
+shared uvec4 sX[BT][16];
+shared float sScale[BT];
+shared uint sNo[BT];
+shared uint sCol[BT][32];
+shared float sVal[BT][32];
+
+void main() {
+  uint j = gl_LocalInvocationID.x;
+  uint c = gl_WorkGroupID.x * 16u + (j >> 2u);
+  uint s = j & 3u;
+  uint wRow = s * p.H + c;
+  uint64_t wAddr = p.w + uint64_t(wRow) * 256u;
+  uint wv[64]; // the row, 4 bytes an entry; an outlier's column is the same in every lane
+  [[unroll]] for (uint k = 0u; k < 16u; ++k) {
+    uvec4 q4 = V4(wAddr).v[k];
+    wv[4u * k] = q4.x; wv[4u * k + 1u] = q4.y; wv[4u * k + 2u] = q4.z; wv[4u * k + 3u] = q4.w;
+  }
+  float so = bf16_at(p.scaleOut, wRow);
+  float xv[BT];
+  [[unroll]] for (uint t = 0u; t < BT; ++t)
+    xv[t] = (XN_FP16 != 0u) ? float(F16(p.xn + ((uint64_t(t) * 4u + s) * p.H + c) * 2u).v[0])
+                            : F32(p.xn + ((uint64_t(t) * 4u + s) * p.H + c) * 4u).v[0];
+
+  for (uint e = j; e < BT * 16u; e += 64u)
+    sX[e >> 4u][e & 15u] = V4(p.a8 + uint64_t(e >> 4u) * A8_REC_STRIDE + A8_CODES).v[e & 15u];
+  for (uint e = j; e < BT * 32u; e += 64u) {
+    uint64_t r = p.a8 + uint64_t(e >> 5u) * A8_REC_STRIDE;
+    sCol[e >> 5u][e & 31u] = U32(r).v[2u + (e & 31u)];
+    sVal[e >> 5u][e & 31u] = F32(r).v[34u + (e & 31u)];
+  }
+  if (j < BT) {
+    sScale[j] = F32(p.a8 + uint64_t(j) * A8_REC_STRIDE).v[0];
+    sNo[j] = U32(p.a8 + uint64_t(j) * A8_REC_STRIDE).v[1];
+  }
+  barrier();
+
+  float term[BT];
+  [[unroll]] for (uint t = 0u; t < BT; ++t) {
+    int acc = 0;
+    [[unroll]] for (uint k = 0u; k < 16u; ++k) {
+      uvec4 x = sX[t][k];
+      acc = dpa4(acc, int(wv[4u * k]), int(x.x), int(wv[4u * k + 1u]), int(x.y), int(wv[4u * k + 2u]), int(x.z), int(wv[4u * k + 3u]), int(x.w));
+    }
+    precise float sparse = 0.0;
+    uint no = subgroupBroadcastFirst(sNo[t]);
+    for (uint q = 0u; q < no; ++q) {
+      uint col = subgroupBroadcastFirst(sCol[t][q]);
+      sparse += float(bitfieldExtract(int(wv[col >> 2u]), int((col & 3u) * 8u), 8)) * sVal[t][q];
+    }
+    precise float g = (float(acc) * sScale[t] + sparse) * so;
+    term[t] = xv[t] / (1.0 + exp2(-g * LOG2E));
+  }
+  [[unroll]] for (uint t = 0u; t < BT; ++t) {
+    float t1 = subgroupQuadBroadcast(term[t], 1u);
+    float t2 = subgroupQuadBroadcast(term[t], 2u);
+    float t3 = subgroupQuadBroadcast(term[t], 3u);
+    precise float sum = ((term[t] + t1) + t2) + t3;
+    if (s == 0u && c < p.H) F32(p.out_ + (uint64_t(t) * p.H + c) * 4u).v[0] = 0.25 * sum;
+  }
+}

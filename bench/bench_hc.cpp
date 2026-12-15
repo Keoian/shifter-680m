@@ -21,38 +21,43 @@ int main(int argc, char **argv) {
   const uint32_t BT = argc > 1 ? uint32_t(std::atoi(argv[1])) : 4;
   const std::string downSpv = argc > 2 ? argv[2] : "build/spv/gemv_i8_b_pf.spv";
   const std::string upSpv = argc > 3 ? argv[3] : "build/spv/qwen4_hc_up_mix_dec_pf.spv";
-  const uint32_t H = 2048, HCD = 4 * H, LR = 256, rows = LR + 4, rec8k = 8704, rec256 = 768;
+  // HC_ROWS / HC_K: another shape for the down kernel (any gemv_i8_b / gemv_i6_b use)
+  const uint32_t H = 2048, LR = 256, rec256 = 768;
+  const uint32_t HCD = std::getenv("HC_K") ? uint32_t(std::atoi(std::getenv("HC_K"))) : 4 * H;
+  const uint32_t rows = std::getenv("HC_ROWS") ? uint32_t(std::atoi(std::getenv("HC_ROWS"))) : LR + 4, rec8k = 512 + std::max(HCD, 8192u);
   std::mt19937 rng(5);
   std::uniform_int_distribution<int> b(-127, 127);
-  std::vector<int8_t> wd(size_t(rows) * HCD), wu(size_t(HCD) * LR);
+  std::vector<int8_t> wd(size_t(rows) * HCD), wu(size_t(4 * H) * LR);
   for (auto &x : wd) x = int8_t(b(rng));
   for (auto &x : wu) x = int8_t(b(rng));
-  std::vector<uint16_t> so(HCD, 0x3c00 /* bf16 ~1/128 */);
+  std::vector<uint16_t> so(std::max(rows, 4 * H), 0x3c00 /* bf16 ~1/128 */);
   std::vector<uint8_t> a8(size_t(BT) * rec8k, 0), a8u(size_t(BT) * rec256, 0);
   for (uint32_t t = 0; t < BT; ++t) {
     float s = 0.01f;
     std::memcpy(&a8[size_t(t) * rec8k], &s, 4);
     std::memcpy(&a8u[size_t(t) * rec256], &s, 4);
-    uint32_t n = 3;
+    uint32_t n = std::getenv("HC_OUT") ? uint32_t(std::atoi(std::getenv("HC_OUT"))) : 3;
     std::memcpy(&a8[size_t(t) * rec8k + 4], &n, 4);
     std::memcpy(&a8u[size_t(t) * rec256 + 4], &n, 4);
-    for (uint32_t k = 0; k < 3; ++k) {
-      uint32_t c = 100 * k + t; float v = 2.5f;
+    for (uint32_t k = 0; k < n; ++k) {
+      uint32_t c = (37 * k + t) % 256; float v = 2.5f;
       std::memcpy(&a8[size_t(t) * rec8k + 8 + 4 * k], &c, 4);
       std::memcpy(&a8[size_t(t) * rec8k + 136 + 4 * k], &v, 4);
+      (void)0;
       std::memcpy(&a8u[size_t(t) * rec256 + 8 + 4 * k], &c, 4);
       std::memcpy(&a8u[size_t(t) * rec256 + 136 + 4 * k], &v, 4);
     }
     for (uint32_t k = 0; k < HCD; ++k) a8[size_t(t) * rec8k + 512 + k] = uint8_t(b(rng));
     for (uint32_t k = 0; k < LR; ++k) a8u[size_t(t) * rec256 + 512 + k] = uint8_t(b(rng));
   }
-  std::vector<uint16_t> xn(size_t(BT) * HCD, 0x3c00);
+  std::vector<uint16_t> xn(size_t(BT) * 4 * H, 0x3c00);
   vk::Gpu gpu;
   auto up = [&](const void *p, size_t n_, const char *w) { vk::Buffer bb = gpu.alloc(n_, w); gpu.upload(bb, 0, p, n_); return bb; };
   vk::Buffer WD = up(wd.data(), wd.size(), "wd"), WU = up(wu.data(), wu.size(), "wu"), SO = up(so.data(), so.size() * 2, "so"),
              A8 = up(a8.data(), a8.size(), "a8"), A8U = up(a8u.data(), a8u.size(), "a8u"), XN = up(xn.data(), xn.size() * 2, "xn"),
              DI = gpu.alloc(size_t(BT) * rows * 4, "di"), OUT = gpu.alloc(size_t(BT) * H * 4, "out");
-  auto pd = gpu.pipeline(downSpv, sizeof(GemvI8BPush), {BT});
+  const uint32_t ahead = std::getenv("HC_AHEAD") ? uint32_t(std::atoi(std::getenv("HC_AHEAD"))) : 1u;
+  auto pd = gpu.pipeline(downSpv, sizeof(GemvI8BPush), {BT, ahead});
   auto pu = gpu.pipeline(upSpv, sizeof(HcUpMixDecPush), {BT, 1u, rec256});
   GemvI8BPush gd{WD.address, A8.address, SO.address, DI.address, HCD, rows, rec8k, rows};
   HcUpMixDecPush gu{WU.address, A8U.address, SO.address, XN.address, OUT.address, H, 0};
@@ -68,8 +73,14 @@ int main(int argc, char **argv) {
     return best;
   };
   const double td = timeIt([&] { gpu.dispatch(pd, gd, (rows + 3) / 4); });
-  const double tu = timeIt([&] { gpu.dispatch(pu, gu, H / 8); });
-  const double tb = timeIt([&] { gpu.dispatch(pd, gd, (rows + 3) / 4); gpu.barrier(); gpu.dispatch(pu, gu, H / 8); });
+  const uint32_t upGrid = upSpv.find("_r.spv") != std::string::npos ? H / 16 : H / 8; // one row a lane, 64 lanes a group
+  const double tu = timeIt([&] { gpu.dispatch(pu, gu, upGrid); });
+  const double tb = timeIt([&] { gpu.dispatch(pd, gd, (rows + 3) / 4); gpu.barrier(); gpu.dispatch(pu, gu, upGrid); });
+  if (const char *dump = std::getenv("HC_DUMP")) { // the up kernel's outputs, for cmp
+    std::vector<float> ou(size_t(BT) * H);
+    gpu.download(OUT, 0, ou.data(), ou.size() * 4);
+    if (FILE *fo = std::fopen(dump, "wb")) { std::fwrite(ou.data(), 4, ou.size(), fo); std::fclose(fo); }
+  }
   std::vector<float> o(size_t(BT) * rows), o2(size_t(BT) * H);
   gpu.download(DI, 0, o.data(), o.size() * 4);
   gpu.download(OUT, 0, o2.data(), o2.size() * 4);

@@ -396,6 +396,24 @@ Measured, and not worth the change:
   21.7 -> 16.5 ms (8-bit) for 512 tokens at 27K. In the engine, alternating: attention 11.85 ->
   9.13 s on a 27K read (578/619 -> 658 tok/s), a writing round's attention 3.61 -> 3.01 ms; over
   the 65K text +0.0002 +/- 0.0005 nats a token against mode 1.
+- **Two passes' weights in flight in the batched 8- and 6-bit projections** (`gemv_i8_b_pf`,
+  `gemv_i6_b_pf`, constant AHEAD; `ENGINE_GEMV_AHEAD=0` turns it off): the loop waited for each
+  pass's loads before asking for the next, 512 bytes of weights in flight a wave. `bench_hc`, 4
+  tokens: 260 x 8,192 29.1 -> 18.8 us (8- and 6-bit), 2,048 x 4,096 85.4 -> 78.1 (8-bit) and
+  59.4 -> 54.0 (6-bit), 1,024 x 2,048 31.0 -> 24.9 (8-bit); 8-bit projections of 9,216 and
+  12,288 rows were 5% slower, so they keep the plain loop (`gemv_i8_b<T>_wide`). Same bits. In
+  the engine, alternating, same text: a 27K writing round 51.7 -> 50.6 ms (HC 6.2 -> 5.8, delta
+  net in 4.9 -> 4.6), 6K writing 64.4/66.1 -> 66.4/66.9 tok/s.
+- **The HC up-projection a row a lane** (`qwen4_hc_up_mix_dec_r`, 2-5 tokens; `ENGINE_HC_ROWLANE=0`
+  keeps 16 lanes a row): the old kernel paid two 16-lane reductions, three branches and dependent
+  outlier loads for every stream and token, 1,841 instructions a wave for 5 tokens. Now lane 4c+s
+  holds row s*H+c whole, the four streams are a quad summed in the old order, and an outlier's
+  weight comes from the row in registers (its column is uniform; the records are staged in LDS
+  because AMD's compiler loads through buffer references in every lane even at a uniform address,
+  read-only or not). `bench_hc`, 5 tokens: 34.0 -> 23.8 us with 3 outliers a token (identical
+  outputs on that data; 32 outliers 38.1 -> 40.7). In the engine HC 5.97 -> 5.19 ms a round at
+  6K; the outliers' sum order differs, so the text changes: writing path over 24 x 512 tokens
+  3.6135 against 3.6265 (-0.0036 +/- 0.0027 nats a token).
 - **262,144 positions** (the start script's capacity now; the 8-bit cache makes it fit): a
   262,144-token text (27 distinct PolyStrata source files) scored with its whole context against
   its second half alone, 16K blocks from 131K to 262K: -0.182, -0.078, -0.039, -0.042, -0.021,

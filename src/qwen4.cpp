@@ -208,10 +208,16 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   // 2 the up-mix only, 3 both.
   uint32_t smallPf = gpu_.info().amdProprietary ? 3u : 0u;
   if (const char *e = std::getenv("ENGINE_SMALL_PF"); e && e[0]) smallPf = uint32_t(std::atoi(e));
+  // Two passes' weights in flight in the batched 8- and 6-bit projections (ENGINE_GEMV_AHEAD=0: one).
+  const char *ga = std::getenv("ENGINE_GEMV_AHEAD");
+  const uint32_t gemvAhead = ((smallPf & 1u) && !(ga && ga[0] == '0')) ? 1u : 0u;
   for (uint32_t bt = 2; bt <= std::max(5u, max_verify()); ++bt) {
-    pipe_["gemv_i8_b" + std::to_string(bt)] = mk((smallPf & 1u) ? "gemv_i8_b_pf" : "gemv_i8_b", sizeof(GemvI8BPush), {bt});
+    // _pf: two passes' weights in flight (AHEAD); the plain loop (_wide) for
+    // 8-bit projections of more than 4,096 rows, where it is faster.
+    pipe_["gemv_i8_b" + std::to_string(bt)] = mk((smallPf & 1u) ? "gemv_i8_b_pf" : "gemv_i8_b", sizeof(GemvI8BPush), {bt, gemvAhead});
+    pipe_["gemv_i8_b" + std::to_string(bt) + "_wide"] = mk((smallPf & 1u) ? "gemv_i8_b_pf" : "gemv_i8_b", sizeof(GemvI8BPush), {bt, 0u});
     pipe_["gemv_i8_bt" + std::to_string(bt)] = mk("gemv_i8_b_tile", sizeof(GemvI8BPush), {bt});
-    pipe_["gemv_i6_b" + std::to_string(bt)] = mk("gemv_i6_b_pf", sizeof(GemvI8BPush), {bt});
+    pipe_["gemv_i6_b" + std::to_string(bt)] = mk("gemv_i6_b_pf", sizeof(GemvI8BPush), {bt, gemvAhead});
     if (bt == 2) {
       pipe_["gemv_i6"] = mk("gemv_i6", sizeof(GemvI8Push), {32u});
       pipe_["i6_unpack"] = mk("i6_unpack", 24);
@@ -223,7 +229,13 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
     }
   }
   for (uint32_t bt = 1; bt <= std::max(5u, max_verify()); ++bt) {
-    pipe_["q4_hc_up_mix_dec" + std::to_string(bt)] = mk((smallPf & 2u) ? "qwen4_hc_up_mix_dec_pf" : "qwen4_hc_up_mix_dec", sizeof(HcUpMixDecPush), {bt, 1u, Rec256});
+    // 2-5 tokens on AMD's own driver: one weight row a lane (qwen4_hc_up_mix_dec_r,
+    // same bits; 5 tokens 34.0 -> 23.8 us with 3 outliers a token, bench_hc).
+    // ENGINE_HC_ROWLANE=0 keeps 16 lanes a row.
+    const char *hr = std::getenv("ENGINE_HC_ROWLANE");
+    const bool rowLane = gpu_.info().amdProprietary && bt >= 2u && !(hr && hr[0] == '0');
+    if (rowLane) hcRowLane_ |= 1u << bt;
+    pipe_["q4_hc_up_mix_dec" + std::to_string(bt)] = mk(rowLane ? "qwen4_hc_up_mix_dec_r" : (smallPf & 2u) ? "qwen4_hc_up_mix_dec_pf" : "qwen4_hc_up_mix_dec", sizeof(HcUpMixDecPush), {bt, 1u, Rec256});
   }
   pipe_["gemv_bf16"] = mk("gemv_bf16", sizeof(Bf16Push));
   if (hasCoop) {
@@ -2069,9 +2081,9 @@ void Model::qwen4_linear(const std::string &name, uint64_t in, uint32_t T, uint6
     QuantPush q{in, signs, siAddr, 0, 0, 0, recs, K, xs, 0, 0, recStride};
     gpu_.dispatch(pipe_.at(qKey), q, T);
     gpu_.barrier();
-    const auto &gp = pipe_.at((w.packed6 ? "gemv_i6_b" : "gemv_i8_b") + std::to_string(T));
     auto run = [&](uint64_t a, uint64_t b, uint64_t dst, uint32_t ld, uint64_t origin) {
       if (a >= b) return;
+      const auto &gp = pipe_.at((w.packed6 ? "gemv_i6_b" : "gemv_i8_b") + std::to_string(T) + (!w.packed6 && b - a > 4096u ? "_wide" : ""));
       GemvI8BPush g{addr(w.core) + a * rowBytes, recs, addr(w.outputScale) + a * 2,
                     dst + (a - origin) * 4, K, uint32_t(b - a), recStride, ld};
       gpu_.dispatch(gp, g, uint32_t((b - a + 3) / 4));
@@ -2192,7 +2204,7 @@ void Model::qwen4_hc_mix(const std::string &prefix, bool hasInject, uint64_t xn,
   gpu_.barrier();
 
   HcUpMixDecPush um{addr(wuW.core), recs, addr(wuW.outputScale), xn, curOut, H, 0u};
-  gpu_.dispatch(pipe_.at("q4_hc_up_mix_dec" + std::to_string(T)), um, H / 8u);
+  gpu_.dispatch(pipe_.at("q4_hc_up_mix_dec" + std::to_string(T)), um, (hcRowLane_ >> T & 1u) ? H / 16u : H / 8u);
   gpu_.barrier();
 }
 

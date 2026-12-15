@@ -16,6 +16,10 @@
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer V3U { uvec3 v[]; };
 layout(local_size_x = 128) in;
 layout(constant_id = 0) const uint BT = 4;
+// 1: two passes' weights in flight (below). Faster for few rows (fewer waves
+// to cover the memory latency); for 8-bit projections of 9,216 and 12,288 rows
+// it was 5% slower, so the engine picks by shape.
+layout(constant_id = 1) const uint AHEAD = 0;
 
 layout(push_constant, scalar) uniform P {
   uint64_t w, a8, scaleOut, out_;
@@ -45,7 +49,24 @@ void main() {
   int acc[BT];
   [[unroll]] for (uint t = 0; t < BT; ++t) acc[t] = 0;
 
-  for (uint i = lane; i < words; i += 32u) {
+  // Two passes' weights requested before either is summed: the plain loop
+  // waited for a pass's loads before asking for the next (512 bytes of weights
+  // in flight a wave). 260 rows of 8,192 (the hyper-connection down projection)
+  // for 5 tokens: 29.9 -> 18.9 us (bench_hc). Integer sums: the same bits.
+  uint i = lane;
+  if (AHEAD != 0u)
+  for (; i + 32u < words; i += 64u) {
+    uvec4 w0 = i6_unpack(W.v[i]), w1 = i6_unpack(W.v[i + 32u]);
+    [[unroll]] for (uint t = 0; t < BT; ++t) {
+      uvec4 x = V4(p.a8 + uint64_t(t) * p.a8Stride + A8_CODES).v[i];
+      acc[t] = dpa4(acc[t], int(w0.x), int(x.x), int(w0.y), int(x.y), int(w0.z), int(x.z), int(w0.w), int(x.w));
+    }
+    [[unroll]] for (uint t = 0; t < BT; ++t) {
+      uvec4 x = V4(p.a8 + uint64_t(t) * p.a8Stride + A8_CODES).v[i + 32u];
+      acc[t] = dpa4(acc[t], int(w1.x), int(x.x), int(w1.y), int(x.y), int(w1.z), int(x.z), int(w1.w), int(x.w));
+    }
+  }
+  for (; i < words; i += 32u) {
     uvec4 w = i6_unpack(W.v[i]);
     [[unroll]] for (uint t = 0; t < BT; ++t) {
       uvec4 x = V4(p.a8 + uint64_t(t) * p.a8Stride + A8_CODES).v[i];

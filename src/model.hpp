@@ -288,6 +288,7 @@ private:
   // in VRAM or in host memory on its own and is reached through a table of
   // addresses, one row per (tensor, expert). See qwen4_place_experts().
   bool qsaExactPrefill_ = false; // per-token sparse attention in prefill (see qwen4_init)
+  uint32_t hcRowLane_ = 0;       // bit T: the HC up-projection for T tokens takes a row a lane (H / 16 groups)
   bool expertTable_ = false;
   vk::Buffer expertTbl_;
   vk::Buffer expertColSum_;            // VRAM: int16 column sums of every expert (exl3_colsum.comp)
