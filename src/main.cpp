@@ -204,11 +204,15 @@ int main(int argc, char **argv) try {
     in.seekg(0);
     in.read(reinterpret_cast<char *>(rgb.data()), std::streamsize(sz));
     std::vector<float> emb;
-    auto t0 = std::chrono::steady_clock::now();
-    vm.encode_rgb_u8(rgb.data(), probeVisW, probeVisH, emb);
-    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    std::fprintf(stderr, "vision encode %ux%u -> %zu floats in %.2f ms\n",
-                 probeVisW, probeVisH, emb.size(), ms);
+    // ENGINE_PROBE_REPS=n: encode n times (the first pays for the scratch buffer)
+    const int reps = std::getenv("ENGINE_PROBE_REPS") ? std::max(1, std::atoi(std::getenv("ENGINE_PROBE_REPS"))) : 1;
+    for (int rep = 0; rep < reps; ++rep) {
+      auto t0 = std::chrono::steady_clock::now();
+      vm.encode_rgb_u8(rgb.data(), probeVisW, probeVisH, emb);
+      double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      std::fprintf(stderr, "vision encode %ux%u -> %zu floats in %.2f ms\n",
+                   probeVisW, probeVisH, emb.size(), ms);
+    }
     std::ofstream(probeVisOut, std::ios::binary).write(reinterpret_cast<const char *>(emb.data()),
                                                        std::streamsize(emb.size() * 4u));
     return 0;

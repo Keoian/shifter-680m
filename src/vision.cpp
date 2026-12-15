@@ -287,6 +287,13 @@ void VisionModel::load_mmproj(const std::filesystem::path &path) {
     } else if (t.type == 30u) {
       const auto *b = reinterpret_cast<const uint16_t *>(src);
       for (uint64_t i = 0; i < n; ++i) out[i] = bf16_to_f32(b[i]);
+    } else if (t.type == 8u) { // Q8_0: blocks of 32 values, an FP16 scale then 32 int8
+      for (uint64_t i = 0; i < n; ++i) {
+        const uint8_t *blk = src + (i / 32u) * 34u;
+        uint16_t d;
+        std::memcpy(&d, blk, 2);
+        out[i] = f16_to_f32(d) * float(int8_t(blk[2 + i % 32u]));
+      }
     } else {
       throw std::runtime_error("unsupported mmproj tensor type " + std::to_string(t.type) +
                                " for " + t.name);
@@ -307,6 +314,14 @@ void VisionModel::load_mmproj(const std::filesystem::path &path) {
       } else if (t.type == 0u) {
         const auto *f = reinterpret_cast<const float *>(src) + size_t(r) * cols;
         for (uint32_t c = 0; c < cols; ++c) dstRow[c] = f32_to_f16(f[c]);
+      } else if (t.type == 8u && cols % 32u == 0u) { // Q8_0, unpacked to FP16 (the kernels are FP16)
+        const uint8_t *row = src + size_t(r) * (cols / 32u) * 34u;
+        for (uint32_t c = 0; c < cols; ++c) {
+          const uint8_t *blk = row + (c / 32u) * 34u;
+          uint16_t d;
+          std::memcpy(&d, blk, 2);
+          dstRow[c] = f32_to_f16(f16_to_f32(d) * float(int8_t(blk[2 + c % 32u])));
+        }
       } else {
         throw std::runtime_error("unsupported mmproj weight type for " + t.name);
       }
