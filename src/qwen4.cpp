@@ -393,7 +393,11 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   pipe_["q4_qsa_prep"] = mk("qwen4_qsa_prep", sizeof(QsaPrepPush));
   pipe_["q4_qsa_pool"] = mk("qwen4_qsa_pool", sizeof(QsaPoolPush));
   pipe_["q4_qsa_score"] = mk("qwen4_qsa_score", sizeof(QsaScorePush));
-  pipe_["q4_qsa_score_tile"] = mk("qwen4_qsa_score_tile", sizeof(QsaScoreTilePush));
+  // The tiled prefill scorer's products as v_dot2_f32_f16 (DOT2): on for AMD's driver,
+  // ENGINE_QSA_TILE_DOT2=0 off.
+  const char *td2 = std::getenv("ENGINE_QSA_TILE_DOT2");
+  pipe_["q4_qsa_score_tile"] = mk("qwen4_qsa_score_tile", sizeof(QsaScoreTilePush),
+                                  {(gpu_.info().amdProprietary && !(td2 && td2[0] == '0')) ? 1u : 0u});
   // Decode and verify (up to 5 tokens): a pool's key once for all tokens, 8 pools a
   // wave (same scores to the bit). ENGINE_QSA_SCORE_DEC=0: a pool a workgroup and token.
   if (const char *e = std::getenv("ENGINE_QSA_SCORE_DEC"); !(e && e[0] == '0') && max_verify() <= 5u)

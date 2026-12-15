@@ -10,14 +10,21 @@
 #include "common.glsl"
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 128) in;
+// 1: the query and key slices kept as packed halves in LDS and multiplied as
+// fma(float(q.y), float(k.y), fma(float(q.x), float(k.x), acc)), which AMD's
+// compiler makes one v_dot2_f32_f16 (two products into the f32 sum): half the
+// multiply instructions and half the LDS. AMD's driver (ENGINE_QSA_TILE_DOT2).
+layout(constant_id = 0) const uint DOT2 = 0;
 layout(push_constant, scalar) uniform P {
   uint64_t iqr, pooledK, scores;
   uint pos0, scoreStride, tokens, pools;
 } p;
 
 const uint TT = 32u, TP = 64u, DC = 32u; // tokens, pools, dimensions a slice
-shared vec2 sQ[TT * 4u][DC / 2u + 1u];    // [token * 4 + head][dimension pair]; +1 against bank conflicts
-shared vec2 sK[TP][DC / 2u + 1u];
+shared vec2 sQ[DOT2 != 0u ? 1u : TT * 4u][DC / 2u + 1u];    // [token * 4 + head][dimension pair]; +1 against bank conflicts
+shared vec2 sK[DOT2 != 0u ? 1u : TP][DC / 2u + 1u];
+shared uint sQh[DOT2 != 0u ? TT * 4u : 1u][DC / 2u + 1u]; // DOT2: packed half pairs
+shared uint sKh[DOT2 != 0u ? TP : 1u][DC / 2u + 1u];
 
 void main() {
   uint tid = gl_LocalInvocationID.x;
@@ -35,8 +42,13 @@ void main() {
       uint64_t src = p.iqr + (uint64_t(t) * 4u + h) * 256u + d0 * 2u;
       [[unroll]] for (uint i = 0u; i < DC / 2u; i += 2u) {
         uvec2 v = t < p.tokens ? V2U(src).v[i / 2u] : uvec2(0u);
-        sQ[row][i] = unpackHalf2x16(v.x);
-        sQ[row][i + 1u] = unpackHalf2x16(v.y);
+        if (DOT2 != 0u) {
+          sQh[row][i] = v.x;
+          sQh[row][i + 1u] = v.y;
+        } else {
+          sQ[row][i] = unpackHalf2x16(v.x);
+          sQ[row][i + 1u] = unpackHalf2x16(v.y);
+        }
       }
     }
     // keys: 64 rows x 16 pairs, half a row a thread
@@ -45,11 +57,28 @@ void main() {
       uint64_t src = p.pooledK + uint64_t(pl) * 256u + (d0 + half_ * 16u) * 2u;
       [[unroll]] for (uint i = 0u; i < 8u; i += 2u) {
         uvec2 v = pl < p.pools ? V2U(src).v[i / 2u] : uvec2(0u);
-        sK[row][half_ * 8u + i] = unpackHalf2x16(v.x);
-        sK[row][half_ * 8u + i + 1u] = unpackHalf2x16(v.y);
+        if (DOT2 != 0u) {
+          sKh[row][half_ * 8u + i] = v.x;
+          sKh[row][half_ * 8u + i + 1u] = v.y;
+        } else {
+          sK[row][half_ * 8u + i] = unpackHalf2x16(v.x);
+          sK[row][half_ * 8u + i + 1u] = unpackHalf2x16(v.y);
+        }
       }
     }
     barrier();
+    if (DOT2 != 0u)
+    [[unroll]] for (uint i = 0u; i < DC / 2u; ++i) {
+      f16vec2 k[8];
+      [[unroll]] for (uint j = 0u; j < 8u; ++j) k[j] = unpackFloat2x16(sKh[px + 8u * j][i]);
+      [[unroll]] for (uint a = 0u; a < 2u; ++a)
+        [[unroll]] for (uint h = 0u; h < 4u; ++h) {
+          f16vec2 q = unpackFloat2x16(sQh[(2u * ty + a) * 4u + h][i]);
+          [[unroll]] for (uint j = 0u; j < 8u; ++j)
+            acc[a][j][h] = fma(float(q.y), float(k[j].y), fma(float(q.x), float(k[j].x), acc[a][j][h]));
+        }
+    }
+    else
     [[unroll]] for (uint i = 0u; i < DC / 2u; ++i) {
       vec2 k[8];
       [[unroll]] for (uint j = 0u; j < 8u; ++j) k[j] = sK[px + 8u * j][i];

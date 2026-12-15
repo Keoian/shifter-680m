@@ -298,6 +298,12 @@ Measured not to pay:
   0.45 ms at 27K, 2.33 -> 1.00 ms at 65K (linear in the context). Other summing order: over
   the 65K text through the writing path (`--ppl-verify 4`) 1.3998 against 1.4005 (-0.0005 +/-
   0.0006 nats a token); same texts at 6K and 27K.
+- **The prefill pool scorer on `v_dot2_f32_f16`** (`qwen4_qsa_score_tile` DOT2, `ENGINE_QSA_TILE_DOT2=0`
+  off): the query and key slices stay packed halves in LDS and each pair of products is one
+  instruction (1,024 v_dot2 where there were 2,048 FMAs). Scores of a 27K read 710 -> 437 ms,
+  of a 65K read 3.43 -> 2.00 s (641-648 -> 654 tok/s). The instruction rounds otherwise than the
+  two FMAs (texts change): over the 65K text 1.4003 against 1.4007, +0.0004 +/- 0.0004 nats a
+  token position by position.
 - **AMD's compiler emits `v_dot2_f32_f16`** (two half products into an f32 sum in one
   instruction) for `fma(float(a.x), float(b.x), fma(float(a.y), float(b.y), acc))` or
   `float(a.x) * float(b.x) + float(a.y) * float(b.y) + acc`, not for `dot(vec2(a), vec2(b))`
