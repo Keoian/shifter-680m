@@ -11,26 +11,16 @@
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 128) in;
 layout(constant_id = 0) const uint MAXT = 5;
-// 1: queries kept as packed halves in LDS and the products written so AMD's compiler
-// makes them v_dot2_f32_f16 (two products a instruction, no conversion of the key).
-layout(constant_id = 1) const uint DOT2 = 0;
 layout(push_constant, scalar) uniform P {
   uint64_t iqr, pooledK, scores;
   uint pos0, scoreStride, tokens, pools;
 } p;
 
-shared vec4 sQ[DOT2 != 0u ? 1u : MAXT * 4u][32]; // [token * 4 + head][dimension / 4]
-shared uvec4 sQh[DOT2 != 0u ? MAXT * 4u : 1u][16]; // DOT2: [token * 4 + head][dimension / 8], packed halves
+shared vec4 sQ[MAXT * 4u][32]; // [token * 4 + head][dimension / 4]
 
 void main() {
   uint tid = gl_LocalInvocationID.x;
   uint T = min(p.tokens, MAXT);
-  if (DOT2 != 0u) {
-    for (uint e = tid; e < MAXT * 4u * 16u; e += 128u) {
-      uint row = e >> 4, c = e & 15u;
-      sQh[row][c] = (row >> 2) < T ? V4(p.iqr + uint64_t(row) * 256u).v[c] : uvec4(0u);
-    }
-  } else
   for (uint e = tid; e < MAXT * 4u * 32u; e += 128u) {
     uint row = e >> 5, c = e & 31u; // row = token * 4 + head
     uvec2 q2 = (row >> 2) < T ? V2U(p.iqr + uint64_t(row) * 256u).v[c] : uvec2(0u);
@@ -43,23 +33,6 @@ void main() {
   float acc[MAXT][4];
   [[unroll]] for (uint t = 0u; t < MAXT; ++t)
     [[unroll]] for (uint h = 0u; h < 4u; ++h) acc[t][h] = 0.0;
-  if (DOT2 != 0u)
-  [[unroll]] for (uint c = 0u; c < 16u; ++c) { // 8 dimensions a step, four v_dot2 a (token, head)
-    uvec4 k4 = K.v[c];
-    f16vec2 k0 = unpackFloat2x16(k4.x), k1 = unpackFloat2x16(k4.y), k2 = unpackFloat2x16(k4.z), k3 = unpackFloat2x16(k4.w);
-    [[unroll]] for (uint t = 0u; t < MAXT; ++t)
-      [[unroll]] for (uint h = 0u; h < 4u; ++h) {
-        uvec4 q4 = sQh[t * 4u + h][c];
-        f16vec2 q0 = unpackFloat2x16(q4.x), q1 = unpackFloat2x16(q4.y), q2 = unpackFloat2x16(q4.z), q3 = unpackFloat2x16(q4.w);
-        float a = acc[t][h];
-        a = fma(float(q0.y), float(k0.y), fma(float(q0.x), float(k0.x), a));
-        a = fma(float(q1.y), float(k1.y), fma(float(q1.x), float(k1.x), a));
-        a = fma(float(q2.y), float(k2.y), fma(float(q2.x), float(k2.x), a));
-        a = fma(float(q3.y), float(k3.y), fma(float(q3.x), float(k3.x), a));
-        acc[t][h] = a;
-      }
-  }
-  else
   [[unroll]] for (uint c = 0u; c < 16u; ++c) { // 8 dimensions a step
     uvec4 k4 = K.v[c];
     vec4 ka = vec4(unpackHalf2x16(k4.x), unpackHalf2x16(k4.y));

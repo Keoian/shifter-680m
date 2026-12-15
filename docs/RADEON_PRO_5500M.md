@@ -282,11 +282,22 @@ Measured not to pay:
 - Coding test on the live server with every change up to here (2026-12-15, `cf9e713`): 90 of
   96 sampled answers (temperature 0.7) and 23 of 24 greedy, against 86 and 22 before the day's
   changes; 49.1 and 46.5 tok/s over whole requests.
-- **Paused here (2026-12-15)**, at the user's request. Built but not measured: the writing
-  path's pool scorer on `v_dot2c_f32_f16` (`qwen4_qsa_score_lane` constant DOT2, opt-in
-  `ENGINE_QSA_SCORE_DOT2=1`; 639 -> 491 instructions, 58 -> 107 VGPRs; expected 0.5% of
-  writing at 27K to 1.5% at 245K; `build/scoredot2.sh` times it and checks the 65K text).
-  Next after it: 8-bit query x 8-bit key products in sparse attention (`v_dot4`, about 3% of a
+- The writing path's pool scorer on `v_dot2c_f32_f16` (a pool a lane, queries as packed halves
+  in LDS: 80 v_dot2c in place of 160 multiply-adds and 10 conversions, 639 -> 491
+  instructions, but 58 -> 107 VGPRs): no faster at 27K (0.431 ms a round either way: its 55
+  workgroups are all resident whichever, and the kernel waits on memory), twice as slow at 65K
+  (0.984 -> 1.943 ms: 128 workgroups no longer fit at once). Removed.
+- **8-bit queries and keys in sparse attention while reading** (`qwen4_qsa_attn_pf` INT8Q,
+  with the 8-bit cache and mode 2; `ENGINE_QSA_INT8Q=0` off): keys stay 8-bit in LDS (4 bytes
+  a loader thread, one scale a cell), the lane's 32 query values are rounded to 8 bits with
+  their own scale, a key's dot product is 8 `v_dot4_i32_i8`. `bench_qsa` 15.37 -> 14.84 ms
+  (error against doubles rms 7.0e-4 -> 4.2e-3); engine, alternating, 27K: attention 8.04 ->
+  7.83 s, reading 683/689 -> 693 tok/s; the 65K text 1.3995 against 1.4002 (-0.0003 +/- 0.0005
+  nats a token). Not in the writing step's split kernel, where it was slower (2.72 -> 2.78 ms a
+  round). Lesson: shared arrays sized by a select on spec constants (`I8 ? 1u : 2u`) cost this
+  kernel all its 128-bit LDS reads and 64-bit writes (22.3 against 14.6 ms); size them from
+  plain constants (an unused one is dropped).
+- Paused (2026-12-15) at the user's request, and resumed. Next: 8-bit query x 8-bit key products in sparse attention (`v_dot4`, about 3% of a
   27K read if the 65K check allows the rounding), the CPU experts' share per layer set from
   their measured time (they swing 10-13 ms a round), `v_dot2` in the dense attention kernels,
   and a fresh profile.
@@ -332,7 +343,17 @@ same text in every run below; the server's drafts accepted per answer identical)
   6K +9% +/- 9.5% and -4.5% +/- 9.3%, within the noise of the two states above. The
   comparison is weakened by the card's own state differing between soaks (reading 428-436
   in the soak without, 515-661 in the last).
-- Still to check: a cooled laptop (pad on) should never trigger it. Bigger chunks, measured 2026-12-15: 4,096 tokens needs a 2,623 MiB scratch
+- With the pad on again (2026-12-15): writing 1,500 tokens from a rested laptop (gated at
+  66 C), on / off / off / on: 27K 64.2, 64.2, 64.5, 65.1 tok/s; 6K 84.3, 85.1, 85.7, 85.7: no
+  cost, same text. It does trigger there: the CPU's speed against its fastest (taken while the
+  model loads, one core at its highest turbo) has a median of 1.83 at 27K, 1.08 at 6K; it then
+  finds nothing better than 3 a layer.
+- The pad does not keep the CPU fast under load that does not stop: 15 minutes of the soak
+  above with the pad on, the CPU went from 111% of its base clock in the first minute to 45%
+  after 5 minutes (speed ratio median 3.5), and the controller settled on 1-2 experts a layer
+  (sometimes 0). Paired with the same soak with it off: writing 6K 39.6 against 34.4 tok/s,
+  +16.3% +/- 2.2% (faster in 7 of 7), 27K 41.1 against 35.3, +12.7% +/- 3.2% (7 of 8); the
+  same answers. `ENGINE_CPU_ADAPT_LOG=2` prints every block's speed ratio and verify time. Bigger chunks, measured 2026-12-15: 4,096 tokens needs a 2,623 MiB scratch
   buffer (over the 2 GiB limit); 3,072 reads 3.3% faster (6K 715 -> 739 tok/s, 27K 672 -> 694;
   the experts 11.5 -> 10.6 s at 27K) but writes 12% slower at 6K (72.4 -> 63.6) and 3% at 27K:
   the larger scratch takes the VRAM that holds experts while writing. The texts change with the

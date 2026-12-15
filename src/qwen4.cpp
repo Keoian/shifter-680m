@@ -412,13 +412,8 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   // wave (same scores to the bit). ENGINE_QSA_SCORE_DEC=0: a pool a workgroup and token.
   if (const char *e = std::getenv("ENGINE_QSA_SCORE_DEC"); !(e && e[0] == '0') && max_verify() <= 5u)
     pipe_["q4_qsa_score_dec"] = mk("qwen4_qsa_score_dec", sizeof(QsaScoreTilePush), {5u, 8u});
-  if (max_verify() <= 5u) { // a pool a lane (other rounding; on for AMD's driver, see the dispatch)
-    // DOT2: products on v_dot2c_f32_f16 (half x half into float). Opt-in while measured:
-    // ENGINE_QSA_SCORE_DOT2=1.
-    const char *sd2 = std::getenv("ENGINE_QSA_SCORE_DOT2");
-    pipe_["q4_qsa_score_lane"] = mk("qwen4_qsa_score_lane", sizeof(QsaScoreTilePush),
-                                    {5u, (gpu_.info().amdProprietary && sd2 && sd2[0] == '1') ? 1u : 0u});
-  }
+  if (max_verify() <= 5u) // a pool a lane (other rounding; on for AMD's driver, see the dispatch)
+    pipe_["q4_qsa_score_lane"] = mk("qwen4_qsa_score_lane", sizeof(QsaScoreTilePush), {5u});
   if (hasCoop)
     pipe_["q4_qsa_score_wmma"] = mk("qwen4_qsa_score_wmma", sizeof(QsaScoreWmmaPush));
   pipe_["q4_qsa_topk"] = mk("qwen4_qsa_topk", sizeof(QsaTopkPush));
@@ -445,10 +440,17 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   // 8-bit cache 16.5 -> 15.6 ms in bench_qsa). ENGINE_QSA_DOT2Q=0 off.
   const char *qd2 = std::getenv("ENGINE_QSA_DOT2Q");
   const uint32_t qsaDot2q = (qsaBatch == 2u && gpu_.info().amdProprietary && !(qd2 && qd2[0] == '0')) ? 1u : 0u;
-  pipe_["q4_qsa_attn_dec"] = mk(qsaAttnSpv, sizeof(QsaAttnPush), {1u, 0u, qsaBatch, qsaPair, qsaDot2q});
+  // With mode 2 and the 8-bit cache, while reading: keys kept in 8 bits and queries rounded
+  // to 8, the key products by v_dot4 (INT8Q): attention of a 27K read 8.04 -> 7.83 s (683/689
+  // -> 693 tok/s), the 65K text 1.3995 against 1.4002 (-0.0003 +/- 0.0005 nats a token).
+  // ENGINE_QSA_INT8Q=0 off.
+  const char *qi8 = std::getenv("ENGINE_QSA_INT8Q");
+  const uint32_t qsaInt8q = (qsaBatch == 2u && gpu_.info().amdProprietary && !(qi8 && qi8[0] == '0')) ? 1u : 0u;
+  // (reading only: in the writing step's split kernel it was slower, 2.72 -> 2.78 ms a round at 27K)
+  pipe_["q4_qsa_attn_dec"] = mk(qsaAttnSpv, sizeof(QsaAttnPush), {1u, 0u, qsaBatch, qsaPair, qsaDot2q, 0u});
   // One workgroup per (KV head, token): the exact sparse attention the decode
   // path uses, for prefill batches. See qsaExactPrefill_.
-  pipe_["q4_qsa_attn_pre_h"] = mk(qsaAttnSpv, sizeof(QsaAttnPush), {0u, 1u, qsaBatch, qsaPair, qsaDot2q});
+  pipe_["q4_qsa_attn_pre_h"] = mk(qsaAttnSpv, sizeof(QsaAttnPush), {0u, 1u, qsaBatch, qsaPair, qsaDot2q, qsaInt8q});
   {
     // The grouped sparse prefill (qwen4_qsa_union + qwen4_qsa_fa_rdna2) gives
     // wrong and run-to-run different results on the Radeon Pro 5500M with AMD's
@@ -462,8 +464,8 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
       qsaExactPrefill_ = std::strcmp(qp, "exact") == 0;
     if (kv8_) qsaExactPrefill_ = true; // the grouped kernels read the FP16 cache
   }
-  pipe_["q4_qsa_attn_pf"] = mk(qsaAttnSpv, sizeof(QsaAttnPush), {0u, 0u, qsaBatch, qsaPair, qsaDot2q});
-  pipe_["q4_qsa_attn_pf_h"] = mk(qsaAttnSpv, sizeof(QsaAttnPush), {0u, 1u, qsaBatch, qsaPair, qsaDot2q});
+  pipe_["q4_qsa_attn_pf"] = mk(qsaAttnSpv, sizeof(QsaAttnPush), {0u, 0u, qsaBatch, qsaPair, qsaDot2q, qsaInt8q});
+  pipe_["q4_qsa_attn_pf_h"] = mk(qsaAttnSpv, sizeof(QsaAttnPush), {0u, 1u, qsaBatch, qsaPair, qsaDot2q, qsaInt8q});
 
   // HC + PLE + MTP + MoE routing
   pipe_["q4_hc_replicate"] = mk("qwen4_hc_replicate", sizeof(HcReplicatePush));
@@ -4600,7 +4602,12 @@ void Model::qwen4_cpu_adapt(double verifySec) {
   const double us = cpu_speed_probe_us();
   a.best = std::min(a.best, us);
   a.ratio = us / a.best;
-  static const bool log = [] { const char *e = std::getenv("ENGINE_CPU_ADAPT_LOG"); return e && e[0] == '1'; }();
+  // ENGINE_CPU_ADAPT_LOG=1: its choices; =2: also every block's CPU speed and verify time.
+  static const int logLevel = [] { const char *e = std::getenv("ENGINE_CPU_ADAPT_LOG"); return e && e[0] ? std::atoi(e) : 0; }();
+  const bool log = logLevel >= 1;
+  if (logLevel >= 2)
+    std::fprintf(stderr, "cpu adapt: block: CPU at 1/%.2f of its best (%.1f us, best %.1f), verify %.1f ms, %u a layer%s\n",
+                 a.ratio, us, a.best, 1e3 * mean, cpuMaxExperts_, a.trig ? ", triggered" : "");
   if (!a.trig) {
     if (a.ratio > 1.8) {
       a.trig = true;

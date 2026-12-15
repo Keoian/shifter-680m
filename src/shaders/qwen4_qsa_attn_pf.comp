@@ -46,6 +46,14 @@ layout(constant_id = 3) const uint PAIR = 0;
 // which AMD's compiler makes one v_dot2_f32_f16: 16 instructions a pool and lane
 // instead of 32 v_fma_mix_f32. The queries lose their low bits.
 layout(constant_id = 4) const uint DOT2Q = 0;
+// 1 (with KV8 and BATCH_SOFTMAX 2): keys stay 8-bit in LDS (4 bytes a loader thread, one
+// scale a cell) and the lane's 32 query values are rounded to 8 bits with their own scale
+// (their largest magnitude / 127): a key's dot product is 8 v_dot4_i32_i8, then one
+// multiply by the query's scale before the 8-lane sum and one by the key's after it. The
+// keys lose nothing more than the cache took; the queries 8 bits. Values and the tail as
+// before.
+layout(constant_id = 5) const uint INT8Q = 0;
+#define I8 (INT8Q != 0u && KV8 != 0u && BATCH_SOFTMAX == 2u)
 
 layout(push_constant, scalar) uniform P {
   uint64_t q, kcache, vcache, selPools, partOrOut, gate;
@@ -59,8 +67,48 @@ layout(push_constant, scalar) uniform P {
 // The halfs travel as packed 32-bit pairs (a half-float vector read from memory
 // compiles to one 16-bit load per element on this driver) and are only
 // reinterpreted where they are summed.
-shared uvec4 sK[2][4u + 4u * PAIR][32]; // two sets: one being summed, one being filled
+// Sizes from plain constants only: sized by a select on spec constants, these arrays cost the
+// kernel its 128-bit LDS reads and 64-bit writes (all 32-bit instead: 22.3 against 14.6 ms in
+// bench_qsa). An array a variant does not use is dropped from it.
+shared uvec4 sK[2][4u + 4u * PAIR][32]; // two sets: one being summed, one being filled (I8: the tail's only)
 shared uvec4 sV[2][4u + 4u * PAIR][32];
+// I8: a slot as the halfs' slot is (x: dims [4 slot, +4), y: dims [4 (slot + 32), +4)), in bytes,
+// and each cell's scale
+shared uvec2 sK8[2][4u + 4u * PAIR][32];
+shared float sKs[2][4u + 4u * PAIR];
+
+// A loader thread's 4 key values of a cell: I8 the bytes and (thread 0 of the cell) the scale,
+// else 4 halfs as two packed pairs.
+uvec2 kload(uint64_t kBase, uint64_t kSc, uint cellRow, uint tiP) {
+  if (I8)
+    return uvec2(KvW1(kBase + uint64_t(cellRow) * 256u).v[tiP], tiP == 0u ? floatBitsToUint(kv8_scale(kSc, cellRow)) : 0u);
+  if (KV8 != 0u)
+    return kv8_4(kBase, cellRow, tiP, kv8_scale(kSc, cellRow));
+  return V2U(kBase + uint64_t(cellRow) * 512u).v[tiP];
+}
+void kstore(uint set, uint c, uint tiP, uvec2 kp) {
+  if (I8) {
+    if (tiP < 32u) sK8[set][c][tiP].x = kp.x;
+    else sK8[set][c][tiP - 32u].y = kp.x;
+    if (tiP == 0u) sKs[set][c] = uintBitsToFloat(kp.y);
+  } else {
+    if (tiP < 32u) sK[set][c][tiP].xy = kp;
+    else sK[set][c][tiP - 32u].zw = kp;
+  }
+}
+void vstore(uint set, uint c, uint tiP, uvec2 vp) {
+  if (tiP < 32u) sV[set][c][tiP].xy = vp;
+  else sV[set][c][tiP - 32u].zw = vp;
+}
+// I8: the 8-lane sum of a cell's score from slot sub + 8 i of LDS cell (set, c)
+float score8(uint set, uint c, uint sub, int qa8[4], int qb8[4], float qs) {
+  int acc = 0;
+  [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+    uvec2 kk = sK8[set][c][sub + 8u * i];
+    acc = dpa(dpa(acc, int(kk.x), qa8[i]), int(kk.y), qb8[i]);
+  }
+  return subgroupClusteredAdd(float(acc) * qs, 8u) * sKs[set][c];
+}
 #define H4(w) f16vec4(unpackFloat2x16((w).x), unpackFloat2x16((w).y))
 shared uint sPools[32];
 
@@ -77,10 +125,11 @@ void dot2q(uvec4 kk, uvec2 qa2, uvec2 qb2, inout float pa, inout float pb) {
 // One pool of mode 2 from cells c0..c0+3 of LDS set `set` (the PAIR loop; the
 // one-pool loop in main has the same code written out).
 void pool2(uint set, uint c0, uint gq, uint sub, uint lane, vec4 qa[4], vec4 qb[4], uvec2 qah[4], uvec2 qbh[4],
-           inout vec4 o0, inout vec4 o1, inout float m, inout float l) {
+           int qa8[4], int qb8[4], float qs, inout vec4 o0, inout vec4 o1, inout float m, inout float l) {
   uvec4 vq4[4];
   float pa = 0.0, pb = 0.0;
-  if (DOT2Q != 0u)
+  if (I8) {
+  } else if (DOT2Q != 0u)
     [[unroll]] for (uint i = 0u; i < 4u; ++i) dot2q(sK[set][c0 + gq][sub + 8u * i], qah[i], qbh[i], pa, pb);
   else
   [[unroll]] for (uint i = 0u; i < 4u; ++i) {
@@ -96,7 +145,7 @@ void pool2(uint set, uint c0, uint gq, uint sub, uint lane, vec4 qa[4], vec4 qb[
     pa = fma(qa[i].w, float(b.y), pa);
     pb = fma(qb[i].w, float(d.y), pb);
   }
-  float r = subgroupClusteredAdd(pa + pb, 8u);
+  float r = I8 ? score8(set, c0 + gq, sub, qa8, qb8, qs) : subgroupClusteredAdd(pa + pb, 8u);
   [[unroll]] for (uint j = 0u; j < 4u; ++j) vq4[j] = sV[set][c0 + j][lane];
   float mNew = max(max(m, subgroupBroadcast(r, 0u)), max(max(subgroupBroadcast(r, 8u), subgroupBroadcast(r, 16u)), subgroupBroadcast(r, 24u)));
   float pl = exp(r - mNew);
@@ -141,6 +190,23 @@ void main() {
     qah[i] = uvec2(packFloat2x16(f16vec2(qa[i].xy)), packFloat2x16(f16vec2(qa[i].zw)));
     qbh[i] = uvec2(packFloat2x16(f16vec2(qb[i].xy)), packFloat2x16(f16vec2(qb[i].zw)));
   }
+  int qa8[4], qb8[4]; // I8: the same 32 values in 8 bits, with their scale
+  float qs = 0.0;
+  {
+    float mx = 0.0;
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+      vec4 a = abs(qa[i]), b = abs(qb[i]);
+      mx = max(mx, max(max(max(a.x, a.y), max(a.z, a.w)), max(max(b.x, b.y), max(b.z, b.w))));
+    }
+    qs = mx * (1.0 / 127.0);
+    float inv = mx > 0.0 ? 127.0 / mx : 0.0;
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+      ivec4 a = clamp(ivec4(round(qa[i] * inv)), ivec4(-127), ivec4(127));
+      ivec4 b = clamp(ivec4(round(qb[i] * inv)), ivec4(-127), ivec4(127));
+      qa8[i] = (a.x & 255) | ((a.y & 255) << 8) | ((a.z & 255) << 16) | (a.w << 24);
+      qb8[i] = (b.x & 255) | ((b.y & 255) << 8) | ((b.z & 255) << 16) | (b.w << 24);
+    }
+  }
 
   vec4 o0 = vec4(0.0), o1 = vec4(0.0);
   float m = -1e30, l = 0.0;
@@ -166,11 +232,11 @@ void main() {
       [[unroll]] for (uint h = 0u; h < 2u; ++h) {
         if (h < bCnt) {
           uint cellRow = sPools[h] * 4u + cIdxP; uint64_t cellOff = uint64_t(cellRow) * CELL;
-          uvec2 kp = KV8 != 0u ? kv8_4(kBase, cellRow, tiP, kv8_scale(kSc, cellRow)) : V2U(kBase + cellOff).v[tiP];
+          uvec2 kp = kload(kBase, kSc, cellRow, tiP);
           uvec2 vp = KV8 != 0u ? kv8_4(vBase, cellRow, tiP, kv8_scale(vSc, cellRow)) : V2U(vBase + cellOff).v[tiP];
           uint c = 4u * h + cIdxP;
-          if (tiP < 32u) { sK[0][c][tiP].xy = kp; sV[0][c][tiP].xy = vp; }
-          else { sK[0][c][tiP - 32u].zw = kp; sV[0][c][tiP - 32u].zw = vp; }
+          kstore(0u, c, tiP, kp);
+          vstore(0u, c, tiP, vp);
         }
       }
       for (uint bi = 0u; bi < bCnt; bi += 2u) {
@@ -181,18 +247,18 @@ void main() {
           nvp[h] = uvec2(0u);
           if (bi + 2u + h < bCnt) { // the next pair, stored after this pair's sums
             uint cellRow = sPools[bi + 2u + h] * 4u + cIdxP; uint64_t cellOff = uint64_t(cellRow) * CELL;
-            nkp[h] = KV8 != 0u ? kv8_4(kBase, cellRow, tiP, kv8_scale(kSc, cellRow)) : V2U(kBase + cellOff).v[tiP];
+            nkp[h] = kload(kBase, kSc, cellRow, tiP);
             nvp[h] = KV8 != 0u ? kv8_4(vBase, cellRow, tiP, kv8_scale(vSc, cellRow)) : V2U(vBase + cellOff).v[tiP];
           }
         }
         barrier(); // set `set` is complete and nobody still reads the other set
-        pool2(set, 0u, gq, sub, lane, qa, qb, qah, qbh, o0, o1, m, l);
-        if (bi + 1u < bCnt) pool2(set, 4u, gq, sub, lane, qa, qb, qah, qbh, o0, o1, m, l);
+        pool2(set, 0u, gq, sub, lane, qa, qb, qah, qbh, qa8, qb8, qs, o0, o1, m, l);
+        if (bi + 1u < bCnt) pool2(set, 4u, gq, sub, lane, qa, qb, qah, qbh, qa8, qb8, qs, o0, o1, m, l);
         [[unroll]] for (uint h = 0u; h < 2u; ++h) {
           if (bi + 2u + h < bCnt) {
             uint ns = set ^ 1u, c = 4u * h + cIdxP;
-            if (tiP < 32u) { sK[ns][c][tiP].xy = nkp[h]; sV[ns][c][tiP].xy = nvp[h]; }
-            else { sK[ns][c][tiP - 32u].zw = nkp[h]; sV[ns][c][tiP - 32u].zw = nvp[h]; }
+            kstore(ns, c, tiP, nkp[h]);
+            vstore(ns, c, tiP, nvp[h]);
           }
         }
       }
@@ -205,10 +271,10 @@ void main() {
     barrier();
     {
       uint cellRow = sPools[0] * 4u + cIdxP; uint64_t cellOff = uint64_t(cellRow) * CELL;
-      uvec2 kp = KV8 != 0u ? kv8_4(kBase, cellRow, tiP, kv8_scale(kSc, cellRow)) : V2U(kBase + cellOff).v[tiP];
+      uvec2 kp = kload(kBase, kSc, cellRow, tiP);
       uvec2 vp = KV8 != 0u ? kv8_4(vBase, cellRow, tiP, kv8_scale(vSc, cellRow)) : V2U(vBase + cellOff).v[tiP];
-      if (tiP < 32u) { sK[0][cIdxP][tiP].xy = kp; sV[0][cIdxP][tiP].xy = vp; }
-      else { sK[0][cIdxP][tiP - 32u].zw = kp; sV[0][cIdxP][tiP - 32u].zw = vp; }
+      kstore(0u, cIdxP, tiP, kp);
+      vstore(0u, cIdxP, tiP, vp);
     }
 
     for (uint bi = 0u; bi < bCnt; ++bi) {
@@ -217,7 +283,7 @@ void main() {
       uvec2 nkp = uvec2(0u), nvp = uvec2(0u);
       if (more) { // ask for the next pool now; it is stored after this pool's sums
         uint cellRow = sPools[bi + 1u] * 4u + cIdxP; uint64_t cellOff = uint64_t(cellRow) * CELL;
-        nkp = KV8 != 0u ? kv8_4(kBase, cellRow, tiP, kv8_scale(kSc, cellRow)) : V2U(kBase + cellOff).v[tiP];
+        nkp = kload(kBase, kSc, cellRow, tiP);
         nvp = KV8 != 0u ? kv8_4(vBase, cellRow, tiP, kv8_scale(vSc, cellRow)) : V2U(vBase + cellOff).v[tiP];
       }
       barrier(); // set `set` is complete and nobody still reads the other set
@@ -243,7 +309,8 @@ void main() {
         uvec4 vq4[4];
         if (BATCH_SOFTMAX == 2u) {
           float pa = 0.0, pb = 0.0;
-          if (DOT2Q != 0u)
+          if (I8) {
+          } else if (DOT2Q != 0u)
             [[unroll]] for (uint i = 0u; i < 4u; ++i) dot2q(sK[set][gq][sub + 8u * i], qah[i], qbh[i], pa, pb);
           else
           [[unroll]] for (uint i = 0u; i < 4u; ++i) {
@@ -259,7 +326,7 @@ void main() {
             pa = fma(qa[i].w, float(b.y), pa);
             pb = fma(qb[i].w, float(d.y), pb);
           }
-          float r = subgroupClusteredAdd(pa + pb, 8u);
+          float r = I8 ? score8(set, gq, sub, qa8, qb8, qs) : subgroupClusteredAdd(pa + pb, 8u);
           [[unroll]] for (uint j = 0u; j < 4u; ++j) vq4[j] = sV[set][j][lane];
           // The same max, rescale and weights as below, with two savings that
           // change no bit: the four weights in one exp (each 8-lane group holds
@@ -304,8 +371,8 @@ void main() {
       }
       if (more) {
         uint ns = set ^ 1u;
-        if (tiP < 32u) { sK[ns][cIdxP][tiP].xy = nkp; sV[ns][cIdxP][tiP].xy = nvp; }
-        else { sK[ns][cIdxP][tiP - 32u].zw = nkp; sV[ns][cIdxP][tiP - 32u].zw = nvp; }
+        kstore(ns, cIdxP, tiP, nkp);
+        vstore(ns, cIdxP, tiP, nvp);
       }
     }
     barrier();
