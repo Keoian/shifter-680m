@@ -379,7 +379,11 @@ Measured, and not worth the change:
   not the 3-4 bits of the experts, so keeping them as stored would free an eighth of their
   VRAM, about 170 MiB, and would need a 7-bit kernel family that does not exist. (An earlier
   version of this report assumed 3-4 bits and 0.8 GiB.)
-- **An 8-bit KV cache** would halve the 25 KiB a position. What that VRAM is worth was
+- **An 8-bit KV cache**: worth more at long contexts than the 27K measurement below suggests.
+  At 65,536 tokens, 750 MiB of VRAM taken from the experts (about what 8 bits would free there)
+  took expert reads from VRAM from 42.6% to 21.4% and writing from 46.4 to 37.9 tok/s (-18%), and
+  the reading step had to halve its chunks. Being built.
+- (Earlier:) **An 8-bit KV cache** would halve the 25 KiB a position. What that VRAM is worth was
   measured by taking it from the experts instead: 334 MiB less at 27K (the amount an 8-bit
   cache would free there) wrote 28.0 tok/s against 28.4 on the same three prompts, inside
   the noise. It would also allow contexts to about 230K, which PolyStrata serves today, and
