@@ -576,6 +576,82 @@ void Checkpoint::load_exl3_dir(const std::filesystem::path &dir) {
   };
   auto reg_i8 = [&](const std::string &name, const float *W, uint32_t N, uint32_t K) {
     std::vector<uint8_t> c, s;
+    // ENGINE_DENSE6=1: the delta net's projections in 6 bits. Rotated first as the
+    // input quantizer rotates the inputs (signs, then a normalised Hadamard
+    // transform in blocks of 512), which spreads a row's large weights over all
+    // of it: 30 dB signal to noise instead of 23 at 6 bits. The best clip of
+    // each row, codes that are multiples of 4, packed 16 to 12 bytes
+    // (src/shaders/i6.glsl). A quarter less to read in every step.
+    static const bool dense6 = [] { const char *e = std::getenv("ENGINE_DENSE6"); return e && e[0] == '1'; }();
+    if (dense6 && name.find("gdn.") != std::string::npos && K % 512 == 0) {
+      std::vector<uint16_t> sg(K);
+      uint32_t hsh = 2166136261u;
+      for (char ch : name) hsh = (hsh ^ uint8_t(ch)) * 16777619u;
+      for (uint32_t k = 0; k < K; ++k) {
+        hsh = hsh * 1664525u + 1013904223u;
+        sg[k] = (hsh >> 31) ? 0xBF80u : 0x3F80u; // bf16 -1 / +1
+      }
+      c.resize(size_t(N) * K);
+      s.resize(size_t(N) * 2);
+      const int step = 4, qmax = 31;
+      std::vector<float> rowBuf(K); // a row at a time: the loader runs many of these at once
+      for (uint32_t n = 0; n < N; ++n) {
+        float *r = rowBuf.data();
+        for (uint32_t k = 0; k < K; ++k) r[k] = W[size_t(n) * K + k] * (sg[k] == 0x3F80u ? 1.0f : -1.0f);
+        for (uint32_t k0 = 0; k0 < K; k0 += 512) fwht_inplace(r + k0, 512);
+        const float *row = r;
+        float amax = 0.0f;
+        for (uint32_t k = 0; k < K; ++k) amax = std::max(amax, std::fabs(row[k]));
+        float best = 1e30f, bestS = amax > 0.0f ? amax / float(qmax) : 1.0f;
+        for (int cc = 0; amax > 0.0f && cc < 14; ++cc) {
+          const float sc1 = amax * (1.0f - 0.05f * float(cc)) / float(qmax), inv = 1.0f / sc1;
+          float err = 0.0f;
+          for (uint32_t k = 0; k < K; ++k) {
+            const float d = row[k] - std::clamp(std::nearbyint(row[k] * inv), float(-qmax), float(qmax)) * sc1;
+            err += d * d;
+          }
+          if (err < best) best = err, bestS = sc1;
+        }
+        const uint16_t sb = f32_to_bf16(bestS / float(step));
+        std::memcpy(&s[size_t(n) * 2], &sb, 2);
+        const float inv = 1.0f / (bf16_to_f32(sb) * float(step));
+        for (uint32_t k = 0; k < K; ++k)
+          reinterpret_cast<int8_t *>(c.data())[size_t(n) * K + k] = int8_t(std::clamp(int(std::lrintf(row[k] * inv)), -qmax, qmax) * step);
+      }
+      std::vector<uint8_t> sgb(K * 2);
+      std::memcpy(sgb.data(), sg.data(), K * 2);
+      { // 16 codes to 12 bytes (src/shaders/i6.glsl)
+        std::vector<uint8_t> pk(size_t(N) * K / 4 * 3);
+        for (size_t g = 0; g < size_t(N) * K / 16; ++g) {
+          const uint8_t *b = c.data() + g * 16;
+          uint8_t *o = pk.data() + g * 12;
+          for (int k = 0; k < 4; ++k) {
+            o[k] = uint8_t((b[k] >> 4) | (b[4 + k] & 0xF0));
+            o[4 + k] = uint8_t((b[8 + k] >> 4) | (b[12 + k] & 0xF0));
+            o[8 + k] = uint8_t(((b[k] >> 2) & 3) | (((b[4 + k] >> 2) & 3) << 2) | (((b[8 + k] >> 2) & 3) << 4) |
+                               (((b[12 + k] >> 2) & 3) << 6));
+          }
+        }
+        c = std::move(pk);
+      }
+      store_owned(name + ".weight", std::move(c));
+      store_owned(name + ".scale_out", std::move(s));
+      store_owned(name + ".signs", std::move(sgb));
+      std::lock_guard<std::mutex> lk(mu);
+      Weight w;
+      w.name = name;
+      w.codec = Codec::I8;
+      w.n = N;
+      w.k = K;
+      w.core = name + ".weight";
+      w.outputScale = name + ".scale_out";
+      w.signs = name + ".signs";
+      w.rotated = true;
+      w.hadamardBlock = 512;
+      w.packed6 = true;
+      weights_[name] = std::move(w);
+      return;
+    }
     quantize_i8_channel(W, N, K, c, s);
     store_owned(name + ".weight", std::move(c));
     store_owned(name + ".scale_out", std::move(s));

@@ -165,6 +165,10 @@ int main(int argc, char **argv) try {
         lp = pm.prefill_logprobs(ids, tg);
       }
       for (size_t i = pplCtx / 2 - 1; i < lp.size(); ++i) nll -= lp[i], ++count;
+      if (const char *d = std::getenv("ENGINE_PPL_DUMP")) { // every token's log probability, float32 (last chunk)
+        std::ofstream f(d, std::ios::binary);
+        f.write(reinterpret_cast<const char *>(lp.data()), std::streamsize(lp.size() * 4));
+      }
       std::fprintf(stderr, "[%zu/%zu] ppl %.4f  (%.0f s)\n", ch + 1, chunks, std::exp(nll / double(count)),
                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }

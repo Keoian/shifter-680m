@@ -293,6 +293,8 @@ private:
   vk::Buffer expertColSum_;            // VRAM: int16 column sums of every expert (exl3_colsum.comp)
   int32_t expertSumCentre_ = 0;        // what was taken off them to fit
   uint64_t qwen4_col_sum(const sq::Weight &w) const;
+  vk::Buffer dense6Tmp_;               // VRAM: one 6-bit matrix as INT8, for the reading step
+  uint64_t dense6_unpack(const sq::Weight &w);
   void qwen4_make_col_sums(uint32_t nLayers);
   std::map<std::string, uint32_t> expertTblRow_; // trellis tensor -> first table row
   std::vector<vk::Buffer> expertVram_, expertHost_;

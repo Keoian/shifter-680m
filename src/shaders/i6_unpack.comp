@@ -1,0 +1,14 @@
+#version 460
+// 6-bit dense weights back to the INT8 rows of the reading step's GEMM (into a
+// buffer the size of one matrix, once a layer and chunk). An invocation a group
+// of 16 weights.
+#include "common.glsl"
+#include "i6.glsl"
+layout(local_size_x = 256) in;
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer V3U { uvec3 v[]; };
+layout(push_constant, scalar) uniform P { uint64_t src, dst; uint groups, pad_; } p;
+void main() {
+  uint g = gl_GlobalInvocationID.x;
+  if (g >= p.groups) return;
+  V4(p.dst).v[g] = i6_unpack(V3U(p.src).v[g]);
+}

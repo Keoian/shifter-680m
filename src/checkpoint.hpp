@@ -44,6 +44,7 @@ struct Weight {
   std::vector<Segment> segments;
   bool rotated = false; // signs -> normalized Hadamard -> input scale
   uint32_t hadamardBlock = 0;
+  bool packed6 = false; // I8 codes that are multiples of 4, 6 bits each in `core` (src/shaders/i6.glsl)
 };
 
 // A logical parameter's row slice of one weight.

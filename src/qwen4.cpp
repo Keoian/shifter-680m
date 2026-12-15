@@ -198,6 +198,11 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   for (uint32_t bt = 2; bt <= std::max(5u, max_verify()); ++bt) {
     pipe_["gemv_i8_b" + std::to_string(bt)] = mk((smallPf & 1u) ? "gemv_i8_b_pf" : "gemv_i8_b", sizeof(GemvI8BPush), {bt});
     pipe_["gemv_i8_bt" + std::to_string(bt)] = mk("gemv_i8_b_tile", sizeof(GemvI8BPush), {bt});
+    pipe_["gemv_i6_b" + std::to_string(bt)] = mk("gemv_i6_b_pf", sizeof(GemvI8BPush), {bt});
+    if (bt == 2) {
+      pipe_["gemv_i6"] = mk("gemv_i6", sizeof(GemvI8Push), {32u});
+      pipe_["i6_unpack"] = mk("i6_unpack", 24);
+    }
     pipe_["gemv_bf16_b" + std::to_string(bt)] = mk("gemv_bf16_b", sizeof(Bf16BatchedPush), {bt, 0u});
     if (hasCoop) {
       pipe_["attn_dec_b" + std::to_string(bt)] = mk("attn_dec_b", sizeof(AttnPush), {bt});
@@ -1150,6 +1155,10 @@ void Model::qwen4_place_experts() {
     auto [end, bytes] = take(cap);
     vk::Buffer h = gpu_.alloc_shared(bytes, "expert arena (host)", expertHostCached_);
     fill(next, end, h, static_cast<uint8_t *>(h.map), false, uint32_t(expertHost_.size()));
+    // The model file's pages that were just copied leave the working set now, not
+    // at the end: with every host arena in cached memory (the CPU's experts) the
+    // two together left 2.6 GB of RAM free during a load.
+    ck_.release_exl3_page_cache();
     expertHost_.push_back(h);
     next = end;
   }
@@ -1952,6 +1961,25 @@ void Model::qwen4_reset() {
   }
 }
 
+// A 6-bit weight's INT8 rows, for the GEMM of a reading step: unpacked into
+// dense6Tmp_, which holds one matrix (the delta net's input, 24 MiB). Other
+// weights: their own address.
+uint64_t Model::dense6_unpack(const sq::Weight &w) {
+  if (!w.packed6)
+    return addr(w.core);
+  const uint64_t bytes = w.n * w.k;
+  if (dense6Tmp_.size < bytes) {
+    if (dense6Tmp_.buffer)
+      throw sq::Error("dense6: the unpacking buffer is smaller than " + w.name);
+    dense6Tmp_ = gpu_.alloc(std::max<uint64_t>(bytes, uint64_t(12288) * 2048), "6-bit weights unpacked");
+  }
+  gpu_.barrier(); // the last user of the buffer is done
+  struct { uint64_t src, dst; uint32_t groups, pad; } u{addr(w.core), dense6Tmp_.address, uint32_t(bytes / 16), 0};
+  gpu_.dispatch(pipe_.at("i6_unpack"), u, (u.groups + 255) / 256); // at most 6,144 workgroups
+  gpu_.barrier();
+  return dense6Tmp_.address;
+}
+
 void Model::qwen4_linear(const std::string &name, uint64_t in, uint32_t T, uint64_t y,
                          uint32_t ldy, uint32_t split, uint64_t y2, uint32_t ldy2,
                          bool batchMode, bool verifyMode, bool inFp16, bool outFp16,
@@ -1960,6 +1988,7 @@ void Model::qwen4_linear(const std::string &name, uint64_t in, uint32_t T, uint6
   if (w.codec != sq::Codec::I8)
     throw sq::Error("qwen4_linear: expected I8 on " + name);
   const uint32_t K = uint32_t(w.k), N = uint32_t(w.n);
+  const uint64_t rowBytes = w.packed6 ? uint64_t(K) / 4 * 3 : K; // 6-bit rows: i6.glsl
   const uint32_t recStride = (K > 4096u) ? Rec8k : Rec4k;
   const uint64_t siAddr = unitInScale_.count(w.name) ? 0ull : addr(w.inputScale);
   const uint64_t signs = w.rotated ? addr(w.signs) : 0ull;
@@ -1973,12 +2002,12 @@ void Model::qwen4_linear(const std::string &name, uint64_t in, uint32_t T, uint6
     QuantPush q{in, signs, siAddr, 0, 0, 0, recs, K, xs, 0, 0, recStride};
     gpu_.dispatch(pipe_.at(qKey), q, T);
     gpu_.barrier();
-    const bool use16 = (K <= 512u);
-    const auto &gp = pipe_.at(use16 ? "gemv_i8_16" : "gemv_i8");
+    const bool use16 = (K <= 512u) && !w.packed6;
+    const auto &gp = pipe_.at(w.packed6 ? "gemv_i6" : use16 ? "gemv_i8_16" : "gemv_i8");
     const uint32_t rowsPerWg = use16 ? 8u : 4u;
     auto run = [&](uint64_t a, uint64_t b, uint64_t dst, uint32_t ld, uint64_t origin) {
       if (a >= b) return;
-      GemvI8Push g{addr(w.core) + a * K, recs, addr(w.outputScale) + a * 2,
+      GemvI8Push g{addr(w.core) + a * rowBytes, recs, addr(w.outputScale) + a * 2,
                    dst + (a - origin) * 4, 0, K, uint32_t(b - a), recStride, ld};
       gpu_.dispatch(gp, g, uint32_t((b - a + rowsPerWg - 1) / rowsPerWg), T);
     };
@@ -1992,10 +2021,10 @@ void Model::qwen4_linear(const std::string &name, uint64_t in, uint32_t T, uint6
     QuantPush q{in, signs, siAddr, 0, 0, 0, recs, K, xs, 0, 0, recStride};
     gpu_.dispatch(pipe_.at(qKey), q, T);
     gpu_.barrier();
-    const auto &gp = pipe_.at("gemv_i8_b" + std::to_string(T));
+    const auto &gp = pipe_.at((w.packed6 ? "gemv_i6_b" : "gemv_i8_b") + std::to_string(T));
     auto run = [&](uint64_t a, uint64_t b, uint64_t dst, uint32_t ld, uint64_t origin) {
       if (a >= b) return;
-      GemvI8BPush g{addr(w.core) + a * K, recs, addr(w.outputScale) + a * 2,
+      GemvI8BPush g{addr(w.core) + a * rowBytes, recs, addr(w.outputScale) + a * 2,
                     dst + (a - origin) * 4, K, uint32_t(b - a), recStride, ld};
       gpu_.dispatch(gp, g, uint32_t((b - a + 3) / 4));
     };
@@ -2013,10 +2042,11 @@ void Model::qwen4_linear(const std::string &name, uint64_t in, uint32_t T, uint6
   gpu_.dispatch(pipe_.at(qKey), q, T);
   gpu_.barrier();
 
+  const uint64_t core = dense6_unpack(w);
   struct { uint64_t a8, ucols; uint32_t T, K; } un{recs, ucols, T, K};
   gpu_.dispatch(pipe_.at(K > 4096u ? "outlier_union_8k" : "outlier_union"), un, 1);
   gpu_.barrier();
-  struct { uint64_t w, ucols, wu; uint32_t K, row0, rows; } ga{addr(w.core), ucols, wu, K, 0, N};
+  struct { uint64_t w, ucols, wu; uint32_t K, row0, rows; } ga{core, ucols, wu, K, 0, N};
   gpu_.dispatch(pipe_["outlier_gather"], ga, (N + 31u) / 32u, K / 32u);
   gpu_.barrier();
 
@@ -2027,7 +2057,7 @@ void Model::qwen4_linear(const std::string &name, uint64_t in, uint32_t T, uint6
   const uint32_t tm = use128 ? 128u : 64u;
   auto run = [&](uint64_t a, uint64_t b, uint64_t dst, uint32_t ld, uint64_t origin) {
     if (a >= b) return;
-    GemmPush g{addr(w.core), recs, addr(w.outputScale), dst, 0, 0, wu, 0,
+    GemmPush g{core, recs, addr(w.outputScale), dst, 0, 0, wu, 0,
                K, uint32_t(b - a), 0, uint32_t(a), T, ld, uint32_t(a - origin), N, 0};
     gpu_.dispatch(pipe_.at(gp), g, uint32_t((b - a + 127) / 128), (T + tm - 1) / tm, 1);
   };

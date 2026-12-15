@@ -127,6 +127,7 @@ void Model::batch_linear(const std::string &name, uint64_t in, uint32_t Tn, uint
   const bool shi4 = w.codec == sq::Codec::SHI4P;
   const uint64_t signs = w.rotated ? addr(w.signs) : 0;
   const uint64_t corr = shi4 ? addr(w.corrections) : 0;
+  const uint64_t core = isQwen4_ ? dense6_unpack(w) : addr(w.core);
   const uint64_t BA = batch_.address;
   const uint64_t recs = BA + boff_["recd"];
   uint32_t nseg = uint32_t(w.segments.size());
@@ -157,7 +158,7 @@ void Model::batch_linear(const std::string &name, uint64_t in, uint32_t Tn, uint
       struct { uint64_t a8, ucols; uint32_t T, K; } un{recs + uint64_t(s) * Tn * Rec, ucols, Tn, uint32_t(w.k)};
       gpu_.dispatch(pipe_["outlier_union"], un, 1);
       gpu_.barrier();
-      struct { uint64_t w, ucols, wu; uint32_t K, row0, rows; } ga{addr(w.core), ucols, wu, uint32_t(w.k),
+      struct { uint64_t w, ucols, wu; uint32_t K, row0, rows; } ga{core, ucols, wu, uint32_t(w.k),
                                                                     uint32_t(r0), uint32_t(r1 - r0)};
       gpu_.dispatch(pipe_["outlier_gather"], ga, uint32_t((r1 - r0 + 31) / 32), uint32_t(w.k / 32));
       gpu_.barrier();
@@ -167,7 +168,7 @@ void Model::batch_linear(const std::string &name, uint64_t in, uint32_t Tn, uint
     auto run = [&](uint64_t a, uint64_t b, uint64_t dst, uint32_t ld, uint64_t origin) {
       if (a >= b)
         return;
-      GemmPush g{addr(w.core), recs + uint64_t(s) * Tn * Rec, addr(w.outputScale), dst, 0, 0, shi4 ? corr : wu, 0,
+      GemmPush g{core, recs + uint64_t(s) * Tn * Rec, addr(w.outputScale), dst, 0, 0, shi4 ? corr : wu, 0,
                  uint32_t(w.k), uint32_t(b - a), 0, uint32_t(a), Tn, ld, uint32_t(a - origin),
                  uint32_t(r1 - r0), uint32_t(r0)};
       if (use128)
