@@ -450,6 +450,11 @@ Measured, and not worth the change:
   13.6 GB. The decode path's attention partials were sized by capacity (17 MiB at 131K, 34 at
   262K) though decode never uses more than 17 chunks; capped at 32, writing at 6K is 66.9 tok/s
   at capacity 262,144 against 67.1 at 131,072 (it was -2.5%).
+- **Sparse attention, two pools a barrier** (PAIR with mode 2; `ENGINE_QSA_PAIR=0` keeps one):
+  each pool summed as mode 2 sums it, in the same order, so the same bits with half the barriers
+  and a pair of pools requested a stage ahead. `bench_qsa`, 512 tokens at 27K: 8-bit cache 17.2
+  -> 16.3 ms, 16-bit 16.5 -> 16.2. Engine, alternating, same text: attention 9.10 -> 8.53 s on a
+  27K read (629/657 -> 666 tok/s), a writing round's attention 3.30 -> 3.18 ms.
 - **Every float-to-half conversion is round-toward-zero** on AMD's compiler here
   (`v_cvt_pkrtz_f16_f32`, also for `f16vec2()` and under `precise`): the 8-bit cache's decoded
   values sit up to one half ulp low (0.02% on average, against 0.4% and more from the 8 bits).

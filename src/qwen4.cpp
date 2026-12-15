@@ -390,10 +390,14 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   // 1: one softmax rescale a pool; 2: that, with a pool's four scores summed over
   // 8 lanes each (qwen4_qsa_attn_pf.comp). Only the pipelined kernel has them.
   const uint32_t qsaBatch = (qsaPf && qb && (qb[0] == '1' || qb[0] == '2')) ? uint32_t(qb[0] - '0') : 0u;
-  pipe_["q4_qsa_attn_dec"] = mk(qsaAttnSpv, sizeof(QsaAttnPush), {1u, 0u, qsaBatch});
+  // With mode 2: two pools a barrier (PAIR, same bits; 8-bit cache 17.2 -> 16.3 ms in
+  // bench_qsa). ENGINE_QSA_PAIR=0 keeps one.
+  const char *qpr = std::getenv("ENGINE_QSA_PAIR");
+  const uint32_t qsaPair = (qsaBatch == 2u && gpu_.info().amdProprietary && !(qpr && qpr[0] == '0')) ? 1u : 0u;
+  pipe_["q4_qsa_attn_dec"] = mk(qsaAttnSpv, sizeof(QsaAttnPush), {1u, 0u, qsaBatch, qsaPair});
   // One workgroup per (KV head, token): the exact sparse attention the decode
   // path uses, for prefill batches. See qsaExactPrefill_.
-  pipe_["q4_qsa_attn_pre_h"] = mk(qsaAttnSpv, sizeof(QsaAttnPush), {0u, 1u, qsaBatch});
+  pipe_["q4_qsa_attn_pre_h"] = mk(qsaAttnSpv, sizeof(QsaAttnPush), {0u, 1u, qsaBatch, qsaPair});
   {
     // The grouped sparse prefill (qwen4_qsa_union + qwen4_qsa_fa_rdna2) gives
     // wrong and run-to-run different results on the Radeon Pro 5500M with AMD's
@@ -407,8 +411,8 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
       qsaExactPrefill_ = std::strcmp(qp, "exact") == 0;
     if (kv8_) qsaExactPrefill_ = true; // the grouped kernels read the FP16 cache
   }
-  pipe_["q4_qsa_attn_pf"] = mk(qsaAttnSpv, sizeof(QsaAttnPush), {0u, 0u, qsaBatch});
-  pipe_["q4_qsa_attn_pf_h"] = mk(qsaAttnSpv, sizeof(QsaAttnPush), {0u, 1u, qsaBatch});
+  pipe_["q4_qsa_attn_pf"] = mk(qsaAttnSpv, sizeof(QsaAttnPush), {0u, 0u, qsaBatch, qsaPair});
+  pipe_["q4_qsa_attn_pf_h"] = mk(qsaAttnSpv, sizeof(QsaAttnPush), {0u, 1u, qsaBatch, qsaPair});
 
   // HC + PLE + MTP + MoE routing
   pipe_["q4_hc_replicate"] = mk("qwen4_hc_replicate", sizeof(HcReplicatePush));

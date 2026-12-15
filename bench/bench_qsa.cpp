@@ -105,11 +105,11 @@ int main(int argc, char **argv) {
     }
   }
   std::vector<uint16_t> out(size_t(T) * nh * 256);
-  std::vector<uint16_t> keep16(out.size());
+  std::vector<uint16_t> keep16(out.size()), keep8(out.size());
   for (int kv8 = 0; kv8 < 2; ++kv8) {
     gpu.set_kv8(kv8 != 0);
-    for (uint32_t mode = 0; mode < 3; ++mode) {
-      auto pl = gpu.pipeline(spv, sizeof(QsaAttnPush), {0u, 1u, mode});
+    for (uint32_t mode = 0; mode < 4; ++mode) { // mode 3: mode 2 with two pools a barrier (PAIR)
+      auto pl = gpu.pipeline(spv, sizeof(QsaAttnPush), {0u, 1u, mode < 3 ? mode : 2u, mode == 3 ? 1u : 0u});
       const vk::Buffer &K = kv8 ? K8 : K16;
       const uint64_t half = uint64_t(nkv) * cap * (kv8 ? 256 : 512);
       QsaAttnPush pp{Q.address, K.address, K.address + half, SEL.address, O.address, G.address, nh, nkv, pos0, cap, 1, topK, nh * 256};
@@ -136,7 +136,9 @@ int main(int argc, char **argv) {
         if (FILE *fo = std::fopen(fn.c_str(), "wb")) { std::fwrite(out.data(), 2, out.size(), fo); std::fclose(fo); }
       }
       if (!kv8 && mode == 2) keep16 = out;
-      if (kv8 && mode == 2) {
+      if (mode == 3) std::printf("   mode 3 against mode 2 (%s cache): %s\n", kv8 ? "8-bit" : "16-bit", out == (kv8 ? keep8 : keep16) ? "identical" : "DIFFERENT");
+      if (kv8 && mode == 2) keep8 = out;
+      if (kv8 && mode == 2 && false) {
         size_t nd = 0, firstT = ~size_t(0);
         std::vector<size_t> byTail(4, 0), tokTail(4, 0);
         for (size_t i = 0; i < out.size(); ++i)

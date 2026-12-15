@@ -37,6 +37,10 @@ layout(constant_id = 1) const uint OUT_FP16 = 0;
 // reads of a lane replace four full reductions; each product is one mixed
 // half-by-float FMA (no conversions).
 layout(constant_id = 2) const uint BATCH_SOFTMAX = 0;
+// 1 (with BATCH_SOFTMAX 2): two pools a barrier, two pools' cells requested a
+// stage ahead; each pool summed as mode 2 sums it, in the same order: the same
+// bits with half the barriers.
+layout(constant_id = 3) const uint PAIR = 0;
 
 layout(push_constant, scalar) uniform P {
   uint64_t q, kcache, vcache, selPools, partOrOut, gate;
@@ -50,10 +54,48 @@ layout(push_constant, scalar) uniform P {
 // The halfs travel as packed 32-bit pairs (a half-float vector read from memory
 // compiles to one 16-bit load per element on this driver) and are only
 // reinterpreted where they are summed.
-shared uvec4 sK[2][4][32]; // two sets: one being summed, one being filled
-shared uvec4 sV[2][4][32];
+shared uvec4 sK[2][4u + 4u * PAIR][32]; // two sets: one being summed, one being filled
+shared uvec4 sV[2][4u + 4u * PAIR][32];
 #define H4(w) f16vec4(unpackFloat2x16((w).x), unpackFloat2x16((w).y))
 shared uint sPools[32];
+
+// One pool of mode 2 from cells c0..c0+3 of LDS set `set` (the PAIR loop; the
+// one-pool loop in main has the same code written out).
+void pool2(uint set, uint c0, uint gq, uint sub, uint lane, vec4 qa[4], vec4 qb[4],
+           inout vec4 o0, inout vec4 o1, inout float m, inout float l) {
+  uvec4 vq4[4];
+  float pa = 0.0, pb = 0.0;
+  [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+    uvec4 kk = sK[set][c0 + gq][sub + 8u * i];
+    f16vec2 a = unpackFloat2x16(kk.x), b = unpackFloat2x16(kk.y);
+    f16vec2 c = unpackFloat2x16(kk.z), d = unpackFloat2x16(kk.w);
+    pa = fma(qa[i].x, float(a.x), pa);
+    pb = fma(qb[i].x, float(c.x), pb);
+    pa = fma(qa[i].y, float(a.y), pa);
+    pb = fma(qb[i].y, float(c.y), pb);
+    pa = fma(qa[i].z, float(b.x), pa);
+    pb = fma(qb[i].z, float(d.x), pb);
+    pa = fma(qa[i].w, float(b.y), pa);
+    pb = fma(qb[i].w, float(d.y), pb);
+  }
+  float r = subgroupClusteredAdd(pa + pb, 8u);
+  [[unroll]] for (uint j = 0u; j < 4u; ++j) vq4[j] = sV[set][c0 + j][lane];
+  float mNew = max(max(m, subgroupBroadcast(r, 0u)), max(max(subgroupBroadcast(r, 8u), subgroupBroadcast(r, 16u)), subgroupBroadcast(r, 24u)));
+  float pl = exp(r - mNew);
+  if (mNew != m) {
+    float alpha = exp(m - mNew);
+    o0 *= alpha;
+    o1 *= alpha;
+    l *= alpha;
+  }
+  [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+    float p_ = subgroupBroadcast(pl, j * 8u);
+    o0 = fma(vec4(p_), vec4(H4(vq4[j].xy)), o0);
+    o1 = fma(vec4(p_), vec4(H4(vq4[j].zw)), o1);
+    l += p_;
+  }
+  m = mNew;
+}
 
 void main() {
   uint kvh = gl_WorkGroupID.x;
@@ -95,6 +137,47 @@ void main() {
   // Process pools in batches of up to 32 (preload pool IDs into LDS)
   uint cIdxP = tid >> 6;          // 0..3: all 256 threads load 4 cells x 256 halfs (4 halfs/thread)
   uint tiP = tid & 63u;
+  if (PAIR != 0u && BATCH_SOFTMAX == 2u) {
+    for (uint pb = pStart; pb < pEnd; pb += 32u) {
+      uint bCnt = min(32u, pEnd - pb);
+      if (tid < bCnt) sPools[tid] = SEL.v[pb + tid];
+      barrier();
+      [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+        if (h < bCnt) {
+          uint cellRow = sPools[h] * 4u + cIdxP; uint64_t cellOff = uint64_t(cellRow) * CELL;
+          uvec2 kp = KV8 != 0u ? kv8_4(kBase, cellRow, tiP, kv8_scale(kSc, cellRow)) : V2U(kBase + cellOff).v[tiP];
+          uvec2 vp = KV8 != 0u ? kv8_4(vBase, cellRow, tiP, kv8_scale(vSc, cellRow)) : V2U(vBase + cellOff).v[tiP];
+          uint c = 4u * h + cIdxP;
+          if (tiP < 32u) { sK[0][c][tiP].xy = kp; sV[0][c][tiP].xy = vp; }
+          else { sK[0][c][tiP - 32u].zw = kp; sV[0][c][tiP - 32u].zw = vp; }
+        }
+      }
+      for (uint bi = 0u; bi < bCnt; bi += 2u) {
+        uint set = (bi >> 1u) & 1u;
+        uvec2 nkp[2], nvp[2];
+        [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+          nkp[h] = uvec2(0u);
+          nvp[h] = uvec2(0u);
+          if (bi + 2u + h < bCnt) { // the next pair, stored after this pair's sums
+            uint cellRow = sPools[bi + 2u + h] * 4u + cIdxP; uint64_t cellOff = uint64_t(cellRow) * CELL;
+            nkp[h] = KV8 != 0u ? kv8_4(kBase, cellRow, tiP, kv8_scale(kSc, cellRow)) : V2U(kBase + cellOff).v[tiP];
+            nvp[h] = KV8 != 0u ? kv8_4(vBase, cellRow, tiP, kv8_scale(vSc, cellRow)) : V2U(vBase + cellOff).v[tiP];
+          }
+        }
+        barrier(); // set `set` is complete and nobody still reads the other set
+        pool2(set, 0u, gq, sub, lane, qa, qb, o0, o1, m, l);
+        if (bi + 1u < bCnt) pool2(set, 4u, gq, sub, lane, qa, qb, o0, o1, m, l);
+        [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+          if (bi + 2u + h < bCnt) {
+            uint ns = set ^ 1u, c = 4u * h + cIdxP;
+            if (tiP < 32u) { sK[ns][c][tiP].xy = nkp[h]; sV[ns][c][tiP].xy = nvp[h]; }
+            else { sK[ns][c][tiP - 32u].zw = nkp[h]; sV[ns][c][tiP - 32u].zw = nvp[h]; }
+          }
+        }
+      }
+      barrier();
+    }
+  } else
   for (uint pb = pStart; pb < pEnd; pb += 32u) {
     uint bCnt = min(32u, pEnd - pb);
     if (tid < bCnt) sPools[tid] = SEL.v[pb + tid];
