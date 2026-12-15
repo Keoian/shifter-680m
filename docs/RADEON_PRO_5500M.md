@@ -270,8 +270,12 @@ Measured not to pay:
   fewer, each paying a whole tile's decode. Two ways out, both large: the few-token experts
   through the small-batch kernel (it would need an FP16-output epilogue like the GEMM's and a
   split tile list), or the experts of a whole 8,192-token pass in one GEMM (fuller tiles, but
-  the activation records would take about 300 MB more VRAM from the experts). About 2% of a
-  read at best. Bigger chunks, measured 2026-12-15: 4,096 tokens needs a 2,623 MiB scratch
+  the activation records would take about 300 MB more VRAM from the experts). Measured for the
+  first: a 64-token tile costs about 9.4 us an expert however few its tokens (decode floor;
+  `build/tried/bench_moegemm.cpp` at 2-16 tokens an expert), the verify kernel 4.4-7.8 us for
+  1-5 tokens and 12-16 us for 6-10 (two decode passes). Only the experts with 1-5 tokens (about
+  a fifth of them) would gain: about 0.3 s of a 27K read (0.7%), with that path's rounding. Not
+  built. Bigger chunks, measured 2026-12-15: 4,096 tokens needs a 2,623 MiB scratch
   buffer (over the 2 GiB limit); 3,072 reads 3.3% faster (6K 715 -> 739 tok/s, 27K 672 -> 694;
   the experts 11.5 -> 10.6 s at 27K) but writes 12% slower at 6K (72.4 -> 63.6) and 3% at 27K:
   the larger scratch takes the VRAM that holds experts while writing. The texts change with the
