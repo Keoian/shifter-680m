@@ -23,6 +23,9 @@ if "%ENGINE_CPU_MAX%"=="" set "ENGINE_CPU_MAX=3"
 rem The delta net's weights rotated and stored in 6 bits instead of 8: same coding test and perplexity,
 rem 240 MiB less to read a step and as much more VRAM for experts. 0 keeps 8 bits.
 if "%ENGINE_DENSE6%"=="" set "ENGINE_DENSE6=1"
+rem The attention cache in 8 bits a value instead of 16: same perplexity and coding test, half the VRAM
+rem for long contexts (+12% writing at 65K). Conversation snapshots stay in memory, not on disk. 0 keeps 16 bits.
+if "%ENGINE_KV8%"=="" set "ENGINE_KV8=1"
 if exist api-key.txt set /p SHIFTER_API_KEY=<api-key.txt
 set "SHIFTER_HOST=127.0.0.1"
 if not "%SHIFTER_API_KEY%"=="" set "SHIFTER_HOST=0.0.0.0"
