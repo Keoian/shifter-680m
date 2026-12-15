@@ -246,6 +246,12 @@ estimate from other code is not a measurement.
 
 Measured not to pay:
 
+- **A hyper-connection row split over four waves** (260 rows of 8,192, one row a workgroup
+  instead of one a wave): 3.03 -> 3.67 ms a round for the attention side, same text. The
+  synchronisation cost more than the waves won. Also measured and left: the CPU kernel with
+  its loops swapped so the sums stay in registers (no change), a cap on the CPU's rows
+  besides its experts (no change), 4 experts a layer on the CPU instead of 3 (0.4% slower),
+  and 6 CPU threads instead of 4 (3% faster a step, left at 4 for headroom on the laptop).
 - **The order of a step's experts.** The missing ones first (so that the bus works from the
   start): gate and up 12.4 -> 14.2 ms a round. Last: 14.5. In order, spread among the others,
   is best. (`ENGINE_HOST_FIRST=1`)
