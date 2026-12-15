@@ -271,7 +271,11 @@ Measured not to pay:
   through the small-batch kernel (it would need an FP16-output epilogue like the GEMM's and a
   split tile list), or the experts of a whole 8,192-token pass in one GEMM (fuller tiles, but
   the activation records would take about 300 MB more VRAM from the experts). About 2% of a
-  read at best.
+  read at best. Bigger chunks, measured 2026-12-15: 4,096 tokens needs a 2,623 MiB scratch
+  buffer (over the 2 GiB limit); 3,072 reads 3.3% faster (6K 715 -> 739 tok/s, 27K 672 -> 694;
+  the experts 11.5 -> 10.6 s at 27K) but writes 12% slower at 6K (72.4 -> 63.6) and 3% at 27K:
+  the larger scratch takes the VRAM that holds experts while writing. The texts change with the
+  chunk boundaries too. 2,048 stays.
 - **The prefill expert GEMM with 128-token tiles** (16 waves sharing one decoded weight tile,
   so an expert's weights are decoded once for every 128 of its tokens instead of 64;
   `build/tried/exl3_gemm_rdna2_t2.comp`, `bench_moegemm.cpp`): the same bits but slower at every
