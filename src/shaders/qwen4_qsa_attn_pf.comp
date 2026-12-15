@@ -41,6 +41,11 @@ layout(constant_id = 2) const uint BATCH_SOFTMAX = 0;
 // stage ahead; each pool summed as mode 2 sums it, in the same order: the same
 // bits with half the barriers.
 layout(constant_id = 3) const uint PAIR = 0;
+// 1 (with BATCH_SOFTMAX 2): the lane's 32 query values rounded to halves once,
+// and a key's dot product as fma(float(q.y), float(k.y), fma(float(q.x), float(k.x), s)),
+// which AMD's compiler makes one v_dot2_f32_f16: 16 instructions a pool and lane
+// instead of 32 v_fma_mix_f32. The queries lose their low bits.
+layout(constant_id = 4) const uint DOT2Q = 0;
 
 layout(push_constant, scalar) uniform P {
   uint64_t q, kcache, vcache, selPools, partOrOut, gate;
@@ -59,12 +64,25 @@ shared uvec4 sV[2][4u + 4u * PAIR][32];
 #define H4(w) f16vec4(unpackFloat2x16((w).x), unpackFloat2x16((w).y))
 shared uint sPools[32];
 
+// DOT2Q: a 16-byte K group (8 halves) against the lane's packed-half queries
+void dot2q(uvec4 kk, uvec2 qa2, uvec2 qb2, inout float pa, inout float pb) {
+  f16vec2 a = unpackFloat2x16(kk.x), b = unpackFloat2x16(kk.y), c = unpackFloat2x16(kk.z), d = unpackFloat2x16(kk.w);
+  f16vec2 q0 = unpackFloat2x16(qa2.x), q1 = unpackFloat2x16(qa2.y), r0 = unpackFloat2x16(qb2.x), r1 = unpackFloat2x16(qb2.y);
+  pa = fma(float(q0.y), float(a.y), fma(float(q0.x), float(a.x), pa));
+  pb = fma(float(r0.y), float(c.y), fma(float(r0.x), float(c.x), pb));
+  pa = fma(float(q1.y), float(b.y), fma(float(q1.x), float(b.x), pa));
+  pb = fma(float(r1.y), float(d.y), fma(float(r1.x), float(d.x), pb));
+}
+
 // One pool of mode 2 from cells c0..c0+3 of LDS set `set` (the PAIR loop; the
 // one-pool loop in main has the same code written out).
-void pool2(uint set, uint c0, uint gq, uint sub, uint lane, vec4 qa[4], vec4 qb[4],
+void pool2(uint set, uint c0, uint gq, uint sub, uint lane, vec4 qa[4], vec4 qb[4], uvec2 qah[4], uvec2 qbh[4],
            inout vec4 o0, inout vec4 o1, inout float m, inout float l) {
   uvec4 vq4[4];
   float pa = 0.0, pb = 0.0;
+  if (DOT2Q != 0u)
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) dot2q(sK[set][c0 + gq][sub + 8u * i], qah[i], qbh[i], pa, pb);
+  else
   [[unroll]] for (uint i = 0u; i < 4u; ++i) {
     uvec4 kk = sK[set][c0 + gq][sub + 8u * i];
     f16vec2 a = unpackFloat2x16(kk.x), b = unpackFloat2x16(kk.y);
@@ -116,9 +134,12 @@ void main() {
   // BATCH_SOFTMAX 2: this lane's 32 dims of Q, those of 16-byte groups sub, sub + 8, sub + 16, sub + 24
   const uint gq = lane >> 3u, sub = lane & 7u;
   vec4 qa[4], qb[4];
+  uvec2 qah[4], qbh[4]; // DOT2Q: the same as packed halves
   [[unroll]] for (uint i = 0u; i < 4u; ++i) {
     qa[i] = BATCH_SOFTMAX == 2u ? F4(qAddr).v[sub + 8u * i] * (1.0 / 16.0) : vec4(0.0);
     qb[i] = BATCH_SOFTMAX == 2u ? F4(qAddr).v[sub + 8u * i + 32u] * (1.0 / 16.0) : vec4(0.0);
+    qah[i] = uvec2(packFloat2x16(f16vec2(qa[i].xy)), packFloat2x16(f16vec2(qa[i].zw)));
+    qbh[i] = uvec2(packFloat2x16(f16vec2(qb[i].xy)), packFloat2x16(f16vec2(qb[i].zw)));
   }
 
   vec4 o0 = vec4(0.0), o1 = vec4(0.0);
@@ -165,8 +186,8 @@ void main() {
           }
         }
         barrier(); // set `set` is complete and nobody still reads the other set
-        pool2(set, 0u, gq, sub, lane, qa, qb, o0, o1, m, l);
-        if (bi + 1u < bCnt) pool2(set, 4u, gq, sub, lane, qa, qb, o0, o1, m, l);
+        pool2(set, 0u, gq, sub, lane, qa, qb, qah, qbh, o0, o1, m, l);
+        if (bi + 1u < bCnt) pool2(set, 4u, gq, sub, lane, qa, qb, qah, qbh, o0, o1, m, l);
         [[unroll]] for (uint h = 0u; h < 2u; ++h) {
           if (bi + 2u + h < bCnt) {
             uint ns = set ^ 1u, c = 4u * h + cIdxP;
@@ -222,6 +243,9 @@ void main() {
         uvec4 vq4[4];
         if (BATCH_SOFTMAX == 2u) {
           float pa = 0.0, pb = 0.0;
+          if (DOT2Q != 0u)
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) dot2q(sK[set][gq][sub + 8u * i], qah[i], qbh[i], pa, pb);
+          else
           [[unroll]] for (uint i = 0u; i < 4u; ++i) {
             uvec4 kk = sK[set][gq][sub + 8u * i];
             f16vec2 a = unpackFloat2x16(kk.x), b = unpackFloat2x16(kk.y);

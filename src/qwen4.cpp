@@ -53,6 +53,7 @@ struct TopkPush { uint64_t logits, sel, wts; uint32_t E, K; };
 struct H512Push { uint64_t x, signs, y; uint32_t K; };
 struct QuantMoePush { uint64_t x, signs, scaleIn, sel, scaleMap, pos, out_; uint32_t K, E, outStride; };
 struct GroupPush { uint64_t sel, cnt, off, tok, exp, pos, ind, tiles; uint32_t T, K, E, gxGu, gxDn, tm; };
+struct GroupSPush { GroupPush g; uint64_t small, sind; };
 // cpuBox_: the request's number, its header, the codes and the sums of each stage
 constexpr uint64_t CpuZeroOff = 1024, CpuBadOff = 2048, CpuHeaderOff = 4096, CpuCodesGuOff = 8192,
                    CpuCodesDnOff = CpuCodesGuOff + uint64_t(cpux::MaxRows) * 4096, CpuSumsGuOff = CpuCodesDnOff + uint64_t(cpux::MaxRows) * 512,
@@ -309,6 +310,14 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
         for (uint32_t u = 0; u < 2; ++u) // 1: with the experts' column sums
           pipe_["exl3_moe_" + sb + (u ? "_u" : "_s")] = mk("exl3_gemv_moe_pf", sizeof(Exl3MoePush), {b, std::min(moePass, 5u), u});
         pipe_["exl3_colsum_" + sb] = mk("exl3_colsum", sizeof(Exl3ColSumPush), {b});
+        // Prefill's experts of 1-5 tokens through this kernel (half outputs) instead of
+        // 64-token GEMM tiles, which cost a whole decode however few tokens they hold
+        // (group_s lists them). Opt-in while measured: ENGINE_MOE_SMALL=1.
+        const char *ms = std::getenv("ENGINE_MOE_SMALL");
+        if (gpu_.info().amdProprietary && !hasCoop && ms && ms[0] == '1') {
+          pipe_["exl3_moe_" + sb + "_sh"] = mk("exl3_gemv_moe_pf", sizeof(Exl3MoePush), {b, 5u, 0u, 1u});
+          pipe_["group_s"] = mk("group_s", sizeof(GroupSPush), {5u});
+        }
       }
       pipe_["exl3_gemv_b2_" + sb + "_r1"] = mk("exl3_gemv_b", sizeof(Exl3GemvBPush), {b, 2u, 1u, 0u, 2u});
       if (hasCoop) {
@@ -426,10 +435,14 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   // bench_qsa). ENGINE_QSA_PAIR=0 keeps one.
   const char *qpr = std::getenv("ENGINE_QSA_PAIR");
   const uint32_t qsaPair = (qsaBatch == 2u && gpu_.info().amdProprietary && !(qpr && qpr[0] == '0')) ? 1u : 0u;
-  pipe_["q4_qsa_attn_dec"] = mk(qsaAttnSpv, sizeof(QsaAttnPush), {1u, 0u, qsaBatch, qsaPair});
+  // With mode 2: the queries as halves and the key products by v_dot2_f32_f16 (DOT2Q;
+  // 8-bit cache 16.5 -> 15.6 ms in bench_qsa). ENGINE_QSA_DOT2Q=0 off.
+  const char *qd2 = std::getenv("ENGINE_QSA_DOT2Q");
+  const uint32_t qsaDot2q = (qsaBatch == 2u && gpu_.info().amdProprietary && !(qd2 && qd2[0] == '0')) ? 1u : 0u;
+  pipe_["q4_qsa_attn_dec"] = mk(qsaAttnSpv, sizeof(QsaAttnPush), {1u, 0u, qsaBatch, qsaPair, qsaDot2q});
   // One workgroup per (KV head, token): the exact sparse attention the decode
   // path uses, for prefill batches. See qsaExactPrefill_.
-  pipe_["q4_qsa_attn_pre_h"] = mk(qsaAttnSpv, sizeof(QsaAttnPush), {0u, 1u, qsaBatch, qsaPair});
+  pipe_["q4_qsa_attn_pre_h"] = mk(qsaAttnSpv, sizeof(QsaAttnPush), {0u, 1u, qsaBatch, qsaPair, qsaDot2q});
   {
     // The grouped sparse prefill (qwen4_qsa_union + qwen4_qsa_fa_rdna2) gives
     // wrong and run-to-run different results on the Radeon Pro 5500M with AMD's
@@ -443,8 +456,8 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
       qsaExactPrefill_ = std::strcmp(qp, "exact") == 0;
     if (kv8_) qsaExactPrefill_ = true; // the grouped kernels read the FP16 cache
   }
-  pipe_["q4_qsa_attn_pf"] = mk(qsaAttnSpv, sizeof(QsaAttnPush), {0u, 0u, qsaBatch, qsaPair});
-  pipe_["q4_qsa_attn_pf_h"] = mk(qsaAttnSpv, sizeof(QsaAttnPush), {0u, 1u, qsaBatch, qsaPair});
+  pipe_["q4_qsa_attn_pf"] = mk(qsaAttnSpv, sizeof(QsaAttnPush), {0u, 0u, qsaBatch, qsaPair, qsaDot2q});
+  pipe_["q4_qsa_attn_pf_h"] = mk(qsaAttnSpv, sizeof(QsaAttnPush), {0u, 1u, qsaBatch, qsaPair, qsaDot2q});
 
   // HC + PLE + MTP + MoE routing
   pipe_["q4_hc_replicate"] = mk("qwen4_hc_replicate", sizeof(HcReplicatePush));
@@ -2003,6 +2016,8 @@ void Model::qwen4_alloc_batch() {
   region("actExp", c.experts * 4);
   region("tiles", (c.experts + (B * E) / 64 + 64) * 4);
   region("ind", 24 * 4);
+  region("smallExp", uint64_t(c.experts) * 4);
+  region("sind", 8 * 4);
   region("cpuRows", cpux::MaxRows * 4);
   region("cpuBad", 8);
   region("cpuChk", std::getenv("ENGINE_CPU_CHECK") ? uint64_t(MaxVerify) * c.topK * std::max(2 * c.expertFf, c.hidden) * 4 : 4);
@@ -2878,7 +2893,15 @@ void Model::qwen4_layer_batch(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t g
   const uint32_t gxDn = (H + 127) / 128;
   GroupPush gr{R("sel"), R("cnt"), R("off"), R("rtok"), R("rexp"), R("pos"), R("ind"), R("tiles"),
                Tn, E, c.experts, gxGu, gxDn, moeTm};
-  gpu_.dispatch(pipe_["group"], gr, 1);
+  const bool moeSmall = isExl3Moe && !use128 && pipe_.count("group_s") &&
+                        pipe_.count("exl3_moe_" + std::to_string(gw.exl3Bits) + "_sh") &&
+                        pipe_.count("exl3_moe_" + std::to_string(dw.exl3Bits) + "_sh");
+  if (moeSmall) {
+    GroupSPush gs{gr, R("smallExp"), R("sind")};
+    gpu_.dispatch(pipe_["group_s"], gs, 1);
+  } else {
+    gpu_.dispatch(pipe_["group"], gr, 1);
+  }
   struct { uint64_t w, ucols, wu; uint32_t K, row0, rows; } gaSg{addr(sgw.core), R("ucols"), R("wu"), H, 0, 2 * F};
   gpu_.dispatch(pipe_["outlier_gather"], gaSg, (2 * F + 31u) / 32u, H / 32u);
   gpu_.barrier();
@@ -2905,6 +2928,15 @@ void Model::qwen4_layer_batch(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t g
     Exl3GemmPush uu{addr(uw.core), receU, addr(uw.svh), R("gu"), R("cnt"), R("off"), R("tiles"),
                     H, F, gStrideB, Exl3Rec2k, 2 * F, F};
     gpu_.dispatch_indirect(pipe_.at(gmG), uu, batch_, boff_["ind"]);
+    if (moeSmall) {
+      const auto &sp = pipe_.at("exl3_moe_" + std::to_string(gw.exl3Bits) + "_sh");
+      Exl3MoePush sg{addr(gw.core), receG, addr(gw.svh), R("gu"), R("smallExp"), R("cnt"), R("off"), 0ull,
+                     H, F, gStrideB, Exl3Rec2k, 2 * F, 0u, 0};
+      gpu_.dispatch_indirect(sp, sg, batch_, boff_["sind"]);
+      Exl3MoePush su{addr(uw.core), receU, addr(uw.svh), R("gu"), R("smallExp"), R("cnt"), R("off"), 0ull,
+                     H, F, gStrideB, Exl3Rec2k, 2 * F, F, 0};
+      gpu_.dispatch_indirect(sp, su, batch_, boff_["sind"]);
+    }
     {
       const bool sg128 = gpu_.info().cooperativeMatrix && (Tn >= 128u);
       const uint32_t tm = sg128 ? 128u : 64u;
@@ -2931,6 +2963,11 @@ void Model::qwen4_layer_batch(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t g
     Exl3GemmPush dn{addr(dw.core), R("rece"), addr(dw.svh), R("yd"), R("cnt"), R("off"), R("tiles"),
                     F, H, dStrideB, Exl3Rec512, H, 0u};
     gpu_.dispatch_indirect(pipe_.at(gmD), dn, batch_, boff_["ind"] + 12);
+    if (moeSmall) {
+      Exl3MoePush sd{addr(dw.core), R("rece"), addr(dw.svh), R("yd"), R("smallExp"), R("cnt"), R("off"), 0ull,
+                     F, H, dStrideB, Exl3Rec512, H, 0u, 0};
+      gpu_.dispatch_indirect(pipe_.at("exl3_moe_" + std::to_string(dw.exl3Bits) + "_sh"), sd, batch_, boff_["sind"] + 12);
+    }
     {
       const bool sd128 = gpu_.info().cooperativeMatrix && (Tn >= 128u);
       const uint32_t tm = sd128 ? 128u : 64u;

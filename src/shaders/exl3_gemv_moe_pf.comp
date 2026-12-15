@@ -22,6 +22,9 @@ layout(constant_id = 1) const uint MAX_N = 5;  // most tokens in one pass, 2..5 
 
 
 layout(constant_id = 2) const uint UNSIGNED_ = 1;
+// 1: the outputs as halves (prefill's few-token experts, which write where
+// exl3_gemm_rdna2 would: rows of outStride halves).
+layout(constant_id = 3) const uint OUT_FP16 = 0;
 
 layout(push_constant, scalar) uniform P {
   uint64_t trellis, a_rec, svh, out_, actExp, cntBuf, offBuf, colSum;
@@ -119,8 +122,10 @@ void main() {
         [[unroll]] for (uint w = 0u; w < 4u; ++w)
           v += uintBitsToFloat(uvec4(s_red[t][w][base4], s_red[t][w][base4 + 1u], s_red[t][w][base4 + 2u], s_red[t][w][base4 + 3u]));
       }
-      uint64_t outPtr = p.out_ + (uint64_t(slot) * uint64_t(p.outStride) + uint64_t(p.outColOff) + uint64_t(nb0 * 16u)) * 4u;
-      F4(outPtr).v[lane] = exl3_finish(v, lane, svp);
+      uint64_t outIdx = uint64_t(slot) * uint64_t(p.outStride) + uint64_t(p.outColOff) + uint64_t(nb0 * 16u);
+      vec4 r = exl3_finish(v, lane, svp);
+      if (OUT_FP16 != 0u) V2U(p.out_ + outIdx * 2u).v[lane] = uvec2(packHalf2x16(r.xy), packHalf2x16(r.zw));
+      else F4(p.out_ + outIdx * 4u).v[lane] = r;
     }
     done += n;
     if (done < nTok) barrier();

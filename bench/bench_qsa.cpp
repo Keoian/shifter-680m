@@ -109,7 +109,9 @@ int main(int argc, char **argv) {
   for (int kv8 = 0; kv8 < 2; ++kv8) {
     gpu.set_kv8(kv8 != 0);
     for (uint32_t mode = 0; mode < 4; ++mode) { // mode 3: mode 2 with two pools a barrier (PAIR)
-      auto pl = gpu.pipeline(spv, sizeof(QsaAttnPush), {0u, 1u, mode < 3 ? mode : 2u, mode == 3 ? 1u : 0u});
+      // QSA_DOT2Q=1: modes 2 and 3 with the queries as halves and v_dot2 products (constant 4)
+      static const uint32_t dot2q = std::getenv("QSA_DOT2Q") ? uint32_t(std::atoi(std::getenv("QSA_DOT2Q"))) : 0u;
+      auto pl = gpu.pipeline(spv, sizeof(QsaAttnPush), {0u, 1u, mode < 3 ? mode : 2u, mode == 3 ? 1u : 0u, mode >= 2 ? dot2q : 0u});
       const vk::Buffer &K = kv8 ? K8 : K16;
       const uint64_t half = uint64_t(nkv) * cap * (kv8 ? 256 : 512);
       QsaAttnPush pp{Q.address, K.address, K.address + half, SEL.address, O.address, G.address, nh, nkv, pos0, cap, 1, topK, nh * 256};

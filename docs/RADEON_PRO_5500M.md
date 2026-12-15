@@ -298,6 +298,12 @@ Measured not to pay:
   0.45 ms at 27K, 2.33 -> 1.00 ms at 65K (linear in the context). Other summing order: over
   the 65K text through the writing path (`--ppl-verify 4`) 1.3998 against 1.4005 (-0.0005 +/-
   0.0006 nats a token); same texts at 6K and 27K.
+- **Sparse attention's key products on `v_dot2_f32_f16`** (`qwen4_qsa_attn_pf` DOT2Q with mode 2,
+  `ENGINE_QSA_DOT2Q=0` off): the lane's 32 query values rounded to halves once a token, a
+  key's dot product 16 v_dot2 a pool and lane instead of 32 v_fma_mix. `bench_qsa` 8-bit cache
+  16.5 -> 15.6 ms (error against doubles rms 6.3e-4 -> 7.0e-4); engine, alternating: attention
+  of a 27K read 8.38 -> 7.94 s (662/677 -> 685 tok/s), 6K 718 -> 726 tok/s. Over the 65K text
+  1.3998 against 1.4003 (-0.0003 +/- 0.0005 nats a token).
 - **The prefill pool scorer on `v_dot2_f32_f16`** (`qwen4_qsa_score_tile` DOT2, `ENGINE_QSA_TILE_DOT2=0`
   off): the query and key slices stay packed halves in LDS and each pair of products is one
   instruction (1,024 v_dot2 where there were 2,048 FMAs). Scores of a 27K read 710 -> 437 ms,
