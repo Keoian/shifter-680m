@@ -866,6 +866,23 @@ void Model::qwen4_upload_weights() {
       gpu_.upload(arenas_[pl.arena], pl.off, b.data, b.size);
     }
   }
+  // The 6-bit weights' unpacking buffer (dense6_unpack) in VRAM before the experts take it:
+  // allocated on first use it landed in host memory, and a reading step's GEMM read it over
+  // the bus (27K tokens: 46 -> 53 s).
+  {
+    const auto &c = ck_.config();
+    uint64_t most = 0;
+    for (uint32_t i = 0; i < c.layers; ++i)
+      for (const char *t : {"query", "output"}) {
+        const sq::Weight &w = ck_.weight(T4(i) + (c.fullAttention[i] ? "attention." : "gdn.") + t);
+        if (w.packed6) most = std::max<uint64_t>(most, w.n * w.k);
+      }
+    if (most) {
+      dense6Tmp_ = gpu_.alloc_local(most, "6-bit weights unpacked", 0);
+      if (!dense6Tmp_.buffer)
+        std::fprintf(stderr, "dense6: no VRAM for the unpacking buffer; reading steps will be slow\n");
+    }
+  }
   if (expertTable_)
     qwen4_place_experts();
   ck_.release_exl3_page_cache();
@@ -1973,7 +1990,7 @@ uint64_t Model::dense6_unpack(const sq::Weight &w) {
   if (dense6Tmp_.size < bytes) {
     if (dense6Tmp_.buffer)
       throw sq::Error("dense6: the unpacking buffer is smaller than " + w.name);
-    dense6Tmp_ = gpu_.alloc(std::max<uint64_t>(bytes, uint64_t(12288) * 2048), "6-bit weights unpacked");
+    dense6Tmp_ = gpu_.alloc(bytes, "6-bit weights unpacked"); // normally done before the experts are placed
   }
   gpu_.barrier(); // the last user of the buffer is done
   struct { uint64_t src, dst; uint32_t groups, pad; } u{addr(w.core), dense6Tmp_.address, uint32_t(bytes / 16), 0};
