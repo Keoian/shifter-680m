@@ -396,6 +396,15 @@ Measured, and not worth the change:
   21.7 -> 16.5 ms (8-bit) for 512 tokens at 27K. In the engine, alternating: attention 11.85 ->
   9.13 s on a 27K read (578/619 -> 658 tok/s), a writing round's attention 3.61 -> 3.01 ms; over
   the 65K text +0.0002 +/- 0.0005 nats a token against mode 1.
+- **262,144 positions** (the start script's capacity now; the 8-bit cache makes it fit): a
+  262,144-token text (27 distinct PolyStrata source files) scored with its whole context against
+  its second half alone, 16K blocks from 131K to 262K: -0.182, -0.078, -0.039, -0.042, -0.021,
+  -0.028, -0.014, -0.014 nats a token (the first half helps to the end). A 245,760-token prompt
+  reads at 486 tok/s (506 s; the KV cache takes the second expert stage and the layer-major
+  store) and writes at 24.6 tok/s (13.8-49% of expert reads from VRAM); RAM free at least
+  13.6 GB. The decode path's attention partials were sized by capacity (17 MiB at 131K, 34 at
+  262K) though decode never uses more than 17 chunks; capped at 32, writing at 6K is 66.9 tok/s
+  at capacity 262,144 against 67.1 at 131,072 (it was -2.5%).
 - **Every float-to-half conversion is round-toward-zero** on AMD's compiler here
   (`v_cvt_pkrtz_f16_f32`, also for `f16vec2()` and under `precise`): the 8-bit cache's decoded
   values sit up to one half ulp low (0.02% on average, against 0.4% and more from the 8 bits).

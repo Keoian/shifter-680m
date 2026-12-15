@@ -498,7 +498,10 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   region("iqr", 4 * 128 * 2);
   region("qsa_scores", uint64_t(maxPools) * 4);
   region("qsa_sel", uint64_t(QsaTopPools) * 4);
-  region("part", uint64_t(c.heads) * maxChunks * 258 * 4);
+  // Decode only (verify and batches use their own): dense attention up to 2,051
+  // positions is 17 chunks of 128, sparse 16 chunks of 32 pools, whatever the
+  // capacity. Sized by capacity it was 17 MiB of VRAM at 131,072 positions.
+  region("part", uint64_t(c.heads) * std::min<uint32_t>(maxChunks, 32u) * 258 * 4);
   region("attn_o", c.heads * 256 * 4);
   region("tmp", H * 4);
   region("rlog", (c.experts + 1) * 4);
@@ -570,7 +573,7 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
                  "qwen4: %u layers (%u GDN + %u QSA%s), resident %.2f GiB, state %.1f MiB, kv %.1f MiB (%u pos%s)\n",
                  c.layers, gdnLayers, attnLayers, mtpEnabled_ ? " + MTP" : "",
                  gpu_.allocated() / 1073741824.0, state_.size / 1048576.0,
-                 (uint64_t(qsaLayers_) * c.kvHeads * opt_.capacity * 256 * 2 * 2 + qsaRawK_.size + qsaPooledK_.size) / 1048576.0, opt_.capacity,
+                 (uint64_t(qsaLayers_) * c.kvHeads * opt_.capacity * kvElemBytes_ * 2 + kvScale_.size + qsaRawK_.size + qsaPooledK_.size) / 1048576.0, opt_.capacity,
                  kv_sparse() ? (kvLayer_.empty() ? ", sparse paged" : ", sparse paged, one buffer a layer") : "");
 }
 
