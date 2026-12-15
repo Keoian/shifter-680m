@@ -276,15 +276,24 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
     // single-token kernel. A lane loads both words its codes span, no shuffles.
     const char *d3 = std::getenv("ENGINE_DIRECT3");
     const uint32_t direct = (d3 && d3[0]) ? uint32_t(std::atoi(d3)) : gpu_.info().amdProprietary ? 3u : 0u;
+    // The head's step counter made wave-uniform (UNI_KT; same bits; 5 tokens 4.00 -> 3.63 ms
+    // in bench_head). ENGINE_HEAD_UNI=0 off.
+    const char *hu = std::getenv("ENGINE_HEAD_UNI");
+    const uint32_t headUni = (gpu_.info().amdProprietary && !(hu && hu[0] == '0')) ? 1u : 0u;
     for (uint32_t b : {3u, 4u, 5u}) {
       std::string sb = std::to_string(b);
       pipe_["exl3_gemv_" + sb + "_r0"] = mk("exl3_gemv", sizeof(Exl3GemvPush), {b, 0u, 0u, 1u, (direct >> 2) & 1u});
       pipe_["exl3_gemv_" + sb + "_r1"] = mk("exl3_gemv", sizeof(Exl3GemvPush), {b, 1u, 0u, 1u, (direct >> 2) & 1u});
       for (uint32_t ft = 2; ft <= std::max(5u, max_verify()); ++ft) {
         std::string sft = std::to_string(ft);
-        uint32_t nwB = (ft >= 5u) ? 4u : 2u; // N_WAVES=2 gives exact 5 full-wave loads for T=2..4; 4 caps VGPRs at T=5!
+        // N_WAVES 2 for T = 2..4; at T = 5, 4 capped the registers on other cards, but on
+        // AMD's own driver 2 is faster (the head for 5 tokens 4.34 -> 3.95 ms, bench_head;
+        // the K split differs, so the logits round differently). ENGINE_HEAD_WAVES5=2/4.
+        static const char *hw5 = std::getenv("ENGINE_HEAD_WAVES5");
+        const uint32_t nw5 = (hw5 && hw5[0]) ? uint32_t(std::atoi(hw5)) : gpu_.info().amdProprietary ? 2u : 4u;
+        uint32_t nwB = (ft >= 5u) ? nw5 : 2u;
         pipe_["exl3_gemv_bt" + sft + "_" + sb + "_r1"] =
-            mk("exl3_gemv_b", sizeof(Exl3GemvBPush), {b, ft, 1u, 1u, nwB, (direct >> 1) & 1u});
+            mk("exl3_gemv_b", sizeof(Exl3GemvBPush), {b, ft, 1u, 1u, nwB, (direct >> 1) & 1u, headUni});
       }
     }
     for (uint32_t b : {3u, 4u}) {

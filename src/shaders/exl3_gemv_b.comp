@@ -18,6 +18,7 @@ layout(constant_id = 3) const uint FIXED_T = 0;  // 1 = dense/lm_head exact MAX_
 // them from two other lanes (two LDS permutes and their index arithmetic a tile).
 layout(constant_id = 5) const uint DIRECT3 = 0;
 layout(constant_id = 4) const uint N_WAVES = 2;  // 1, 2, or 4 (K_WAVES = 4 / N_WAVES)
+layout(constant_id = 6) const uint UNI_KT = 0;   // 1: the fixed-T loop's counter made uniform (AMD's driver)
 
 layout(push_constant, scalar) uniform P {
   uint64_t trellis, a_rec, svh, out_, actExp, cntBuf, offBuf;
@@ -115,6 +116,10 @@ void main() {
   uint clampL24 = min(lane, 23u);
 
   if (FIXED_T != 0u) {
+    // UNI_KT: the step counter as the wave-uniform value it is, so the activations'
+    // addresses are scalar (the compiler kept kt in a vector register and spent a
+    // pair of 64-bit vector adds on each of the 2 x T activation loads of a step).
+    const uint kt0 = UNI_KT != 0u ? subgroupBroadcastFirst(kWave) : kWave;
     ivec2 acc1[MAX_T][TILES_W], acc2[MAX_T][TILES_W];
     [[unroll]] for (uint t = 0u; t < MAX_T; ++t) {
       [[unroll]] for (uint ni = 0u; ni < TILES_W; ++ni) {
@@ -123,7 +128,7 @@ void main() {
       }
     }
 
-    for (uint kt = kWave; kt < KT; kt += K_WAVES) {
+    for (uint kt = kt0; kt < KT; kt += K_WAVES) {
       int a1p[MAX_T], a2p[MAX_T];
       [[unroll]] for (uint t = 0u; t < MAX_T; ++t) {
         uint64_t ab = p.a_rec + uint64_t(t) * uint64_t(p.aStrideB);

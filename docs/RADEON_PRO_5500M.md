@@ -463,6 +463,14 @@ Measured, and not worth the change:
   and a pair of pools requested a stage ahead. `bench_qsa`, 512 tokens at 27K: 8-bit cache 17.2
   -> 16.3 ms, 16-bit 16.5 -> 16.2. Engine, alternating, same text: attention 9.10 -> 8.53 s on a
   27K read (629/657 -> 666 tok/s), a writing round's attention 3.30 -> 3.18 ms.
+- **The writing path's output head** (`exl3_gemv_b`, 248,320 rows, `bench_head`): instruction
+  bound, 493 instructions a step of 32 weights x 5 tokens (decode 230, activations 90, dot
+  products 80). Two waves a group instead of four at 5 tokens (`ENGINE_HEAD_WAVES5`; 4.34 ->
+  3.95 ms; the K split differs, but the writing path's perplexity came out the same in all 24
+  chunks and the texts did not change), and the step counter made wave-uniform so the
+  activations' addresses are scalar (`UNI_KT`, `ENGINE_HEAD_UNI=0` off; 4.00 -> 3.63 ms, same
+  bits). In the engine the head went 4.15 -> 3.46 ms a round at 6K, 4.35 -> 3.60 at 27K. The
+  same counter change in the expert kernel was 1-4% slower (not taken).
 - **Every float-to-half conversion is round-toward-zero** on AMD's compiler here
   (`v_cvt_pkrtz_f16_f32`, also for `f16vec2()` and under `precise`): the 8-bit cache's decoded
   values sit up to one half ulp low (0.02% on average, against 0.4% and more from the 8 bits).
