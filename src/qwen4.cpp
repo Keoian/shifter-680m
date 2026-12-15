@@ -4579,7 +4579,14 @@ void Model::qwen4_verify_commit(const std::vector<uint32_t> &tokens, uint32_t ke
     }
     if (idx < nMtp) {
       uint32_t rem = nMtp - idx;
-      if (rem > 1 && !gpu_.info().cooperativeMatrix) {
+      // RDNA: the verify kernels for 2-5 tokens at once (small-batch projections,
+      // the draft head's cache only: the drafts may change, the text cannot).
+      // ENGINE_MTP_KV_BATCH=0: one token at a time as before.
+      static const bool kvBatch = !(std::getenv("ENGINE_MTP_KV_BATCH") && std::getenv("ENGINE_MTP_KV_BATCH")[0] == '0');
+      if (rem > 1 && !gpu_.info().cooperativeMatrix && kvBatch && rem <= std::max(5u, max_verify())) {
+        qwen4_mtp_kv(batch_.address + boff_["mtp_emb"] + uint64_t(idx) * H * 4,
+                     specHiddens_.address, rem, pos_, false, true);
+      } else if (rem > 1 && !gpu_.info().cooperativeMatrix) {
         // RDNA2: qwen4_mtp_kv's batched path is a WMMA GEMM; run it per token,
         // advancing both the embedding and the hidden-state source.
         for (uint32_t k = 0; k < rem; ++k) {
