@@ -312,9 +312,10 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
         pipe_["exl3_colsum_" + sb] = mk("exl3_colsum", sizeof(Exl3ColSumPush), {b});
         // Prefill's experts of 1-5 tokens through this kernel (half outputs) instead of
         // 64-token GEMM tiles, which cost a whole decode however few tokens they hold
-        // (group_s lists them). Opt-in while measured: ENGINE_MOE_SMALL=1.
+        // (group_s lists them): reading +0.7% at 6K, +1.2% at 27K, same texts, the 65K text's
+        // perplexity unchanged. ENGINE_MOE_SMALL=0 off.
         const char *ms = std::getenv("ENGINE_MOE_SMALL");
-        if (gpu_.info().amdProprietary && !hasCoop && ms && ms[0] == '1') {
+        if (gpu_.info().amdProprietary && !hasCoop && !(ms && ms[0] == '0')) {
           pipe_["exl3_moe_" + sb + "_sh"] = mk("exl3_gemv_moe_pf", sizeof(Exl3MoePush), {b, 5u, 0u, 1u});
           pipe_["group_s"] = mk("group_s", sizeof(GroupSPush), {5u});
         }

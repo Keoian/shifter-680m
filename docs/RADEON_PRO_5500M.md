@@ -274,8 +274,11 @@ Measured not to pay:
   first: a 64-token tile costs about 9.4 us an expert however few its tokens (decode floor;
   `build/tried/bench_moegemm.cpp` at 2-16 tokens an expert), the verify kernel 4.4-7.8 us for
   1-5 tokens and 12-16 us for 6-10 (two decode passes). Only the experts with 1-5 tokens (about
-  a fifth of them) would gain: about 0.3 s of a 27K read (0.7%), with that path's rounding. Not
-  built. Bigger chunks, measured 2026-12-15: 4,096 tokens needs a 2,623 MiB scratch
+  a fifth of them) would gain: about 0.3 s of a 27K read (0.7%), with that path's rounding.
+  Built after all (2026-12-15, `group_s`, `ENGINE_MOE_SMALL=0` off): the experts of 1-5 tokens
+  go through the verify kernel with half outputs. Reading 724/727 -> 731.5 tok/s at 6K and
+  682/685 -> 691 at 27K (the experts 11.48 -> 11.10 s), same texts; over the 65K text 1.4002
+  against 1.3998, +0.00002 +/- 0.00056 nats a token position by position. Bigger chunks, measured 2026-12-15: 4,096 tokens needs a 2,623 MiB scratch
   buffer (over the 2 GiB limit); 3,072 reads 3.3% faster (6K 715 -> 739 tok/s, 27K 672 -> 694;
   the experts 11.5 -> 10.6 s at 27K) but writes 12% slower at 6K (72.4 -> 63.6) and 3% at 27K:
   the larger scratch takes the VRAM that holds experts while writing. The texts change with the
