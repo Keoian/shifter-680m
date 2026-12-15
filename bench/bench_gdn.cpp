@@ -30,10 +30,17 @@ int main(int argc, char **argv) {
              S = up(rnd(size_t(VH) * 128 * 128), "state"), S2 = gpu.alloc(size_t(VH) * 128 * 128 * 4, "state out"),
              O = gpu.alloc(size_t(T) * VH * 128 * 4, "out"), NW = up(rnd(64), "normw"), Z = up(rnd(size_t(T) * VH * 128), "gate");
   auto conv = gpu.pipeline("build/spv/gdn_conv_b.spv", sizeof(ConvBPush), {0u, 0u});
-  const uint32_t stage = std::getenv("GDN_STAGE") ? uint32_t(std::atoi(std::getenv("GDN_STAGE"))) : 0u;
-  auto rec = gpu.pipeline(recSpv, sizeof(RecSPush), {1u, stage});
+  const RecSPush rc{Y.address, AB.address, ALOG.address, DTB.address, S.address, S2.address, O.address, NW.address, Z.address, QK, VH, T, C, VH * 128, 1e-6f};
+  // GDN_SPLIT=J: J workgroups a head (the recurrence's JSPLIT) and the norm in gdn_norm_gate
+  const uint32_t js = std::getenv("GDN_SPLIT") ? uint32_t(std::atoi(std::getenv("GDN_SPLIT"))) : 1u;
+  auto rec = gpu.pipeline(recSpv, sizeof(RecSPush), {1u, js, 512u / js});
+  struct NormPush { uint64_t out, normW, gate; uint32_t vHeads, gateStride; float eps; };
+  auto norm = js > 1 ? gpu.pipeline("build/spv-split/gdn_norm_gate.spv", sizeof(NormPush), {1u}) : vk::Pipeline{};
+  auto recAll = [&] {
+    gpu.dispatch(rec, rc, VH * js);
+    if (js > 1) { gpu.barrier(); gpu.dispatch(norm, NormPush{O.address, NW.address, Z.address, VH, VH * 128, 1e-6f}, VH, T); }
+  };
   ConvBPush cv{X.address, W.address, RING.address, Y.address, RINGO.address, C, QK, 128, T, C, 1e-6f};
-  RecSPush rc{Y.address, AB.address, ALOG.address, DTB.address, S.address, S2.address, O.address, NW.address, Z.address, QK, VH, T, C, VH * 128, 1e-6f};
   auto timeIt = [&](auto &&f) {
     double best = 1e30;
     for (int rep = 0; rep < 5; ++rep) {
@@ -46,11 +53,11 @@ int main(int argc, char **argv) {
     return best;
   };
   const double tc = timeIt([&] { gpu.dispatch(conv, cv, C / 128); });
-  const double tr = timeIt([&] { gpu.dispatch(rec, rc, VH); });
-  const double tb = timeIt([&] { gpu.dispatch(conv, cv, C / 128); gpu.barrier(); gpu.dispatch(rec, rc, VH); });
+  const double tr = timeIt([&] { recAll(); });
+  const double tb = timeIt([&] { gpu.dispatch(conv, cv, C / 128); gpu.barrier(); recAll(); });
   // one clean step for the outputs and the new state
   { std::vector<float> st(size_t(VH) * 128 * 128); std::mt19937 r2(8); std::normal_distribution<float> g2(0.f, 0.3f); for (auto &x : st) x = g2(r2); gpu.upload(S, 0, st.data(), st.size() * 4); }
-  gpu.begin(); gpu.dispatch(conv, cv, C / 128); gpu.barrier(); gpu.dispatch(rec, rc, VH); gpu.submit_wait();
+  gpu.begin(); gpu.dispatch(conv, cv, C / 128); gpu.barrier(); recAll(); gpu.submit_wait();
   std::vector<float> o(size_t(T) * VH * 128), so(size_t(VH) * 128 * 128);
   gpu.download(O, 0, o.data(), o.size() * 4);
   gpu.download(S2, 0, so.data(), so.size() * 4);

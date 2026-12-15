@@ -232,6 +232,7 @@ private:
   void qwen4_alloc_batch();
   void qwen4_reset();
   void qwen4_ensure_qsa(uint32_t needPositions);
+  void qwen4_gdn_rec(const void *recSPush); // a RecSPush (qwen4.cpp)
   void qwen4_hc_mix(const std::string &prefix, bool hasInject, uint64_t xn, uint32_t T,
                     uint64_t curOut, uint64_t injOut, bool batchMode, bool verifyMode,
                     bool a8Ready = true, bool outFp16 = false);
@@ -288,6 +289,7 @@ private:
   // in VRAM or in host memory on its own and is reached through a table of
   // addresses, one row per (tensor, expert). See qwen4_place_experts().
   bool qsaExactPrefill_ = false; // per-token sparse attention in prefill (see qwen4_init)
+  uint32_t gdnSplit_ = 1;        // workgroups a head in gdn_rec_s_pf (JSPLIT)
   uint32_t hcRowLane_ = 0;       // bit T: the HC up-projection for T tokens takes a row a lane (H / 16 groups)
   bool expertTable_ = false;
   vk::Buffer expertTbl_;

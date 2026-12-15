@@ -11,8 +11,15 @@
 // AMD's own driver (ENGINE_GDN_REC_PF).
 #include "common.glsl"
 #extension GL_EXT_control_flow_attributes : require
-layout(local_size_x = 512) in;
+layout(local_size_x_id = 2) in;
 layout(constant_id = 0) const uint QWEN4 = 0;
+// JSPLIT > 1: a head's 128 columns over JSPLIT workgroups of WGS = 512 / JSPLIT
+// threads (each column's recurrence is its own; the norm over the 128 is not).
+// With JSPLIT 4 there are 128 groups instead of 32 and a token's barrier waits
+// for 4 waves instead of 16. The outputs are then written unnormalised and
+// gdn_norm_gate.comp norms and gates them as wave 0 does below.
+layout(constant_id = 1) const uint JSPLIT = 1;
+layout(constant_id = 2) const uint WGS = 512;
 layout(push_constant, scalar) uniform P {
   uint64_t qkv, ab, alog, dtb, stateIn, stateOut, out_, normW, gate;
   uint qkHeads, vHeads, T, C, gateStride;
@@ -23,10 +30,10 @@ shared float kq[2][256];
 shared float oBuf[2][128];
 
 void main() {
-  uint h = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+  uint h = gl_WorkGroupID.x / JSPLIT, tid = gl_LocalInvocationID.x;
   uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
   uint jl = lane & 7u, part = lane >> 3;
-  uint j = sg * 8u + jl;
+  uint j = (gl_WorkGroupID.x % JSPLIT) * (128u / JSPLIT) + sg * 8u + jl;
   uint i0 = part * 32u;
   uint kh = (QWEN4 != 0u) ? (h % p.qkHeads) : (h / (p.vHeads / p.qkHeads));
 
@@ -76,7 +83,7 @@ void main() {
     }
     barrier(); // kq[set] and oBuf[set ^ 1] are complete; nobody still reads kq[set ^ 1] or oBuf[set]
 
-    if (p.out_ != 0 && t > 0u && sg == 0u) { // token t - 1's output
+    if (JSPLIT == 1u && p.out_ != 0 && t > 0u && sg == 0u) { // token t - 1's output
       uint ps = set ^ 1u, pt = t - 1u;
       vec4 xv = vec4(oBuf[ps][lane * 4u + 0u], oBuf[ps][lane * 4u + 1u],
                      oBuf[ps][lane * 4u + 2u], oBuf[ps][lane * 4u + 3u]);
@@ -131,7 +138,11 @@ void main() {
       float o = (o0 + o1) + (o2 + o3);
       o += subgroupShuffleXor(o, 8);
       o += subgroupShuffleXor(o, 16);
-      if (part == 0u) oBuf[set][j] = o;
+      if (JSPLIT == 1u) {
+        if (part == 0u) oBuf[set][j] = o;
+      } else if (part == 0u) { // unnormalised; gdn_norm_gate.comp finishes it
+        F32(p.out_ + (uint64_t(t) * p.vHeads * 128u + uint64_t(h) * 128u + j) * 4u).v[0] = o;
+      }
     }
     if (more) {
       if (tid < 128u) {
@@ -144,7 +155,7 @@ void main() {
     }
   }
   barrier();
-  if (p.out_ != 0 && p.T > 0u && sg == 0u) { // the last token's output
+  if (JSPLIT == 1u && p.out_ != 0 && p.T > 0u && sg == 0u) { // the last token's output
     uint ps = (p.T - 1u) & 1u, pt = p.T - 1u;
     vec4 xv = vec4(oBuf[ps][lane * 4u + 0u], oBuf[ps][lane * 4u + 1u],
                    oBuf[ps][lane * 4u + 2u], oBuf[ps][lane * 4u + 3u]);

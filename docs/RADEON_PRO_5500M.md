@@ -467,6 +467,13 @@ Measured, and not worth the change:
   and a pair of pools requested a stage ahead. `bench_qsa`, 512 tokens at 27K: 8-bit cache 17.2
   -> 16.3 ms, 16-bit 16.5 -> 16.2. Engine, alternating, same text: attention 9.10 -> 8.53 s on a
   27K read (629/657 -> 666 tok/s), a writing round's attention 3.30 -> 3.18 ms.
+- **The delta-net recurrence over two workgroups a head** (`gdn_rec_s_pf` JSPLIT, `gdn_norm_gate`;
+  `ENGINE_GDN_SPLIT=1` keeps one): each of a head's 128 columns has its own recurrence, only the
+  output norm needs all of them, so the columns go to 2 groups (64 instead of 32 on the card)
+  and the norm and gate run after, with the same arithmetic. Same bits. `bench_gdn`: 5 tokens
+  70.4 -> 58.9 us, 64 tokens 340 -> 281. Engine, alternating, same texts: the recurrence of a
+  27K read 4.06 -> 3.56 s (665 -> 672 tok/s), of a 6K read 898 -> 788 ms (709 -> 715 tok/s), of
+  a writing round 2.43-2.48 -> 2.21-2.25 ms.
 - **The writing path's output head** (`exl3_gemv_b`, 248,320 rows, `bench_head`): instruction
   bound, 493 instructions a step of 32 weights x 5 tokens (decode 230, activations 90, dot
   products 80). Two waves a group instead of four at 5 tokens (`ENGINE_HEAD_WAVES5`; 4.34 ->
