@@ -1741,6 +1741,30 @@ void Model::qwen4_expert_cache_tick(bool beside, bool countOnly) {
       for (uint32_t e = 0; e < X && e < expertLogN_[l]; ++e)
         if (row[e])
           use(e, row[e]);
+      // ENGINE_MOE_HIST=1: how a reading step's tokens spread over the experts (every
+      // 40 layer-steps): experts by tokens, and 64-token GEMM tiles by how full they are.
+      static const bool moeHist = std::getenv("ENGINE_MOE_HIST") != nullptr;
+      if (moeHist) {
+        static uint64_t eb[7] = {}, tiles = 0, tileTok = 0, tilesLow = 0, steps = 0;
+        static const uint32_t edge[6] = {1, 5, 17, 65, 129, 257};
+        for (uint32_t e = 0; e < X && e < expertLogN_[l]; ++e) {
+          const uint32_t n = row[e];
+          uint32_t b = 0;
+          while (b < 6 && n >= edge[b]) ++b;
+          ++eb[b];
+          for (uint32_t t0 = 0; t0 < n; t0 += 64) {
+            const uint32_t m = std::min(64u, n - t0);
+            ++tiles, tileTok += m, tilesLow += m <= 16;
+          }
+        }
+        if (++steps % 40 == 0) {
+          const double all = double(eb[0] + eb[1] + eb[2] + eb[3] + eb[4] + eb[5] + eb[6]);
+          std::fprintf(stderr, "moe hist (%llu layer-steps): experts with 0 tokens %.1f%%, 1-4 %.1f%%, 5-16 %.1f%%, 17-64 %.1f%%, 65-128 %.1f%%, "
+                               "129-256 %.1f%%, 257+ %.1f%% | 64-token tiles %.1f tokens full on average, %.1f%% hold 16 or fewer\n",
+                       (unsigned long long)steps, 100 * eb[0] / all, 100 * eb[1] / all, 100 * eb[2] / all, 100 * eb[3] / all, 100 * eb[4] / all,
+                       100 * eb[5] / all, 100 * eb[6] / all, double(tileTok) / double(tiles), 100.0 * tilesLow / double(tiles));
+        }
+      }
     }
     tokens = std::max<uint32_t>(tokens, uint32_t(picks / std::max(1u, E)));
   }

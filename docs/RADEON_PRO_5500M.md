@@ -263,6 +263,15 @@ Measured not to pay:
   the kernel is bound by arithmetic and its barrier a pool, not by memory.
 - **Two rows a subgroup for 8-bit projections**: 30-60% slower at every shape (it pays for
   6-bit ones, where unpacking dominates and the codes are 5x the weights).
+- **Why the prefill expert GEMM runs at 5 TOPS in the engine and 7.6 alone** (`ENGINE_MOE_HIST=1`, a
+  27K read): it runs a 2,048-token chunk at a time, 64 tokens an expert on average, and the
+  routing is uneven: 12-13% of the experts get no token, 17-18% 1-4, 22-24% 5-16, 26-28% 17-64,
+  about 20% more. The 64-token tiles are 38-40 tokens full on average and 29-33% hold 16 or
+  fewer, each paying a whole tile's decode. Two ways out, both large: the few-token experts
+  through the small-batch kernel (it would need an FP16-output epilogue like the GEMM's and a
+  split tile list), or the experts of a whole 8,192-token pass in one GEMM (fuller tiles, but
+  the activation records would take about 300 MB more VRAM from the experts). About 2% of a
+  read at best.
 - **The prefill expert GEMM with 128-token tiles** (16 waves sharing one decoded weight tile,
   so an expert's weights are decoded once for every 128 of its tokens instead of 64;
   `build/tried/exl3_gemm_rdna2_t2.comp`, `bench_moegemm.cpp`): the same bits but slower at every
