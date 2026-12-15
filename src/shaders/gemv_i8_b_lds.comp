@@ -1,0 +1,74 @@
+#version 460
+// gemv_i8_b_pf for many rows: 8 rows a workgroup, the BT tokens' activation
+// codes staged in LDS once a workgroup instead of loaded by every row's
+// subgroup, two passes' weights in flight (AHEAD). Same sums, same bits.
+// 8-bit 9,216 x 2,048 for 4-5 tokens 170-175 -> 154-156 us, 12,288 x 2,048
+// 218-223 -> 201-203 (bench_hc); slower for 1,024 rows, so the engine uses it
+// in place of the plain loop for 8-bit projections of more than 4,096 rows of
+// K = 16 KW. Grid = ((rows + 7) / 8), 256 threads.
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint BT = 4;
+layout(constant_id = 1) const uint AHEAD = 0;
+layout(constant_id = 2) const uint KW = 128; // K / 16: the codes staged in LDS
+shared uvec4 sX[BT][KW];
+
+layout(push_constant, scalar) uniform P {
+  uint64_t w, a8, scaleOut, out_;
+  uint K, rows, a8Stride, outStride;
+} p;
+
+void main() {
+  uint lane = gl_SubgroupInvocationID;
+  uint row = gl_WorkGroupID.x * 8u + gl_SubgroupID;
+  for (uint e = gl_LocalInvocationID.x; e < BT * KW; e += 256u)
+    sX[e / KW][e % KW] = V4(p.a8 + uint64_t(e / KW) * p.a8Stride + A8_CODES).v[e % KW];
+  barrier();
+  if (row >= p.rows) return;
+  uint words = KW;
+  uint64_t wRow = p.w + uint64_t(row) * p.K;
+  V4 W = V4(wRow);
+  float so = bf16_at(p.scaleOut, row);
+  uvec2 hdr[BT];
+  uint oc[BT];
+  float ov[BT];
+  [[unroll]] for (uint t = 0; t < BT; ++t) {
+    uint64_t a8 = p.a8 + uint64_t(t) * p.a8Stride;
+    hdr[t] = V2U(a8).v[0];
+    oc[t] = U32(a8).v[2u + lane];
+    ov[t] = F32(a8).v[34u + lane];
+  }
+  int acc[BT];
+  [[unroll]] for (uint t = 0; t < BT; ++t) acc[t] = 0;
+  uint i = lane;
+  if (AHEAD != 0u)
+  for (; i + 32u < words; i += 64u) {
+    uvec4 w0 = W.v[i], w1 = W.v[i + 32u];
+    [[unroll]] for (uint t = 0; t < BT; ++t) {
+      uvec4 x = sX[t][i];
+      acc[t] = dpa4(acc[t], int(w0.x), int(x.x), int(w0.y), int(x.y), int(w0.z), int(x.z), int(w0.w), int(x.w));
+    }
+    [[unroll]] for (uint t = 0; t < BT; ++t) {
+      uvec4 x = sX[t][i + 32u];
+      acc[t] = dpa4(acc[t], int(w1.x), int(x.x), int(w1.y), int(x.y), int(w1.z), int(x.z), int(w1.w), int(x.w));
+    }
+  }
+  for (; i < words; i += 32u) {
+    uvec4 w = W.v[i];
+    [[unroll]] for (uint t = 0; t < BT; ++t) {
+      uvec4 x = sX[t][i];
+      acc[t] = dpa4(acc[t], int(w.x), int(x.x), int(w.y), int(x.y), int(w.z), int(x.z), int(w.w), int(x.w));
+    }
+  }
+  float ow[BT];
+  [[unroll]] for (uint t = 0; t < BT; ++t)
+    ow[t] = float(I8(wRow).v[lane < hdr[t].y ? oc[t] : 0u]);
+  [[unroll]] for (uint t = 0; t < BT; ++t) {
+    int a = subgroupAdd(acc[t]);
+    float sparse = subgroupAdd(lane < hdr[t].y ? ow[t] * ov[t] : 0.0);
+    if (lane == 0u)
+      F32(p.out_ + uint64_t(t) * p.outStride * 4u).v[row] =
+          (float(a) * uintBitsToFloat(hdr[t].x) + sparse) * so;
+  }
+}

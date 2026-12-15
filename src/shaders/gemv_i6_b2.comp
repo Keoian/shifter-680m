@@ -1,0 +1,81 @@
+#version 460
+// gemv_i6_b_pf with two rows a subgroup: rows 2r and 2r+1 share every load of
+// the activation codes (for 4 tokens a row's codes are 8 KB of loads against
+// 1.5 KB of weights), two passes' weights in flight. Same sums, same bits.
+// 12,288 x 2,048 (the delta net's input projection) for 4 tokens 162 -> 142 us,
+// 3 tokens 153 -> 139 (bench_hc); slower for 2 tokens, for few rows and for
+// 8-bit weights, so the engine uses it for 6-bit projections of more than
+// 4,096 rows and 3 or more tokens. Grid = ((rows + 7) / 8), 128 threads.
+#include "common.glsl"
+#include "i6.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer V3U { uvec3 v[]; };
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint BT = 4;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t w, a8, scaleOut, out_;
+  uint K, rows, a8Stride, outStride;
+} p;
+
+void main() {
+  uint lane = gl_SubgroupInvocationID;
+  uint row0 = (gl_WorkGroupID.x * 4u + gl_SubgroupID) * 2u;
+  if (row0 >= p.rows) return;
+  bool two = row0 + 1u < p.rows;
+  uint row1 = two ? row0 + 1u : row0;
+  uint words = p.K / 16u;
+  uint64_t wRow0 = p.w + uint64_t(row0) * (p.K / 4u * 3u), wRow1 = p.w + uint64_t(row1) * (p.K / 4u * 3u);
+  V3U W0 = V3U(wRow0), W1 = V3U(wRow1);
+  float so0 = bf16_at(p.scaleOut, row0), so1 = bf16_at(p.scaleOut, row1);
+  uvec2 hdr[BT];
+  uint oc[BT];
+  float ov[BT];
+  [[unroll]] for (uint t = 0; t < BT; ++t) {
+    uint64_t a8 = p.a8 + uint64_t(t) * p.a8Stride;
+    hdr[t] = V2U(a8).v[0];
+    oc[t] = U32(a8).v[2u + lane];
+    ov[t] = F32(a8).v[34u + lane];
+  }
+  int acc0[BT], acc1[BT];
+  [[unroll]] for (uint t = 0; t < BT; ++t) { acc0[t] = 0; acc1[t] = 0; }
+  uint i = lane;
+  for (; i + 32u < words; i += 64u) {
+    uvec3 r00 = W0.v[i], r10 = W1.v[i], r01 = W0.v[i + 32u], r11 = W1.v[i + 32u];
+    {
+      uvec4 w0 = i6_unpack(r00), w1 = i6_unpack(r10);
+      [[unroll]] for (uint t = 0; t < BT; ++t) {
+        uvec4 x = V4(p.a8 + uint64_t(t) * p.a8Stride + A8_CODES).v[i];
+        acc0[t] = dpa4(acc0[t], int(w0.x), int(x.x), int(w0.y), int(x.y), int(w0.z), int(x.z), int(w0.w), int(x.w));
+        acc1[t] = dpa4(acc1[t], int(w1.x), int(x.x), int(w1.y), int(x.y), int(w1.z), int(x.z), int(w1.w), int(x.w));
+      }
+    }
+    {
+      uvec4 w0 = i6_unpack(r01), w1 = i6_unpack(r11);
+      [[unroll]] for (uint t = 0; t < BT; ++t) {
+        uvec4 x = V4(p.a8 + uint64_t(t) * p.a8Stride + A8_CODES).v[i + 32u];
+        acc0[t] = dpa4(acc0[t], int(w0.x), int(x.x), int(w0.y), int(x.y), int(w0.z), int(x.z), int(w0.w), int(x.w));
+        acc1[t] = dpa4(acc1[t], int(w1.x), int(x.x), int(w1.y), int(x.y), int(w1.z), int(x.z), int(w1.w), int(x.w));
+      }
+    }
+  }
+  for (; i < words; i += 32u) {
+    uvec4 w0 = i6_unpack(W0.v[i]), w1 = i6_unpack(W1.v[i]);
+    [[unroll]] for (uint t = 0; t < BT; ++t) {
+      uvec4 x = V4(p.a8 + uint64_t(t) * p.a8Stride + A8_CODES).v[i];
+      acc0[t] = dpa4(acc0[t], int(w0.x), int(x.x), int(w0.y), int(x.y), int(w0.z), int(x.z), int(w0.w), int(x.w));
+      acc1[t] = dpa4(acc1[t], int(w1.x), int(x.x), int(w1.y), int(x.y), int(w1.z), int(x.z), int(w1.w), int(x.w));
+    }
+  }
+  float ow0[BT], ow1[BT];
+  [[unroll]] for (uint t = 0; t < BT; ++t) { ow0[t] = float(i6_at(wRow0, lane < hdr[t].y ? oc[t] : 0u)); ow1[t] = float(i6_at(wRow1, lane < hdr[t].y ? oc[t] : 0u)); }
+  [[unroll]] for (uint t = 0; t < BT; ++t) {
+    int a0 = subgroupAdd(acc0[t]), a1 = subgroupAdd(acc1[t]);
+    float sp0 = subgroupAdd(lane < hdr[t].y ? ow0[t] * ov[t] : 0.0);
+    float sp1 = subgroupAdd(lane < hdr[t].y ? ow1[t] * ov[t] : 0.0);
+    if (lane == 0u) {
+      F32(p.out_ + uint64_t(t) * p.outStride * 4u).v[row0] = (float(a0) * uintBitsToFloat(hdr[t].x) + sp0) * so0;
+      if (two) F32(p.out_ + uint64_t(t) * p.outStride * 4u).v[row1] = (float(a1) * uintBitsToFloat(hdr[t].x) + sp1) * so1;
+    }
+  }
+}

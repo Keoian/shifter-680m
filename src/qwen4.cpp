@@ -211,13 +211,19 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   // Two passes' weights in flight in the batched 8- and 6-bit projections (ENGINE_GEMV_AHEAD=0: one).
   const char *ga = std::getenv("ENGINE_GEMV_AHEAD");
   const uint32_t gemvAhead = ((smallPf & 1u) && !(ga && ga[0] == '0')) ? 1u : 0u;
+  const char *g2 = std::getenv("ENGINE_GEMV_2ROW"); // ENGINE_GEMV_2ROW=0: one row a subgroup and no LDS codes, always
+  const bool gemv2Row = (smallPf & 1u) && !(g2 && g2[0] == '0');
   for (uint32_t bt = 2; bt <= std::max(5u, max_verify()); ++bt) {
     // _pf: two passes' weights in flight (AHEAD); the plain loop (_wide) for
     // 8-bit projections of more than 4,096 rows, where it is faster.
     pipe_["gemv_i8_b" + std::to_string(bt)] = mk((smallPf & 1u) ? "gemv_i8_b_pf" : "gemv_i8_b", sizeof(GemvI8BPush), {bt, gemvAhead});
     pipe_["gemv_i8_b" + std::to_string(bt) + "_wide"] = mk((smallPf & 1u) ? "gemv_i8_b_pf" : "gemv_i8_b", sizeof(GemvI8BPush), {bt, 0u});
+    if (gemv2Row) // codes in LDS, 8 rows a group: 8-bit, > 4,096 rows, K = 2,048 (gemv_i8_b_lds.comp)
+      pipe_["gemv_i8_b" + std::to_string(bt) + "_lds"] = mk("gemv_i8_b_lds", sizeof(GemvI8BPush), {bt, gemvAhead, 128u});
     pipe_["gemv_i8_bt" + std::to_string(bt)] = mk("gemv_i8_b_tile", sizeof(GemvI8BPush), {bt});
     pipe_["gemv_i6_b" + std::to_string(bt)] = mk("gemv_i6_b_pf", sizeof(GemvI8BPush), {bt, gemvAhead});
+    if (gemv2Row && bt >= 3u) // two rows a subgroup: 6-bit, > 4,096 rows, 3+ tokens (gemv_i6_b2.comp)
+      pipe_["gemv_i6_b" + std::to_string(bt) + "_2r"] = mk("gemv_i6_b2", sizeof(GemvI8BPush), {bt});
     if (bt == 2) {
       pipe_["gemv_i6"] = mk("gemv_i6", sizeof(GemvI8Push), {32u});
       pipe_["i6_unpack"] = mk("i6_unpack", 24);
@@ -2083,10 +2089,14 @@ void Model::qwen4_linear(const std::string &name, uint64_t in, uint32_t T, uint6
     gpu_.barrier();
     auto run = [&](uint64_t a, uint64_t b, uint64_t dst, uint32_t ld, uint64_t origin) {
       if (a >= b) return;
-      const auto &gp = pipe_.at((w.packed6 ? "gemv_i6_b" : "gemv_i8_b") + std::to_string(T) + (!w.packed6 && b - a > 4096u ? "_wide" : ""));
+      const std::string key = (w.packed6 ? "gemv_i6_b" : "gemv_i8_b") + std::to_string(T);
+      const bool wide = b - a > 4096u;
+      const bool twoRows = w.packed6 && wide && pipe_.count(key + "_2r");
+      const bool ldsCodes = !w.packed6 && wide && K == 2048u && pipe_.count(key + "_lds");
+      const auto &gp = pipe_.at(twoRows ? key + "_2r" : ldsCodes ? key + "_lds" : key + (!w.packed6 && wide ? "_wide" : ""));
       GemvI8BPush g{addr(w.core) + a * rowBytes, recs, addr(w.outputScale) + a * 2,
                     dst + (a - origin) * 4, K, uint32_t(b - a), recStride, ld};
-      gpu_.dispatch(gp, g, uint32_t((b - a + 3) / 4));
+      gpu_.dispatch(gp, g, uint32_t((b - a + (twoRows || ldsCodes ? 7 : 3)) / (twoRows || ldsCodes ? 8 : 4)));
     };
     if (split == 0) run(0, N, y, ldy, 0);
     else { run(0, split, y, ldy, 0); run(split, N, y2, ldy2, split); }

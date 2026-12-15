@@ -404,6 +404,13 @@ Measured, and not worth the change:
   12,288 rows were 5% slower, so they keep the plain loop (`gemv_i8_b<T>_wide`). Same bits. In
   the engine, alternating, same text: a 27K writing round 51.7 -> 50.6 ms (HC 6.2 -> 5.8, delta
   net in 4.9 -> 4.6), 6K writing 64.4/66.1 -> 66.4/66.9 tok/s.
+- **Large batched projections share their activation loads** (`ENGINE_GEMV_2ROW=0` turns both
+  off; same bits): 6-bit projections of more than 4,096 rows for 3+ tokens take two rows a
+  subgroup (`gemv_i6_b2`: 12,288 x 2,048 162 -> 142 us for 4 tokens, slower for 2 tokens and
+  for 8-bit weights); 8-bit ones of K = 2,048 stage the codes in LDS once a workgroup of 8 rows
+  (`gemv_i8_b_lds`: 9,216 x 2,048 170 -> 156 us). In the engine, alternating, same text:
+  attention input 2.15 -> 1.85 ms and delta-net input 4.84 -> 4.73 ms a round; 6K writing
+  68.9/69.1 -> 69.2/69.7 tok/s, 27K 58.4/58.6 -> 59.0/59.3.
 - **The HC up-projection a row a lane** (`qwen4_hc_up_mix_dec_r`, 2-5 tokens; `ENGINE_HC_ROWLANE=0`
   keeps 16 lanes a row): the old kernel paid two 16-lane reductions, three branches and dependent
   outlier loads for every stream and token, 1,841 instructions a wave for 5 tokens. Now lane 4c+s

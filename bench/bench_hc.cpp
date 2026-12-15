@@ -57,7 +57,8 @@ int main(int argc, char **argv) {
              A8 = up(a8.data(), a8.size(), "a8"), A8U = up(a8u.data(), a8u.size(), "a8u"), XN = up(xn.data(), xn.size() * 2, "xn"),
              DI = gpu.alloc(size_t(BT) * rows * 4, "di"), OUT = gpu.alloc(size_t(BT) * H * 4, "out");
   const uint32_t ahead = std::getenv("HC_AHEAD") ? uint32_t(std::atoi(std::getenv("HC_AHEAD"))) : 1u;
-  auto pd = gpu.pipeline(downSpv, sizeof(GemvI8BPush), {BT, ahead});
+  const bool lds = downSpv.find("_lds.spv") != std::string::npos; // 8 rows a group, codes staged in LDS
+  auto pd = lds ? gpu.pipeline(downSpv, sizeof(GemvI8BPush), {BT, ahead, HCD / 16}) : gpu.pipeline(downSpv, sizeof(GemvI8BPush), {BT, ahead});
   auto pu = gpu.pipeline(upSpv, sizeof(HcUpMixDecPush), {BT, 1u, rec256});
   GemvI8BPush gd{WD.address, A8.address, SO.address, DI.address, HCD, rows, rec8k, rows};
   HcUpMixDecPush gu{WU.address, A8U.address, SO.address, XN.address, OUT.address, H, 0};
@@ -72,14 +73,20 @@ int main(int argc, char **argv) {
     }
     return best;
   };
-  const double td = timeIt([&] { gpu.dispatch(pd, gd, (rows + 3) / 4); });
+  const uint32_t downGroups = (downSpv.find("_r2.spv") != std::string::npos || lds) ? (rows + 7) / 8 : (rows + 3) / 4; // two rows a subgroup
+  const double td = timeIt([&] { gpu.dispatch(pd, gd, downGroups); });
   const uint32_t upGrid = upSpv.find("_r.spv") != std::string::npos ? H / 16 : H / 8; // one row a lane, 64 lanes a group
   const double tu = timeIt([&] { gpu.dispatch(pu, gu, upGrid); });
-  const double tb = timeIt([&] { gpu.dispatch(pd, gd, (rows + 3) / 4); gpu.barrier(); gpu.dispatch(pu, gu, upGrid); });
+  const double tb = timeIt([&] { gpu.dispatch(pd, gd, downGroups); gpu.barrier(); gpu.dispatch(pu, gu, upGrid); });
   if (const char *dump = std::getenv("HC_DUMP")) { // the up kernel's outputs, for cmp
     std::vector<float> ou(size_t(BT) * H);
     gpu.download(OUT, 0, ou.data(), ou.size() * 4);
     if (FILE *fo = std::fopen(dump, "wb")) { std::fwrite(ou.data(), 4, ou.size(), fo); std::fclose(fo); }
+  }
+  if (const char *dump = std::getenv("HC_DDUMP")) { // the down kernel's outputs, for cmp
+    std::vector<float> od(size_t(BT) * rows);
+    gpu.download(DI, 0, od.data(), od.size() * 4);
+    if (FILE *fo = std::fopen(dump, "wb")) { std::fwrite(od.data(), 4, od.size(), fo); std::fclose(fo); }
   }
   std::vector<float> o(size_t(BT) * rows), o2(size_t(BT) * H);
   gpu.download(DI, 0, o.data(), o.size() * 4);
