@@ -154,18 +154,31 @@ int serve_stdio(Model &m) {
             throw std::runtime_error("feed with images requires --mmproj");
           std::vector<ImageSpan> spans;
           const uint32_t factor = m.vision()->patch_size() * m.vision()->spatial_merge();
-          for (const auto &im : r["images"]) {
-            ImageSpan spn;
-            spn.tokenOffset = im.at("offset").get<uint32_t>();
-            uint32_t w = im.at("width").get<uint32_t>();
-            uint32_t h = im.at("height").get<uint32_t>();
-            std::vector<uint8_t> rgb = decode_b64(im.at("rgb_b64").get<std::string>());
-            if (rgb.size() != size_t(w) * h * 3u)
-              throw std::runtime_error("image rgb_b64 byte length mismatch");
-            spn.nx = w / factor;
-            spn.ny = h / factor;
-            m.vision()->encode_rgb_u8(rgb.data(), w, h, spn.emb);
-            spans.push_back(std::move(spn));
+          {
+            // An elastic encoder gets VRAM for the largest picture, and gives it back before
+            // the read (which uses the same buffers).
+            uint32_t maxPatches = 0;
+            for (const auto &im : r["images"])
+              maxPatches = std::max(maxPatches, m.vision()->patches_for(im.at("width").get<uint32_t>(),
+                                                                        im.at("height").get<uint32_t>()));
+            struct VisionLend {
+              Model &m;
+              ~VisionLend() { m.vision_end(); }
+            } lend{m};
+            m.vision_begin(maxPatches);
+            for (const auto &im : r["images"]) {
+              ImageSpan spn;
+              spn.tokenOffset = im.at("offset").get<uint32_t>();
+              uint32_t w = im.at("width").get<uint32_t>();
+              uint32_t h = im.at("height").get<uint32_t>();
+              std::vector<uint8_t> rgb = decode_b64(im.at("rgb_b64").get<std::string>());
+              if (rgb.size() != size_t(w) * h * 3u)
+                throw std::runtime_error("image rgb_b64 byte length mismatch");
+              spn.nx = w / factor;
+              spn.ny = h / factor;
+              m.vision()->encode_rgb_u8(rgb.data(), w, h, spn.emb);
+              spans.push_back(std::move(spn));
+            }
           }
           m.prefill_multimodal(ids, spans);
         } else {

@@ -15,8 +15,10 @@ namespace eng {
 // produces [nVisTokens, outHidden] FP32 embeddings in the text model's hidden space.
 class VisionModel {
 public:
+  // elastic: the weights stay in host memory and are in VRAM only between place() (or
+  // place_own()) and unplace(), the engine lending the memory while pictures are encoded.
   VisionModel(vk::Gpu &gpu, const std::filesystem::path &mmprojPath,
-              const std::filesystem::path &spvDir, bool verbose = false);
+              const std::filesystem::path &spvDir, bool verbose = false, bool elastic = false);
   ~VisionModel();
 
   VisionModel(const VisionModel &) = delete;
@@ -27,6 +29,23 @@ public:
   uint32_t out_hidden() const { return outHidden_; }
   const float *image_mean() const { return mean_; }
   const float *image_std() const { return std_; }
+
+  // Elastic: a span of VRAM the engine lends (offset and size within a buffer).
+  struct Span {
+    vk::Buffer buf;
+    uint64_t off = 0, size = 0;
+  };
+  bool elastic() const { return elastic_; }
+  bool placed() const { return placed_; }
+  uint64_t weight_bytes() const { return homeBytes_; }
+  uint64_t scratch_bytes(uint32_t nPatches) const;
+  uint32_t patches_for(uint32_t width, uint32_t height) const { return (width / patchSize_) * (height / patchSize_); }
+  // The weights (copied from host memory) and the scratch for up to maxPatches patches into
+  // the spans, largest first; false, and nothing changed, if they do not fit.
+  bool place(const std::vector<Span> &spans, uint32_t maxPatches);
+  // The same into buffers of its own (VRAM when free, else host memory).
+  void place_own(uint32_t maxPatches);
+  void unplace();
 
   // Encode an RGB image (uint8 [H, W, 3], row-major) into projected embeddings
   // outEmbeddings [(H / (patch*merge)) * (W / (patch*merge)), outHidden].
@@ -48,6 +67,8 @@ private:
 
   void load_mmproj(const std::filesystem::path &path);
   void ensure_scratch(uint32_t nPatches);
+  // The scratch regions for nPatches patches (at least 64), in order: name and bytes.
+  std::vector<std::pair<std::string, uint64_t>> scratch_layout(uint32_t nPatches) const;
 
   vk::Gpu &gpu_;
   bool verbose_ = false;
@@ -74,7 +95,21 @@ private:
 
   vk::Buffer scratch_;
   uint32_t scratchPatches_ = 0;
-  std::map<std::string, uint64_t> soff_;
+  struct Slot {
+    vk::Buffer buf;
+    uint64_t off = 0;
+  };
+  std::map<std::string, Slot> sPlace_; // each scratch region's buffer and offset
+
+  // Elastic: each weight's place in the host copy, and what place_own() allocated.
+  struct Home {
+    uint64_t off = 0, bytes = 0;
+  };
+  bool elastic_ = false, placed_ = false, ownPlaced_ = false;
+  std::map<std::string, Home> home_;
+  vk::Buffer homeBuf_;
+  uint64_t homeBytes_ = 0;
+  vk::Buffer ownW_, ownS_;
 
   std::map<std::string, vk::Pipeline> pipe_;
 };

@@ -302,6 +302,37 @@ Measured not to pay:
   their measured time (they swing 10-13 ms a round), `v_dot2` in the dense attention kernels,
   and a fresh profile.
 
+### Pictures: the encoder in VRAM only while pictures come (2026-12-15)
+
+The picture encoder (`--mmproj`, Qwen4's 27-layer ViT, Q8_0 file unpacked to FP16: 889 MB)
+used to be loaded once at start. On this card that happened after the experts and the VRAM
+reserve were placed, so its weights went to host memory (the log said "VRAM"; `ENGINE_ALLOC_LOG`
+shows `host`), and a picture ran from there. Now (`ENGINE_VISION_ELASTIC`, on unless `=0`, for the
+cards without cooperative matrices) the weights stay in a pinned host copy, and for each request
+with pictures `vision_begin` evicts the guests of the layer-major prefill's store and stages and
+of the scratch tails (as the read evicts them) and places the weights and the scratch for the
+largest picture in those buffers (first fit, largest first: about 2.3 GB, three buffers and the
+scratch tails); `vision_end` gives them back before the read that follows, which uses them next,
+and the guests refill during the answer as after any read. If the KV cache has taken those
+buffers, guest arenas are given up for buffers of the encoder's own and regrown afterwards.
+
+Test server, the live settings, same pictures (printed text and shapes) and order:
+
+| | encoder in host memory (old) | elastic |
+|---|---:|---:|
+| 1024x768 picture, first token | 11.45 s (11.01 again) | 4.15 s (5.49 again) |
+| 1920x1080 picture, first token | 37.2 s | 10.9 s |
+| VRAM lent while encoding | - | 1,042 MiB / 1,363 MiB, in 130 ms (copy included) |
+| experts in VRAM at load | 1,808 (1.99 GiB) | 1,808 (1.99 GiB) |
+
+The answers are the same word for word (and right: the text, the colours, the three shapes).
+The encoder alone, `--probe-vision` with the whole card: 512x512 0.28 s, 1024x1024 1.97 s,
+1920x1088 6.2 s. llama.cpp's mtmd with the same Q8_0 file (`strata-vision`): Vulkan with flash
+attention off 0.48 / 3.31 s (with it on, every encode lost the device; 1080p would need a 4.3 GB
+attention buffer, over this card's 2 GiB limit), CPU 8 threads 4.4 / 21.9 / 59 s, 4 threads
+5.9 / 35.6 / 96 s. Against llama.cpp's CPU embeddings at 512x512: cosine 0.9991 a token on
+average, the worst token 0.896 (to look into).
+
 ### Heat: the laptop without its cooling pad (2026-12-15)
 
 40 minutes of requests back to back through the server (a 6K and a 27K document and a short

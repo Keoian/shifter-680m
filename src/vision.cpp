@@ -140,8 +140,8 @@ struct VitGeluPush {
 } // namespace
 
 VisionModel::VisionModel(vk::Gpu &gpu, const std::filesystem::path &mmprojPath,
-                         const std::filesystem::path &spvDir, bool verbose)
-    : gpu_(gpu), verbose_(verbose) {
+                         const std::filesystem::path &spvDir, bool verbose, bool elastic)
+    : gpu_(gpu), verbose_(verbose), elastic_(elastic) {
   auto mk = [&](const char *name, uint32_t pushBytes) {
     return gpu_.pipeline(spvDir / (std::string(name) + ".spv"), pushBytes);
   };
@@ -154,15 +154,20 @@ VisionModel::VisionModel(vk::Gpu &gpu, const std::filesystem::path &mmprojPath,
 
   load_mmproj(mmprojPath);
   if (verbose_) {
-    std::fprintf(stderr, "vision: loaded %s (%uL hidden=%u heads=%u merge=%u out=%u, %.1f MB VRAM)\n",
-                 mmprojPath.filename().c_str(), layers_, hidden_, heads_, spatialMerge_,
-                 outHidden_, arena_.size / 1e6);
+    std::fprintf(stderr, "vision: loaded %s (%uL hidden=%u heads=%u merge=%u out=%u, %.1f MB %s)\n",
+                 mmprojPath.filename().string().c_str(), layers_, hidden_, heads_, spatialMerge_, outHidden_,
+                 (elastic_ ? homeBytes_ : arena_.size) / 1e6,
+                 elastic_ ? "in host memory, in VRAM only while pictures are encoded"
+                 : arena_.deviceLocal ? "VRAM"
+                                      : "host memory: VRAM was full");
   }
 }
 
 VisionModel::~VisionModel() {
+  unplace();
   gpu_.free(scratch_);
   gpu_.free(arena_);
+  gpu_.free(homeBuf_);
 }
 
 void VisionModel::load_mmproj(const std::filesystem::path &path) {
@@ -416,6 +421,18 @@ void VisionModel::load_mmproj(const std::filesystem::path &path) {
 
   uint64_t totalBytes = 0;
   for (const auto &s : items) totalBytes += (s.bytes.size() + 255ull) & ~255ull;
+  if (elastic_) { // a host copy; place() copies it into VRAM the engine lends
+    homeBuf_ = gpu_.alloc_shared(totalBytes, "vision weights (host)");
+    homeBytes_ = totalBytes;
+    uint64_t off = 0;
+    for (const auto &s : items) {
+      gpu_.upload(homeBuf_, off, s.bytes.data(), s.bytes.size());
+      home_[s.name] = {off, s.bytes.size()};
+      w_[s.name] = {0, s.rows, s.cols};
+      off += (s.bytes.size() + 255ull) & ~255ull;
+    }
+    return;
+  }
   arena_ = gpu_.alloc(totalBytes, "vision weights");
 
   uint64_t off = 0;
@@ -426,35 +443,122 @@ void VisionModel::load_mmproj(const std::filesystem::path &path) {
   }
 }
 
+std::vector<std::pair<std::string, uint64_t>> VisionModel::scratch_layout(uint32_t nPatches) const {
+  const uint32_t P = std::max(nPatches, 64u);
+  const uint32_t mergeSq = spatialMerge_ * spatialMerge_;
+  const uint32_t U = (P + mergeSq - 1u) / mergeSq;
+  const uint32_t patchDim = 3u * patchSize_ * patchSize_;
+  return {{"patches", uint64_t(P) * patchDim * 4u},
+          {"pos_emb", uint64_t(P) * hidden_ * 4u},
+          {"pos_xy", uint64_t(P) * 8u},
+          {"x", uint64_t(P) * hidden_ * 4u},
+          {"cur", uint64_t(P) * hidden_ * 4u},
+          {"qkv", uint64_t(P) * 3u * hidden_ * 4u},
+          {"q", uint64_t(P) * hidden_ * 2u},
+          {"k", uint64_t(P) * hidden_ * 2u},
+          {"v", uint64_t(P) * hidden_ * 2u},
+          {"attn_o", uint64_t(P) * hidden_ * 4u},
+          {"ffn", uint64_t(P) * ffPad_ * 4u},
+          {"mm_hid", uint64_t(U) * (hidden_ * mergeSq) * 4u},
+          {"mm_out", uint64_t(U) * outHidden_ * 4u}};
+}
+
+uint64_t VisionModel::scratch_bytes(uint32_t nPatches) const {
+  uint64_t at = 0;
+  for (const auto &r : scratch_layout(nPatches)) at += (r.second + 255ull) & ~255ull;
+  return at;
+}
+
+bool VisionModel::place(const std::vector<Span> &spans, uint32_t maxPatches) {
+  if (!elastic_)
+    return false;
+  unplace();
+  struct Item {
+    std::string name;
+    uint64_t bytes;
+    bool weight;
+  };
+  std::vector<Item> items;
+  for (const auto &h : home_) items.push_back({h.first, h.second.bytes, true});
+  for (const auto &r : scratch_layout(maxPatches)) items.push_back({r.first, r.second, false});
+  std::sort(items.begin(), items.end(), [](const Item &a, const Item &b) { return a.bytes > b.bytes; });
+  std::vector<uint64_t> at(spans.size());
+  for (size_t k = 0; k < spans.size(); ++k) at[k] = (spans[k].off + 255ull) & ~255ull;
+  std::vector<std::pair<size_t, uint64_t>> where(items.size()); // span, offset in its buffer
+  for (size_t i = 0; i < items.size(); ++i) {
+    size_t k = 0;
+    for (; k < spans.size(); ++k)
+      if (at[k] + items[i].bytes <= spans[k].off + spans[k].size)
+        break;
+    if (k == spans.size())
+      return false; // does not fit: nothing placed
+    where[i] = {k, at[k]};
+    at[k] = (at[k] + items[i].bytes + 255ull) & ~255ull;
+  }
+  gpu_.begin();
+  for (size_t i = 0; i < items.size(); ++i) {
+    const Span &s = spans[where[i].first];
+    if (items[i].weight) {
+      const Home &h = home_.at(items[i].name);
+      gpu_.copy(homeBuf_, h.off, s.buf, where[i].second, h.bytes);
+      w_.at(items[i].name).addr = s.buf.address + where[i].second;
+    } else {
+      sPlace_[items[i].name] = {s.buf, where[i].second};
+    }
+  }
+  gpu_.submit_wait();
+  scratchPatches_ = std::max(maxPatches, 64u);
+  placed_ = true;
+  return true;
+}
+
+void VisionModel::place_own(uint32_t maxPatches) {
+  if (!elastic_)
+    return;
+  unplace();
+  ownW_ = gpu_.alloc(homeBytes_, "vision weights (lent)");
+  ownS_ = gpu_.alloc(scratch_bytes(maxPatches), "vision scratch (lent)");
+  gpu_.begin();
+  for (const auto &h : home_) {
+    gpu_.copy(homeBuf_, h.second.off, ownW_, h.second.off, h.second.bytes);
+    w_.at(h.first).addr = ownW_.address + h.second.off;
+  }
+  gpu_.submit_wait();
+  uint64_t at = 0;
+  for (const auto &r : scratch_layout(maxPatches)) {
+    sPlace_[r.first] = {ownS_, at};
+    at += (r.second + 255ull) & ~255ull;
+  }
+  scratchPatches_ = std::max(maxPatches, 64u);
+  placed_ = ownPlaced_ = true;
+}
+
+void VisionModel::unplace() {
+  if (!elastic_)
+    return;
+  if (ownPlaced_) {
+    gpu_.free(ownW_);
+    gpu_.free(ownS_);
+    ownW_ = {};
+    ownS_ = {};
+  }
+  sPlace_.clear();
+  for (auto &w : w_) w.second.addr = 0;
+  scratchPatches_ = 0;
+  placed_ = ownPlaced_ = false;
+}
+
 void VisionModel::ensure_scratch(uint32_t nPatches) {
   if (scratchPatches_ >= nPatches) return;
   gpu_.free(scratch_);
-  soff_.clear();
-  uint32_t P = std::max(nPatches, 64u);
-  uint32_t mergeSq = spatialMerge_ * spatialMerge_;
-  uint32_t U = (P + mergeSq - 1u) / mergeSq;
-  uint32_t patchDim = 3u * patchSize_ * patchSize_;
+  sPlace_.clear();
+  scratch_ = gpu_.alloc(scratch_bytes(nPatches), "vision scratch");
   uint64_t at = 0;
-  auto reg = [&](const char *name, uint64_t bytes) {
-    soff_[name] = at;
-    at += (bytes + 255ull) & ~255ull;
-  };
-  reg("patches", uint64_t(P) * patchDim * 4u);
-  reg("pos_emb", uint64_t(P) * hidden_ * 4u);
-  reg("pos_xy", uint64_t(P) * 8u);
-  reg("x", uint64_t(P) * hidden_ * 4u);
-  reg("cur", uint64_t(P) * hidden_ * 4u);
-  reg("qkv", uint64_t(P) * 3u * hidden_ * 4u);
-  reg("q", uint64_t(P) * hidden_ * 2u);
-  reg("k", uint64_t(P) * hidden_ * 2u);
-  reg("v", uint64_t(P) * hidden_ * 2u);
-  reg("attn_o", uint64_t(P) * hidden_ * 4u);
-  reg("ffn", uint64_t(P) * ffPad_ * 4u);
-  reg("mm_hid", uint64_t(U) * (hidden_ * mergeSq) * 4u);
-  reg("mm_out", uint64_t(U) * outHidden_ * 4u);
-
-  scratch_ = gpu_.alloc(at, "vision scratch");
-  scratchPatches_ = P;
+  for (const auto &r : scratch_layout(nPatches)) {
+    sPlace_[r.first] = {scratch_, at};
+    at += (r.second + 255ull) & ~255ull;
+  }
+  scratchPatches_ = std::max(nPatches, 64u);
 }
 
 void VisionModel::fill_mrope_coords(uint32_t basePos, uint32_t nx, uint32_t ny,
@@ -480,7 +584,12 @@ void VisionModel::encode_rgb_u8(const uint8_t *rgb, uint32_t width, uint32_t hei
   const uint32_t nUnits = nPatches / (spatialMerge_ * spatialMerge_);
   const uint32_t patchDim = 3u * patchSize_ * patchSize_;
 
-  ensure_scratch(nPatches);
+  if (elastic_) {
+    if (!placed_ || scratchPatches_ < nPatches)
+      throw std::runtime_error("vision: elastic encoder used without enough VRAM placed (vision_begin)");
+  } else {
+    ensure_scratch(nPatches);
+  }
 
   // 1. Pack normalized image patches & bilinear-interpolated 2D pos embeddings in 2x2 merge order.
   std::vector<float> patches(size_t(nPatches) * patchDim);
@@ -541,12 +650,15 @@ void VisionModel::encode_rgb_u8(const uint8_t *rgb, uint32_t width, uint32_t hei
     }
   }
 
-  gpu_.upload(scratch_, soff_["patches"], patches.data(), patches.size() * 4u);
-  gpu_.upload(scratch_, soff_["pos_emb"], posEmb.data(), posEmb.size() * 4u);
-  gpu_.upload(scratch_, soff_["pos_xy"], posXY.data(), posXY.size() * 4u);
+  auto up = [&](const char *name, const void *src, size_t n) {
+    const Slot &s = sPlace_.at(name);
+    gpu_.upload(s.buf, s.off, src, n);
+  };
+  up("patches", patches.data(), patches.size() * 4u);
+  up("pos_emb", posEmb.data(), posEmb.size() * 4u);
+  up("pos_xy", posXY.data(), posXY.size() * 4u);
 
-  const uint64_t SA = scratch_.address;
-  auto R = [&](const char *name) { return SA + soff_[name]; };
+  auto R = [&](const char *name) { const Slot &s = sPlace_.at(name); return s.buf.address + s.off; };
   const bool hasCoop = gpu_.info().cooperativeMatrix;
   const uint32_t gemmTm = hasCoop ? 128u : 64u;
   auto gemm = [&](const std::string &wname, uint64_t x, uint64_t y, uint32_t T,
@@ -634,7 +746,7 @@ void VisionModel::encode_rgb_u8(const uint8_t *rgb, uint32_t width, uint32_t hei
   gpu_.submit_wait();
 
   outEmbeddings.resize(size_t(nUnits) * outHidden_);
-  gpu_.download(scratch_, soff_["mm_out"], outEmbeddings.data(), outEmbeddings.size() * 4u);
+  gpu_.download(sPlace_.at("mm_out").buf, sPlace_.at("mm_out").off, outEmbeddings.data(), outEmbeddings.size() * 4u);
 }
 
 } // namespace eng

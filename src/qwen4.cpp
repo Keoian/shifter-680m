@@ -631,8 +631,13 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
     // upload weights (hot tensors first) so batch_/kv_/state_ stay resident.
     ensure_kv(std::min<uint32_t>(opt_.capacity, 4096u));
     qwen4_upload_weights();
-    if (!opt_.mmproj.empty())
-      vision_ = std::make_unique<VisionModel>(gpu_, opt_.mmproj, spv, opt_.verbose);
+    if (!opt_.mmproj.empty()) {
+      // The picture encoder's weights in host memory, in VRAM only while pictures are
+      // encoded (vision_begin: in the layer-major prefill's buffers, which the read after
+      // the pictures empties anyway). ENGINE_VISION_ELASTIC=0: in VRAM from the start.
+      const char *ve = std::getenv("ENGINE_VISION_ELASTIC");
+      vision_ = std::make_unique<VisionModel>(gpu_, opt_.mmproj, spv, opt_.verbose, !(ve && ve[0] == '0'));
+    }
   }
 
   if (!ck_.is_exl3()) {
@@ -4664,6 +4669,50 @@ void Model::qwen4_cpu_adapt(double verifySec) {
     if (--a.hold == 0) a.phase = 0;
     break;
   }
+}
+
+// Lend the elastic picture encoder VRAM: the guests of the layer-major prefill's store and
+// stages and of the scratch tails are evicted (as a prefill evicts them; the read after the
+// pictures uses those buffers next) and the encoder is placed in them. If it does not fit
+// (the KV cache took those buffers), guest arenas are given up for buffers of its own.
+void Model::vision_begin(uint32_t maxPatches) {
+  if (!vision_ || !vision_->elastic())
+    return;
+  const auto t0 = std::chrono::steady_clock::now();
+  vision_->unplace();
+  qwen4_guests_evict(true, UINT32_MAX);
+  std::vector<VisionModel::Span> spans;
+  for (const vk::Buffer *b : {&prefillStore_, &expertStage_, &expertStageB_})
+    if (b->buffer && b->deviceLocal) spans.push_back({*b, 0, b->size});
+  if (batch_.deviceLocal)
+    for (const BatchLend &r : batchLend_) {
+      const uint64_t from = r.off + uint64_t(r.firstRow) * r.rowBytes;
+      if (r.off + r.bytes > from) spans.push_back({batch_, from, r.off + r.bytes - from});
+    }
+  visionOwn_ = !vision_->place(spans, maxPatches);
+  if (visionOwn_) {
+    const uint64_t need = vision_->weight_bytes() + vision_->scratch_bytes(maxPatches);
+    while (gpu_.device_local_free() < need + vramReserve_ && qwen4_guest_arena_free_one()) {
+    }
+    vision_->place_own(maxPatches);
+  }
+  if (opt_.verbose) {
+    uint64_t lent = 0;
+    for (const auto &s : spans) lent += s.size;
+    std::fprintf(stderr, "vision: %.0f MiB for pictures of up to %u patches %s, in %.0f ms\n",
+                 (vision_->weight_bytes() + vision_->scratch_bytes(maxPatches)) / 1048576.0, maxPatches,
+                 visionOwn_ ? "in buffers of its own (the prefill's were too small)" : "lent from the prefill's buffers",
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+  }
+}
+
+void Model::vision_end() {
+  if (!vision_ || !vision_->elastic() || !vision_->placed())
+    return;
+  vision_->unplace();
+  if (visionOwn_)
+    qwen4_guest_arenas_grow(); // the VRAM it had back to guests
+  visionOwn_ = false;
 }
 
 void Model::qwen4_cpu_stop() {

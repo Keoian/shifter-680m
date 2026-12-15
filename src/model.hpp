@@ -76,6 +76,11 @@ public:
   void prefill_multimodal(const std::vector<uint32_t> &ids, const std::vector<ImageSpan> &images);
   VisionModel *vision() { return vision_.get(); }
   bool vision_enabled() const { return vision_ != nullptr; }
+  // Pictures with an elastic encoder (ENGINE_VISION_ELASTIC): vision_begin lends it VRAM for
+  // pictures of up to maxPatches patches, vision_end takes the VRAM back. In between, only
+  // the encoder may run. No-ops for an encoder kept in VRAM.
+  void vision_begin(uint32_t maxPatches);
+  void vision_end();
   using ProgressFn = std::function<void(uint32_t doneTokens, uint32_t totalTokens)>;
   void set_progress_cb(ProgressFn cb) { progressCb_ = std::move(cb); }
   // Prefill `ids`, returning log p(targets[i] | ids[0..i]) for every position.
@@ -455,6 +460,7 @@ private:
   std::unique_ptr<DsparkEngine> dspark_;
   std::unique_ptr<ple::EngramTable> pleTable_;
   std::unique_ptr<VisionModel> vision_;
+  bool visionOwn_ = false; // vision_begin fell back to buffers of the encoder's own
   bool isInkling_ = false;
   bool isQwen4_ = false;
   uint32_t inkSlots_ = 0;
