@@ -299,7 +299,11 @@ Measured not to pay:
   is best. (`ENGINE_HOST_FIRST=1`)
 - **Column sums of every expert**, which save an instruction a weight: 10% faster on experts in
   VRAM, but the 63 MiB of table push out 55 of them, and the misses cost as much.
-  (`ENGINE_COLSUM=1`)
+  (`ENGINE_COLSUM=1`) Measured again 2026-12-15 with the CPU experts on: in VRAM 65.6 tok/s at 6K
+  against 71.5; the table in host memory instead (no expert loses its place, 6 KB an expert over
+  the bus) 72.5 at 6K but 59.0 at 27K against 60.5, where more experts cross the bus. Either way
+  the texts changed (the unsigned kernel and the CPU's signed sums part in the last bits), so it
+  would need its own quality check for at most 1%.
 - **Waiting for the CPU between submissions** (a timeline semaphore for each wait) instead of
   inside one: 60 us a submission, 4.9 ms for the 80 of a step, nearly what the CPU saves. The
   card's command processor waits for an event instead, 5.5 us a hand-over.
