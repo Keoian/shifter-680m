@@ -33,6 +33,23 @@ rem Sparse attention: 2 = a pool's four scores summed over 8 lanes each and one 
 rem (attention -23% on a 27K read, which reads at 658 tok/s instead of 578-619; -17% a writing round);
 rem 1 = the rescale alone, 0 = once a position. Perplexity over a 65K text within noise for all three.
 if "%ENGINE_QSA_BATCH_SOFTMAX%"=="" set "ENGINE_QSA_BATCH_SOFTMAX=2"
+rem Pictures: the Q8_0 picture encoder. Its 889 MB stay in host memory and go to VRAM only while a
+rem request's pictures are encoded, lent from the prefill's buffers (ENGINE_VISION_ELASTIC, on by
+rem default): a 1024x768 picture's first token in 4.2 s instead of 11.5 s. SHIFTER_MMPROJ=none: no pictures.
+if "%SHIFTER_MMPROJ%"=="" set "SHIFTER_MMPROJ=C:\git\ai\PolyStrata-data\models\qwen4-35b-a3b-UD-Q3_K_XL\mmproj-Q8_0.gguf"
+if /i not "%SHIFTER_MMPROJ%"=="none" if not exist "%SHIFTER_MMPROJ%" (
+  echo picture encoder not found: %SHIFTER_MMPROJ% - starting without pictures
+  set "SHIFTER_MMPROJ=none"
+)
+rem Pictures are scaled to fit 2,040 image tokens (32x32 pixels each: 1920x1080 and its area), which
+rem bounds the VRAM lent (about 1.4 GB) and the encode (about 6 s). The server's own default is 4,096.
+if "%SHIFTER_IMAGE_MAX_TOKENS%"=="" set "SHIFTER_IMAGE_MAX_TOKENS=2040"
+rem On by themselves on AMD's own driver (each has an =0 switch, see docs\RADEON_PRO_5500M.md): 8-bit
+rem queries and keys in sparse attention while reading (ENGINE_QSA_INT8Q), half-precision queries
+rem (ENGINE_QSA_DOT2Q), the pool scorers (ENGINE_QSA_SCORE_LANE, ENGINE_QSA_TILE_DOT2), few-token
+rem prefill experts (ENGINE_MOE_SMALL), the CPU experts' share chosen by measured round time when the
+rem CPU is throttled (ENGINE_CPU_ADAPT), the delta-net and projection kernels (ENGINE_GDN_SPLIT,
+rem ENGINE_GDN_TORDER, ENGINE_GEMV_AHEAD, ENGINE_GEMV_2ROW, ENGINE_HC_ROWLANE, ENGINE_HEAD_WAVES5).
 if exist api-key.txt set /p SHIFTER_API_KEY=<api-key.txt
 set "SHIFTER_HOST=127.0.0.1"
 if not "%SHIFTER_API_KEY%"=="" set "SHIFTER_HOST=0.0.0.0"
@@ -42,4 +59,5 @@ netstat -ano | findstr /R /C:":%SHIFTER_PORT% .*LISTENING" >nul && (
 )
 .venv\Scripts\python.exe serve.py --model "%SHIFTER_MODEL%" --engram "%SHIFTER_ENGRAM%" ^
   --expert-profile "%SHIFTER_PROFILE%" --capacity %SHIFTER_CAPACITY% --chunk %SHIFTER_CHUNK% --spec-k 4 --mtp-vocab 65536 ^
-  --mmproj none --host %SHIFTER_HOST% --port %SHIFTER_PORT% --name qwen4-35b-a3b %*
+  --mmproj "%SHIFTER_MMPROJ%" --image-max-tokens %SHIFTER_IMAGE_MAX_TOKENS% ^
+  --host %SHIFTER_HOST% --port %SHIFTER_PORT% --name qwen4-35b-a3b %*
