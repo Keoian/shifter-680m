@@ -398,7 +398,7 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   // wave (same scores to the bit). ENGINE_QSA_SCORE_DEC=0: a pool a workgroup and token.
   if (const char *e = std::getenv("ENGINE_QSA_SCORE_DEC"); !(e && e[0] == '0') && max_verify() <= 5u)
     pipe_["q4_qsa_score_dec"] = mk("qwen4_qsa_score_dec", sizeof(QsaScoreTilePush), {5u, 8u});
-  if (max_verify() <= 5u) // ENGINE_QSA_SCORE_LANE=1: a pool a lane (other rounding)
+  if (max_verify() <= 5u) // a pool a lane (other rounding; on for AMD's driver, see the dispatch)
     pipe_["q4_qsa_score_lane"] = mk("qwen4_qsa_score_lane", sizeof(QsaScoreTilePush), {5u});
   if (hasCoop)
     pipe_["q4_qsa_score_wmma"] = mk("qwen4_qsa_score_wmma", sizeof(QsaScoreWmmaPush));
@@ -2409,7 +2409,11 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
       if (attnStampsDec && opt_.timing) stamp("attn.pre");
       // ENGINE_QSA_TILE_DEC=1: the tiled scorer of prefill for these few tokens too
       static const bool tileDec = [] { const char *e = std::getenv("ENGINE_QSA_TILE_DEC"); return e && e[0] == '1'; }();
-      static const bool laneDec = [] { const char *e = std::getenv("ENGINE_QSA_SCORE_LANE"); return e && e[0] == '1'; }();
+      // A pool a lane (qwen4_qsa_score_lane), on for AMD's own driver: over the 65K text
+      // through the writing path 1.3998 against 1.4005 (-0.0005 +/- 0.0006 nats a token).
+      // ENGINE_QSA_SCORE_LANE=0: the exact scorer (qwen4_qsa_score_dec).
+      static const bool laneDec = [this] { const char *e = std::getenv("ENGINE_QSA_SCORE_LANE");
+                                           return e && e[0] ? e[0] == '1' : gpu_.info().amdProprietary; }();
       if (tileDec && pipe_.count("q4_qsa_score_tile")) {
         QsaScoreTilePush sc{R("iqr"), pooledK, R("qsa_scores"), pos0, scoreStride, T, maxRealPools};
         gpu_.dispatch(pipe_["q4_qsa_score_tile"], sc, (maxRealPools + 63u) / 64u, (T + 31u) / 32u);

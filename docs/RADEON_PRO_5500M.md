@@ -291,6 +291,17 @@ Measured not to pay:
   `build/tried/exl3_gemm_rdna2_t2.comp`, `bench_moegemm.cpp`): the same bits but slower at every
   size (about 256 tokens an expert: gate/up 4.61 -> 5.34 ms, down 5.00 -> 6.07). The 64-token
   kernel reaches 7-7.6 TOPS alone, so repeated decoding is not what holds it back.
+- **Decode/verify pool scores a pool a lane** (`qwen4_qsa_score_lane`, on for AMD's driver;
+  `ENGINE_QSA_SCORE_LANE=0` takes `qwen4_qsa_score_dec`, the exact batched scorer, itself 14%
+  faster at 65K than the old pool-a-workgroup one with the same bits): the tokens' query heads
+  in LDS, a lane walks its pool's key, no cross-lane sums. A writing round's scores 1.12 ->
+  0.45 ms at 27K, 2.33 -> 1.00 ms at 65K (linear in the context). Other summing order: over
+  the 65K text through the writing path (`--ppl-verify 4`) 1.3998 against 1.4005 (-0.0005 +/-
+  0.0006 nats a token); same texts at 6K and 27K.
+- **AMD's compiler emits `v_dot2_f32_f16`** (two half products into an f32 sum in one
+  instruction) for `fma(float(a.x), float(b.x), fma(float(a.y), float(b.y), acc))` or
+  `float(a.x) * float(b.x) + float(a.y) * float(b.y) + acc`, not for `dot(vec2(a), vec2(b))`
+  (`build/dotprobe`).
 - **The delta-net state in thread order** (`TORDER` in `gdn_rec` and `gdn_rec_s_pf`, its only readers
   and writers on this card; `ENGINE_GDN_TORDER=0` row-major): row i = part * 32 + m, column j
   of a head at float ((m / 4) * 512 + (j / 8) * 32 + part * 8 + j % 8) * 4 + m % 4, so a wave
