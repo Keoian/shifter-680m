@@ -250,6 +250,14 @@ estimate from other code is not a measurement.
 
 Measured not to pay:
 
+- **Five drafts a step instead of four**, again, now that a verify step is cheaper (through the
+  server, fixed prompts, alternating): 48.0 / 45.1 / 40.9 tok/s at 1K / 6K / 27K against 47.7 /
+  49.8 / 41.4. Four stays.
+- **Sparse attention for four tokens a workgroup**, each selected pool read once for all four
+  (with the selection listed in ascending order, the same bits as the per-token kernel): 14.2 s
+  of attention at 27K against 11.7. The time goes into the arithmetic for each position (a dot
+  product, a sum across lanes, two exponentials, for every token and head), not into reading
+  the pools; fewer workgroups with more shared memory hide it worse. Not kept.
 - **The grouped sparse prefill** (keys shared by 16 tokens, `ENGINE_QSA_PREFILL=grouped`), which
   this card does not use because it gives wrong results here: it is also slower, 16.6 s of
   attention at 27K tokens against 11.6 for the exact per-token kernel. Not worth repairing.
