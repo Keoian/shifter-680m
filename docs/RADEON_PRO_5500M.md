@@ -451,6 +451,14 @@ Measured, and not worth the change:
   outputs on that data; 32 outliers 38.1 -> 40.7). In the engine HC 5.97 -> 5.19 ms a round at
   6K; the outliers' sum order differs, so the text changes: writing path over 24 x 512 tokens
   3.6135 against 3.6265 (-0.0036 +/- 0.0027 nats a token).
+- **Through the server, 2026-12-15 early morning** (`bench_serve.py --fixed`, 2 runs, GPU gated at
+  74 C), read / write tok/s: 1K 498-549 / 44.9-59.0 (the day before 548-600 / 43.3-52.0), 6K
+  640-667 / 51.2-52.4 (626-631 / 48.7-50.9), 27K 631-657 / 38.0-44.4 (606-608 / 40.4-41.7). A
+  chat answer is harder to draft than the command line's continuation: 2.9-3.3 tokens a round
+  against 4.0, so the server writes 51-58 tok/s at 6K where the command line writes 71. With
+  `ENGINE_SERVE_TIMES=1` a warm round is 53-56 ms: drafts 6.6-7.4, verify 42.5-44.5, sampling
+  0.9, commit 2.0-2.2, outside the engine loop 0.9-1.3 (the first request after a start: verify
+  60.5 ms, the expert cache still cold).
 - **Coding test on the live server after all of the above** (2026-12-15, capacity 262,144, 8-bit
   cache, mode 2, HC a row a lane): 86 of 96 sampled (84 before), 22 of 24 greedy (22).
 - **262,144 positions** (the start script's capacity now; the 8-bit cache makes it fit): a
