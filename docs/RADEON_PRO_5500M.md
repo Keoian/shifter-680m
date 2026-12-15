@@ -388,6 +388,17 @@ Measured, and not worth the change:
 - **One softmax rescale a pool in sparse attention** (`ENGINE_QSA_BATCH_SOFTMAX=1`, now on in the
   start script): attention 13.0 -> 11.8 s at 27K, the read 46.7 -> 44.8 s; over a 65K text
   +0.0005 +/- 0.0005 nats a token.
+- **Sparse attention's scores over 8 lanes** (`ENGINE_QSA_BATCH_SOFTMAX=2`, on in the start
+  script): lanes 8c..8c+7 take cell c of a pool, so one 3-step clustered add and four lane
+  reads replace four 32-lane reductions; each product is one `v_fma_mix_f32` (the compiler had
+  split them into conversions and FMAs); one `exp` gives the four weights; no rescale while the
+  max stays (bit-identical to without those two). `bench_qsa`: 18.7 -> 15.9 ms (16-bit cache),
+  21.7 -> 16.5 ms (8-bit) for 512 tokens at 27K. In the engine, alternating: attention 11.85 ->
+  9.13 s on a 27K read (578/619 -> 658 tok/s), a writing round's attention 3.61 -> 3.01 ms; over
+  the 65K text +0.0002 +/- 0.0005 nats a token against mode 1.
+- **Every float-to-half conversion is round-toward-zero** on AMD's compiler here
+  (`v_cvt_pkrtz_f16_f32`, also for `f16vec2()` and under `precise`): the 8-bit cache's decoded
+  values sit up to one half ulp low (0.02% on average, against 0.4% and more from the 8 bits).
 - **An 8-bit KV cache** (as first measured): worth more at long contexts than the 27K measurement below suggests.
   At 65,536 tokens, 750 MiB of VRAM taken from the experts (about what 8 bits would free there)
   took expert reads from VRAM from 42.6% to 21.4% and writing from 46.4 to 37.9 tok/s (-18%), and

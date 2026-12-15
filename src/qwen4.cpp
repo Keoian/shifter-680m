@@ -368,7 +368,9 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   if (const char *e = std::getenv("ENGINE_QSA_ATTN_PF"); e && e[0]) qsaPf = e[0] != '0';
   const char *qsaAttnSpv = qsaPf ? "qwen4_qsa_attn_pf" : "qwen4_qsa_attn";
   const char *qb = std::getenv("ENGINE_QSA_BATCH_SOFTMAX");
-  const uint32_t qsaBatch = (qsaPf && qb && qb[0] == '1') ? 1u : 0u; // only the pipelined kernel has it
+  // 1: one softmax rescale a pool; 2: that, with a pool's four scores summed over
+  // 8 lanes each (qwen4_qsa_attn_pf.comp). Only the pipelined kernel has them.
+  const uint32_t qsaBatch = (qsaPf && qb && (qb[0] == '1' || qb[0] == '2')) ? uint32_t(qb[0] - '0') : 0u;
   pipe_["q4_qsa_attn_dec"] = mk(qsaAttnSpv, sizeof(QsaAttnPush), {1u, 0u, qsaBatch});
   // One workgroup per (KV head, token): the exact sparse attention the decode
   // path uses, for prefill batches. See qsaExactPrefill_.

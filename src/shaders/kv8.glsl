@@ -3,6 +3,11 @@
 // own (the cache is committed in pages of 1,024 positions, which a scale beside
 // each row would break). The loaders below give exactly the half-float values and
 // types the FP16 cache's loads give, so each kernel's arithmetic stays as it is.
+// AMD's compiler makes every float-to-half conversion here v_cvt_pkrtz_f16_f32
+// (toward zero; an explicit f16vec2() and `precise` give the same), so a decoded
+// value sits up to one half ulp below the nearest half: 0.02% on average, against
+// 0.4% and more from the 8 bits (bench_qsa: bit-identical to an FP16 cache that
+// holds the same values truncated).
 // A kernel that includes this declares KV8 and its push constants' kscale/vscale.
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer KvScale { float v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 8) buffer KvW2 { uvec2 v[]; };
