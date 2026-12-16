@@ -1789,7 +1789,35 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    # web/chat.html: a chat page for a browser, at /chat and at / (when the client asks for
+    # HTML: API clients that read / for health get the JSON as before). The page holds no
+    # secret; it asks for the API key and keeps it in the browser, and talks only to this server.
+    CHAT_PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web", "chat.html")
+
+    def send_chat_page(self):
+        try:
+            with open(self.CHAT_PAGE, "rb") as f:
+                data = f.read()
+        except OSError:
+            self.send_json(404, {"error": {"message": "web/chat.html is missing"}})
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                         "img-src data: blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; "
+                         "frame-ancestors 'none'")
+        self.end_headers()
+        self.wfile.write(data)
+
     def do_GET(self):
+        path = self.path.split("?", 1)[0].rstrip("/")
+        if path == "/chat" or (path == "" and "text/html" in (self.headers.get("Accept") or "")):
+            self.send_chat_page()
+            return
         if self.path.rstrip("/") not in ("/health", "") and not self.authorized():
             return
         if self.path.rstrip("/") == "/v1/models":
