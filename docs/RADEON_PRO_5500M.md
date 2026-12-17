@@ -3,7 +3,10 @@
 Machine: MacBook Pro 16 (2019) under Windows 11, Radeon Pro 5500M (`gfx1012`, RDNA1, 8 GB,
 AMD driver 23.9.3, hybrid mode with the Intel iGPU driving the display), i9-9980HK, 32 GB.
 Model: Qwen4-35B-A3B, `turboderp/Qwen4-35B-A3B-exl3` revision `3.17bpw_h4_ng8`.
-Branch `radeon-pro-5500m`, local commits only. State of 2026-12-13, late evening.
+Branch `radeon-pro-5500m`, published as this repository's `main`. Begun 2026-12-13.
+
+**The short version** (the machine, the results, what worked, what did not and why):
+[RADEON_PRO_5500M_HISTORY.md](RADEON_PRO_5500M_HISTORY.md). This file is the lab notebook behind it.
 
 **Status.** The server on port 8081 runs this build, with four CPU threads computing experts
 that are not in VRAM and the delta net's weights in 6 bits. Earlier versions of this report said more than once that nothing was left to tune;
