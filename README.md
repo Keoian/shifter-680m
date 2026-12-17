@@ -22,10 +22,26 @@ and the original 780M README as [`README.upstream-780m.md`](README.upstream-780m
 > speedups switch on only under **AMD's own driver**; other RDNA1 cards (RX 5500/5600/5700)
 > should work but are untested.
 
-## Results
+## Speed by context length
 
-Through the server: fixed prompts (a document and "summarize"), 300-token answers, greedy
-decoding, same laptop for every column.
+### On the command line (latest build, continuing a document)
+
+| Context | Reading | Writing |
+|---|---:|---:|
+| 6K | ~731 tok/s | ~71–72 tok/s |
+| 27K | ~690 | ~57–61 |
+| 65K | ~655–668 | ~52–56 |
+| 98K (14 Dec build) | 418 | 21.5 |
+| 126K (14 Dec build) | 443 | 22.1 |
+| 245K | ~502 | ~23 |
+
+The 98K and 126K rows are from an older build, on a text that repeats itself (which flatters
+writing); every row since then reads faster. Reading 126K tokens took 284 s on that build.
+
+### Through the server (chat answers)
+
+Fixed prompts (a document and "summarize"), 300-token answers, greedy decoding, the same
+laptop for every column:
 
 | | first working port | **this repository** | PolyStrata, same model (UD-Q3_K_XL) | llama.cpp Vulkan |
 |---|---:|---:|---:|---:|
@@ -37,19 +53,45 @@ decoding, same laptop for every column.
 | Writing, 6K | 22.4 | **51–52** | 24.2 | 11.8 |
 | Writing, 27K | 19.9 | **38–44** | 24.0 | 11.2 |
 | Writing, 61K | 18.5 | **33.5** | 19.5 | 9.0 |
+| First token, 1K / 6K (14 Dec) | 4.4 / 22.0 s | **1.9 / 10.5 s** | 7.3 / 29.1 s | 13.3 / 115 s |
+| First token, 27K / 61K (14 Dec) | 93 / 230 s | **44 / 105 s** | 121 / 282 s | 938 / 3,559 s |
 | Largest context | 81,920 | **262,144** | 262,144 | 16K as configured |
 
-On the command line, continuing a document (latest build):
+This repository's speed rows are from 15 December (61K from 14 December). llama.cpp ran with
+its own default offloading, not tuned; PolyStrata is a tuned engine for the same model.
 
-| Context | Reading | Writing |
+### Short prompts
+
+Reading 100 tokens takes 0.51 s, 300 tokens 0.78 s, 600 tokens 1.10 s and 1,024 tokens
+1.50 s. The last few tokens of every prompt go through the writing path's verify step rather
+than a full 40-layer pass, which saves 150–200 ms a request.
+
+### Under sustained load
+
+| Back-to-back requests | Reading 6K / 27K | Writing 6K / 27K |
 |---|---:|---:|
-| 6K | ~731 tok/s | ~71–72 tok/s |
-| 27K | ~690 | ~57–61 |
-| 65K | ~655–668 | ~46–55 |
-| 245K | ~502 | ~23 |
+| Rested laptop (first request) | 641 / 650 tok/s | 44 / 46 tok/s |
+| No cooling pad, after 5 minutes | 428 / 433 | 33 / 31 (swinging 22–40) |
+| Cooling pad, after 5 minutes (CPU switch on) | 659 / 601 | 40 / 41 |
 
-Pictures (first token through the server): 1024×768 in **4.2 s**, 1920×1080 in **10.9 s**.
-About 12.8 GB of RAM stays free while serving.
+Without good cooling the card cuts its own power after a few minutes (reading drops by a
+third) and the CPU falls to about 1 GHz. The CPU switch (`ENGINE_CPU_ADAPT`) recovers part of
+the writing speed: +13–16% with the pad under continuous load, up to +25% without it.
+
+### What changes with context
+
+- **Reading** slows slowly with context: attention grows with it while the experts and the
+  delta net don't. A 6K prompt reads at ~730 tok/s, 245K at ~500.
+- **Writing** slows more: the 8-bit KV cache needs about 10 KB a token (10 attention layers;
+  2.7 GB at 262K), and that memory comes from the experts held on the card, so more expert
+  reads cross the bus. At the longest contexts (a 245K prompt) the reading pass's own
+  buffers are given up too.
+- **The text matters for writing.** The draft head guesses chat answers less well (2.9–3.3
+  tokens a round) than document continuations (4.0), so the server writes 51–58 tok/s at 6K
+  where the command line writes 71.
+- **Pictures:** the first token of a 1024×768 picture's answer after 4.2 s, of a 1920×1080
+  picture after 10.9 s.
+- About 12.8 GB of RAM stays free while serving with pictures on.
 
 ## Quality
 
@@ -57,15 +99,63 @@ About 12.8 GB of RAM stays free while serving.
 |---|---|
 | Perplexity, 24 chunks of 512 tokens | **3.610** before the speed work; every change since was checked against it or against the 65K text below |
 | Perplexity over a 65,536-token text | **1.4002**; every change that rounds differently was compared here position by position, and each stayed within its error (shifts of 0.0002 to 0.0007 nats a token) |
+| WikiText-2, 100 chunks of 512 | **7.648** with the live settings, 7.609 with the approximations below off (+0.5%); see the comparison with Unsloth below |
 | [Coding test](docs/CODING_TEST.md), 24 tasks | **23 of 24** greedy, **90 of 96** sampled at temperature 0.7; 82-90 of 96 on every build |
 | 8-bit KV cache against 16-bit | 1.4005 against 1.4004 over 65K tokens; coding test unchanged |
-| 6-bit (rotated) delta-net weights against 8-bit | +0.0007 ± 0.0007 nats a token over 65K tokens |
+| 6-bit (rotated) delta-net weights against 8-bit | +0.0007 ± 0.0007 nats a token over 65K tokens, +0.0041 ± 0.0019 on 24 × 512 short chunks: the main part of the 0.5% above |
 | 262K context | over a 262K text, every 16K block past 131K scores better with the whole context than with half |
 | Pictures | printed text, colours and shapes read back correctly at 1024×768 and 1080p |
 
 Quants compared on this card: **3.17 bpw** (used) scored 3.610; 4.17 bpw scored 3.602, no
 measurable gain, and was a third slower; 2.65 and 3.65 bpw have no kernels for their expert
 widths.
+
+## Accuracy against Unsloth's GGUF in llama.cpp
+
+The most direct comparison available: the same text, the same tokens and the same n-gram
+table, two engines and two quants.
+
+- **Text:** WikiText-2's `wiki.test.raw`, the first 100 chunks of 512 tokens (the setup of
+  bartowski's published tables for this model), the second half of each chunk scored.
+- **llama.cpp:** build b12974, compiled here from source (CPU), with Unsloth's
+  `UD-Q3_K_XL` GGUF. Its tokenizer gives exactly our tokens (297,193, no difference).
+- **The n-gram ("engram") table** is the same file for both: the IQ4_NL table inside that GGUF.
+
+| Setup | Perplexity |
+|---|---:|
+| llama.cpp b12974, Unsloth UD-Q3_K_XL | **7.184** ± 0.117 |
+| shifter, EXL3 3.17 bpw, approximations off | 7.609 |
+| shifter, EXL3 3.17 bpw, live settings | **7.648** |
+| shifter, all 580 chunks of the test file | 7.619 |
+| shifter without the n-gram table | 38.3 |
+
+On a 24-chunk document of our own the two were closer: llama.cpp 3.535 (3.543 with the build
+from source), shifter 3.610 with the 3.17 bpw quant and 3.602 with the 4.17 bpw one.
+
+**The two files carry different amounts of information.** "UD-Q3_K_XL" is closer to a 4-bit
+quant where it matters:
+
+| Part of the model | Unsloth UD-Q3_K_XL | EXL3 3.17 bpw (ours) |
+|---|---|---|
+| Experts (33B parameters) | IQ3_S, Q4_K and IQ4_XS: about 4.0 bits | 3 bits |
+| Dense weights (1.75B) | Q8_0 | about 7 bits stored, run as 8 (the delta net as 6 in the live settings) |
+| Output head | Q6_K, about 6.5 bits | 4 bits |
+| Weights in all, without the n-gram table | about 19.4 GB | 15 GB |
+
+**What is and isn't known:**
+- shifter with this repository's quant scores about 6% higher perplexity on WikiText-2 than
+  llama.cpp with Unsloth's file. How much of that is the 30% fewer bits and how much the
+  engines is not separated. A llama.cpp run with an Unsloth file of about our size (3-bit
+  experts, such as UD-IQ3_XXS) would separate it.
+- The engine's own speed approximations account for 0.5% of the 6%.
+- KL divergence against the full-precision model was not measured: it needs the ~70 GB BF16
+  model.
+- Published numbers from other uploaders don't compare with these: bartowski's BF16 GGUF
+  scores 7.536 on WikiText-2's first 100 chunks (llama.cpp b12969; its context size isn't
+  stated), worse than Unsloth's 3-bit file above, so files from different uploaders differ by
+  more than their quantization.
+- shifter can't load Unsloth's GGUF itself: it has no kernels for llama.cpp's IQ3_S, Q4_K,
+  IQ4_XS and Q6_K formats.
 
 ## How it was tested
 

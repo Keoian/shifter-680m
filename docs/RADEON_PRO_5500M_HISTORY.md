@@ -91,6 +91,7 @@ The server writes slower than the command line (about 51–58 against 71 tok/s a
 - **Perplexity** stayed within noise of the 16-bit-cache, 8-bit-weight baseline through every change: 3.610 on 24 × 512 tokens, and 1.4002 ± noise over a 65K-token text.
 - **Coding test** on the live server: 90 of 96 sampled answers (temperature 0.7) and 23 of 24 greedy, up from 86 and 22 before the last day's changes. The tasks, the grading and every run are in [`CODING_TEST.md`](CODING_TEST.md).
 - **Pictures:** the printed text, its colours and the shapes in a test picture read back correctly at 1024×768 and 1080p.
+- **Against Unsloth's GGUF in llama.cpp** (WikiText-2, the first 100 chunks of 512 tokens, identical tokens, the same n-gram table): llama.cpp b12974 with UD-Q3_K_XL scores 7.184 ± 0.117, shifter 7.648 with the live settings and 7.609 with its approximations off. Unsloth's file has about a third more bits where it matters (experts at about 4.0 bits against 3, an output head at 6.5 bits against 4); how much of the 6% is bits and how much the engines is not yet separated. Details in the README.
 
 ### Resources
 
