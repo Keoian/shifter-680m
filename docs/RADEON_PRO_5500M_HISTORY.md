@@ -89,7 +89,7 @@ The server writes slower than the command line (about 51–58 against 71 tok/s a
 ### Quality
 
 - **Perplexity** stayed within noise of the 16-bit-cache, 8-bit-weight baseline through every change: 3.610 on 24 × 512 tokens, and 1.4002 ± noise over a 65K-token text.
-- **Coding test** on the live server: 90 of 96 sampled answers (temperature 0.7) and 23 of 24 greedy, up from 86 and 22 before the last day's changes.
+- **Coding test** on the live server: 90 of 96 sampled answers (temperature 0.7) and 23 of 24 greedy, up from 86 and 22 before the last day's changes. The tasks, the grading and every run are in [`CODING_TEST.md`](CODING_TEST.md).
 - **Pictures:** the printed text, its colours and the shapes in a test picture read back correctly at 1024×768 and 1080p.
 
 ### Resources

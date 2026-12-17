@@ -13,6 +13,7 @@ and the original 780M README as [`README.upstream-780m.md`](README.upstream-780m
 - **The whole story** (machine, results, every change and its gain, what was tried and left):
   [`docs/RADEON_PRO_5500M_HISTORY.md`](docs/RADEON_PRO_5500M_HISTORY.md)
 - **The lab notebook** (every measurement, every switch): [`docs/RADEON_PRO_5500M.md`](docs/RADEON_PRO_5500M.md)
+- **The coding test** (the 24 tasks, how they are graded, every run): [`docs/CODING_TEST.md`](docs/CODING_TEST.md)
 - **Next steps:** issue #1
 
 > [!IMPORTANT]
@@ -56,7 +57,7 @@ About 12.8 GB of RAM stays free while serving.
 |---|---|
 | Perplexity, 24 chunks of 512 tokens | **3.610** before the speed work; every change since was checked against it or against the 65K text below |
 | Perplexity over a 65,536-token text | **1.4002**; every change that rounds differently was compared here position by position, and each stayed within its error (shifts of 0.0002 to 0.0007 nats a token) |
-| Coding test, 24 tasks | **23 of 24** greedy, **90 of 96** sampled at temperature 0.7 |
+| [Coding test](docs/CODING_TEST.md), 24 tasks | **23 of 24** greedy, **90 of 96** sampled at temperature 0.7; 82-90 of 96 on every build |
 | 8-bit KV cache against 16-bit | 1.4005 against 1.4004 over 65K tokens; coding test unchanged |
 | 6-bit (rotated) delta-net weights against 8-bit | +0.0007 ± 0.0007 nats a token over 65K tokens |
 | 262K context | over a 262K text, every 16K block past 131K scores better with the whole context than with half |
