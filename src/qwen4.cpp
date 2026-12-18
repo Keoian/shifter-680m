@@ -2104,9 +2104,9 @@ void Model::qwen4_ensure_qsa(uint32_t needPositions) {
   qsaCommitted_ = target;
 }
 
-void Model::qwen4_reset() {
+void Model::qwen4_reset(bool keepKv) {
   pos_ = 0;
-  if (kvCommitted_ > 16384u && expertTblStage_.buffer) { // a long context ends: its VRAM goes back to the experts
+  if (!keepKv && kvCommitted_ > 16384u && expertTblStage_.buffer) { // a long context ends: its VRAM goes back to the experts
     qwen4_trim_kv();
     qwen4_restore_prefill();
     qwen4_guest_arenas_grow();
@@ -2120,6 +2120,8 @@ void Model::qwen4_reset() {
   pleTokenRing_[1] = ple::missing_token;
   lastLogits_.clear();
   gpu_.fill_zero(state_);
+  if (keepKv) // positions past the new pos_ are never read (see restore)
+    return;
   if (kv_sparse()) {
     if (kvCommitted_ > 0)
       for (uint32_t p = 0; p < kv_part_count(); ++p)

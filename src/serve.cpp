@@ -1,7 +1,8 @@
 // Stdio worker for serve.py: one JSON request per input line, JSON replies.
 //   {"op":"info"}                         -> {"vocab":..,"capacity":..,"pos":..,"spec_k":..}
-//   {"op":"reset"}
-//   {"op":"snapshot","slot":0,"kv":false} / {"op":"restore","slot":0} -> {"ok":bool,"pos":..}
+//   {"op":"reset","keep_kv":false}      keep_kv: the KV cache stays as it is (see Model::reset)
+//   {"op":"snapshot","slot":0,"kv":false,"from":0,"to":..,"state":true} / {"op":"restore","slot":0} -> {"ok":bool,"pos":..}
+//     from/to: the positions whose KV is saved (default all); state:false saves that KV only
 //   {"op":"save_snapshot","slot":0,"path":"..."} / {"op":"load_snapshot","slot":0,"path":"..."} -> {"ok":bool}
 //   {"op":"feed","ids":[...]}             -> {"pos":..}  (consumes the tokens)
 //   {"op":"begin","stop":[ids],"temperature":..,"top_k":..,"top_p":..,
@@ -102,12 +103,12 @@ int serve_stdio(Model &m) {
                {"pos", m.position()}, {"mtp", m.mtp_enabled()}, {"spec_k", m.spec_k()},
                {"vision", m.vision_enabled()}});
       } else if (op == "reset") {
-        m.reset();
+        m.reset(r.value("keep_kv", false));
         pendingTok.reset();
         reply({{"pos", m.position()}});
       } else if (op == "snapshot") {
         bool kv = r.value("kv", false);
-        m.snapshot(r.value("slot", 0u), kv);
+        m.snapshot(r.value("slot", 0u), kv, r.value("from", 0u), r.value("to", UINT32_MAX), r.value("state", true));
         reply({{"ok", true}, {"pos", m.position()}, {"kv", kv}});
       } else if (op == "restore") {
         bool ok = m.restore(r.value("slot", 0u));

@@ -498,15 +498,16 @@ void Model::ensure_kv(uint32_t needPositions) {
   kvCommitted_ = target;
 }
 
-void Model::reset() {
+void Model::reset(bool keepKv) {
   if (isQwen4_) {
-    qwen4_reset();
+    qwen4_reset(keepKv);
     return;
   }
   pos_ = 0;
   lastLogits_.clear();
   gpu_.fill_zero(state_);
-  if (kv_sparse()) {
+  if (keepKv) {
+  } else if (kv_sparse()) {
     if (kvCommitted_ > 0)
       for (uint32_t p = 0; p < kv_part_count(); ++p)
         gpu_.fill_zero_slices(kv_part(p), kv_part_slices(), uint64_t(opt_.capacity) * kvElemBytes_,
@@ -1058,16 +1059,33 @@ void Model::snap_kv_reserve(Snapshot &sn, uint32_t nSlices, uint64_t sliceBytes)
   }
 }
 
-void Model::snapshot(uint32_t slot, bool saveKv) {
+// A snapshot holds the recurrent state (unless !saveState) and, with saveKv, the
+// KV cache of positions [kvFrom, kvTo): by default all of [0, pos_). A range lets
+// serve.py set a conversation aside cheaply: it saves only the positions a side
+// request (a safety check, a title) will overwrite, takes the start back from a
+// pinned prefix and leaves the rest in place (a soft reset keeps it). Without the
+// state the range may reach past pos_ (up to what is committed): the positions of
+// the conversation set aside that the side request has not reached.
+void Model::snapshot(uint32_t slot, bool saveKv, uint32_t kvFrom, uint32_t kvTo, bool saveState) {
   if (slot >= snapshots_.size())
     snapshots_.resize(slot + 1);
   auto &sn = snapshots_[slot];
-  if (!sn.state.buffer)
+  if (saveState && !sn.state.buffer)
     sn.state = gpu_.alloc(state_.size, "snapshot");
+  const uint32_t top = saveState ? pos_ : std::min(opt_.capacity, std::max(pos_, kvCommitted_));
+  uint32_t lo = std::min(kvFrom, top), hi = std::max(lo, std::min(kvTo, top));
+  if (dspark_ && (lo != 0 || hi != pos_)) // the draft model's cache has no ranges: all of it
+    lo = 0, hi = pos_;
+  const uint32_t n = hi - lo;
+  // Pooled keys (a row for each 4 positions): the rows that hold any of [lo, hi),
+  // of complete blocks only when the range ends at the state's position.
+  const uint32_t plo = lo / 4u, phi = std::max(plo, saveState ? std::min((hi + 3u) / 4u, pos_ / 4u) : (hi + 3u) / 4u);
+  const uint32_t pn = phi - plo;
+  const bool withKv = saveKv && n > 0;
   const uint32_t nSlices = kv_slice_count();
   const uint64_t sliceStride = uint64_t(opt_.capacity) * kvElemBytes_;
-  const uint64_t sliceBytes = uint64_t(pos_) * kvElemBytes_;
-  if (saveKv && pos_ > 0) {
+  const uint64_t sliceBytes = uint64_t(n) * kvElemBytes_;
+  if (withKv) {
     snap_kv_reserve(sn, nSlices, sliceBytes);
     if (dspark_) {
       uint64_t dNeed = dspark_->kv_snapshot_bytes(pos_);
@@ -1077,8 +1095,8 @@ void Model::snapshot(uint32_t slot, bool saveKv) {
       }
     }
     if (isQwen4_ && qsaLayers_ > 0) {
-      uint64_t rNeed = uint64_t(qsaLayers_) * pos_ * 256u;
-      uint64_t pNeed = uint64_t(qsaLayers_) * std::max<uint32_t>(1u, pos_ / 4u) * 256u;
+      uint64_t rNeed = uint64_t(qsaLayers_) * n * 256u;
+      uint64_t pNeed = uint64_t(qsaLayers_) * std::max<uint32_t>(1u, pn) * 256u;
       if (sn.qsaRawK.size < rNeed) {
         gpu_.free(sn.qsaRawK);
         sn.qsaRawK = gpu_.alloc(rNeed, "snapshot qsa raw");
@@ -1089,7 +1107,7 @@ void Model::snapshot(uint32_t slot, bool saveKv) {
       }
       uint64_t sNeed = 0;
       if (kv8_)
-        for (const KvScaleRow &r : kv_scale_rows()) sNeed += uint64_t(pos_) * r.bpp;
+        for (const KvScaleRow &r : kv_scale_rows()) sNeed += uint64_t(n) * r.bpp;
       if (sNeed && sn.kvScale.size < sNeed) {
         gpu_.free(sn.kvScale);
         sn.kvScale = gpu_.alloc(sNeed, "snapshot kv scales");
@@ -1099,40 +1117,52 @@ void Model::snapshot(uint32_t slot, bool saveKv) {
   const uint32_t H = ck_.config().hidden;
   const uint32_t hidElems = isQwen4_ ? (ck_.config().hcCount * H) : H;
   gpu_.begin();
-  gpu_.copy(state_, 0, sn.state, 0, state_.size);
-  if (saveKv && pos_ > 0) {
+  if (saveState)
+    gpu_.copy(state_, 0, sn.state, 0, state_.size);
+  if (withKv) {
     const uint32_t per = snap_kv_per(nSlices, sliceBytes), ps = kv_part_slices();
     for (uint32_t s = 0; s < nSlices; ++s)
-      gpu_.copy(kv_part(s / ps), uint64_t(s % ps) * sliceStride, snap_kv_buf(sn, s / per),
-                uint64_t(s % per) * sliceBytes, sliceBytes);
+      gpu_.copy(kv_part(s / ps), uint64_t(s % ps) * sliceStride + uint64_t(lo) * kvElemBytes_,
+                snap_kv_buf(sn, s / per), uint64_t(s % per) * sliceBytes, sliceBytes);
     if (dspark_)
       dspark_->record_snapshot_kv(pos_, sn.dsparkKv);
     if (isQwen4_ && qsaLayers_ > 0) {
       const uint64_t rawStride = uint64_t(opt_.capacity) * 256u;
-      const uint64_t rawBytes = uint64_t(pos_) * 256u;
+      const uint64_t rawBytes = uint64_t(n) * 256u;
       const uint64_t poolStride = uint64_t(opt_.capacity / 4u) * 256u;
-      const uint64_t poolBytes = uint64_t(pos_ / 4u) * 256u;
+      const uint64_t poolBytes = uint64_t(pn) * 256u;
       for (uint32_t l = 0; l < qsaLayers_; ++l) {
-        gpu_.copy(qsaRawK_, uint64_t(l) * rawStride, sn.qsaRawK, uint64_t(l) * rawBytes, rawBytes);
+        gpu_.copy(qsaRawK_, uint64_t(l) * rawStride + uint64_t(lo) * 256u, sn.qsaRawK, uint64_t(l) * rawBytes, rawBytes);
         if (poolBytes > 0)
-          gpu_.copy(qsaPooledK_, uint64_t(l) * poolStride, sn.qsaPooledK, uint64_t(l) * poolBytes, poolBytes);
+          gpu_.copy(qsaPooledK_, uint64_t(l) * poolStride + uint64_t(plo) * 256u, sn.qsaPooledK,
+                    uint64_t(l) * poolBytes, poolBytes);
       }
-      if (kv8_) { // the 8-bit cache's scales: a row a (layer, K/V, KV head), packed to pos_ positions
+      if (kv8_) { // the 8-bit cache's scales: a row a (layer, K/V, KV head), packed to n positions
         uint64_t at = 0;
         for (const KvScaleRow &r : kv_scale_rows()) {
-          gpu_.copy(kvScale_, r.off, sn.kvScale, at, uint64_t(pos_) * r.bpp);
-          at += uint64_t(pos_) * r.bpp;
+          gpu_.copy(kvScale_, r.off + uint64_t(lo) * r.bpp, sn.kvScale, at, uint64_t(n) * r.bpp);
+          at += uint64_t(n) * r.bpp;
         }
       }
     }
   }
-  if (mtpEnabled_ && !isInkling_ && pos_ > 0) {
+  if (saveState && mtpEnabled_ && !isInkling_ && pos_ > 0) {
     gpu_.copy(scratch_, off_["mtp_last_h"], io_, 0, uint64_t(hidElems) * 4u);
     gpu_.host_barrier();
   }
   gpu_.submit_wait();
+  sn.kvLo = lo;
+  sn.kvHi = hi;
+  sn.poolLo = plo;
+  sn.poolHi = phi;
+  sn.hasKv = withKv;
+  sn.hasState = saveState;
+  sn.valid = true;
+  if (!saveState) { // the KV of a range only: nothing about the position
+    sn.pos = hi;
+    return;
+  }
   sn.pos = pos_;
-  sn.hasKv = saveKv && pos_ > 0;
   sn.pleTokenRing[0] = pleTokenRing_[0];
   sn.pleTokenRing[1] = pleTokenRing_[1];
   sn.mropeActive = mropeActive_;
@@ -1154,46 +1184,52 @@ bool Model::restore(uint32_t slot) {
   if (slot >= snapshots_.size() || !snapshots_[slot].valid)
     return false;
   auto &sn = snapshots_[slot];
+  const uint32_t lo = sn.kvLo, n = sn.kvHi - sn.kvLo, plo = sn.poolLo, pn = sn.poolHi - sn.poolLo;
   const uint32_t nSlices = kv_slice_count();
   const uint64_t sliceStride = uint64_t(opt_.capacity) * kvElemBytes_;
-  const uint64_t sliceBytes = uint64_t(sn.pos) * kvElemBytes_;
+  const uint64_t sliceBytes = uint64_t(n) * kvElemBytes_;
   const uint32_t H = ck_.config().hidden;
   const uint32_t hidElems = isQwen4_ ? (ck_.config().hcCount * H) : H;
-  if (sn.hasKv && sn.pos > 0)
-    ensure_kv(sn.pos);
-  if (!dspark_ && mtpEnabled_ && !isInkling_ && sn.lastHidden.size() == hidElems)
+  if (sn.hasKv && sn.kvHi > 0)
+    ensure_kv(std::max(sn.pos, sn.kvHi));
+  const bool hidden = sn.hasState && !dspark_ && mtpEnabled_ && !isInkling_ && sn.lastHidden.size() == hidElems;
+  if (hidden)
     std::memcpy(io_.map, sn.lastHidden.data(), uint64_t(hidElems) * 4u);
   gpu_.begin();
-  gpu_.copy(sn.state, 0, state_, 0, state_.size);
-  if (sn.hasKv && sn.pos > 0) {
+  if (sn.hasState)
+    gpu_.copy(sn.state, 0, state_, 0, state_.size);
+  if (sn.hasKv && n > 0) {
     const uint32_t per = snap_kv_per(nSlices, sliceBytes), ps = kv_part_slices();
     for (uint32_t s = 0; s < nSlices; ++s)
       gpu_.copy(snap_kv_buf(sn, s / per), uint64_t(s % per) * sliceBytes, kv_part(s / ps),
-                uint64_t(s % ps) * sliceStride, sliceBytes);
+                uint64_t(s % ps) * sliceStride + uint64_t(lo) * kvElemBytes_, sliceBytes);
     if (dspark_ && sn.dsparkKv.buffer)
       dspark_->record_restore_kv(sn.pos, sn.dsparkKv);
     if (isQwen4_ && qsaLayers_ > 0) {
       const uint64_t rawStride = uint64_t(opt_.capacity) * 256u;
-      const uint64_t rawBytes = uint64_t(sn.pos) * 256u;
+      const uint64_t rawBytes = uint64_t(n) * 256u;
       const uint64_t poolStride = uint64_t(opt_.capacity / 4u) * 256u;
-      const uint64_t poolBytes = uint64_t(sn.pos / 4u) * 256u;
+      const uint64_t poolBytes = uint64_t(pn) * 256u;
       for (uint32_t l = 0; l < qsaLayers_; ++l) {
-        gpu_.copy(sn.qsaRawK, uint64_t(l) * rawBytes, qsaRawK_, uint64_t(l) * rawStride, rawBytes);
+        gpu_.copy(sn.qsaRawK, uint64_t(l) * rawBytes, qsaRawK_, uint64_t(l) * rawStride + uint64_t(lo) * 256u, rawBytes);
         if (poolBytes > 0)
-          gpu_.copy(sn.qsaPooledK, uint64_t(l) * poolBytes, qsaPooledK_, uint64_t(l) * poolStride, poolBytes);
+          gpu_.copy(sn.qsaPooledK, uint64_t(l) * poolBytes, qsaPooledK_,
+                    uint64_t(l) * poolStride + uint64_t(plo) * 256u, poolBytes);
       }
       if (kv8_ && sn.kvScale.buffer) {
         uint64_t at = 0;
         for (const KvScaleRow &r : kv_scale_rows()) {
-          gpu_.copy(sn.kvScale, at, kvScale_, r.off, uint64_t(sn.pos) * r.bpp);
-          at += uint64_t(sn.pos) * r.bpp;
+          gpu_.copy(sn.kvScale, at, kvScale_, r.off + uint64_t(lo) * r.bpp, uint64_t(n) * r.bpp);
+          at += uint64_t(n) * r.bpp;
         }
       }
     }
   }
-  if (!dspark_ && mtpEnabled_ && !isInkling_ && sn.lastHidden.size() == hidElems)
+  if (hidden)
     gpu_.copy(io_, 0, scratch_, off_["mtp_last_h"], uint64_t(hidElems) * 4u);
   gpu_.submit_wait();
+  if (!sn.hasState) // the KV of a range: the position and the state stay as they are
+    return true;
   if (dspark_ && !sn.lastHidden.empty())
     dspark_->load_last_taps(sn.lastHidden);
   // KV entries at positions >= sn.pos are stale but never read: attention
@@ -1230,7 +1266,9 @@ void Model::free_snapshot(uint32_t slot) {
   sn.ropeCoords.clear();
   sn.ropeCoords.shrink_to_fit();
   sn.pos = 0;
+  sn.kvLo = sn.kvHi = sn.poolLo = sn.poolHi = 0;
   sn.hasKv = false;
+  sn.hasState = true;
   sn.mropeActive = false;
   sn.ropeDelta = 0;
   sn.pleTokenRing[0] = -1;
@@ -1240,7 +1278,7 @@ void Model::free_snapshot(uint32_t slot) {
 
 namespace {
 struct KvSnapHeader {
-  char magic[8];        // "SHFTKV01"
+  char magic[8];        // "SHFTKV02"
   uint64_t modelSize;
   uint64_t stateBytes;
   uint64_t kvBytes;
@@ -1248,17 +1286,36 @@ struct KvSnapHeader {
   uint32_t nSlices;
   uint32_t logitsCount;
   uint32_t hiddenCount; // 0 if no MTP lastHidden, else hidden_size
+  uint32_t layout;      // kSnap* bits: how the KV cache and the delta-net state are laid out
+  uint32_t reserved;
+  uint64_t scaleBytes;  // the 8-bit cache's scales, after the pooled keys
 };
-constexpr char kKvSnapMagic[8] = {'S', 'H', 'F', 'T', 'K', 'V', '0', '1'};
+// Version 2 added the layout bits and the scales (version 1 files are ignored and
+// rebuilt). A file loads only into an engine whose layout bits match.
+constexpr char kKvSnapMagic[8] = {'S', 'H', 'F', 'T', 'K', 'V', '0', '2'};
+constexpr uint32_t kSnapKv8 = 1u, kSnapKv4v = 2u, kSnapGdnTorder = 4u;
 } // namespace
 
+uint32_t Model::snap_layout() const {
+  return (kv8_ ? kSnapKv8 : 0u) | (kv4v_ ? kSnapKv4v : 0u) | (gdnTorder_ ? kSnapGdnTorder : 0u);
+}
+
+uint64_t Model::snap_scale_bytes(uint32_t pos) const {
+  uint64_t n = 0;
+  if (kv8_ && isQwen4_ && qsaLayers_ > 0)
+    for (const KvScaleRow &r : kv_scale_rows()) n += uint64_t(pos) * r.bpp;
+  return n;
+}
+
 bool Model::save_snapshot(uint32_t slot, const std::filesystem::path &path) {
-  if (kv8_ || gdnTorder_) // the file format has no place for the 8-bit cache's scales yet, nor
-    return false;          // a mark for the delta-net state's layout: recomputed instead
   if (slot >= snapshots_.size() || !snapshots_[slot].valid || !snapshots_[slot].hasKv ||
-      snapshots_[slot].pos == 0 || snapshots_[slot].mropeActive)
-    return false;
+      !snapshots_[slot].hasState || snapshots_[slot].pos == 0 || snapshots_[slot].mropeActive ||
+      snapshots_[slot].kvLo != 0 || snapshots_[slot].kvHi != snapshots_[slot].pos)
+    return false; // only whole snapshots: the state and the KV of [0, pos)
   auto &sn = snapshots_[slot];
+  const uint64_t scaleBytes = snap_scale_bytes(sn.pos);
+  if (scaleBytes && sn.kvScale.size < scaleBytes)
+    return false;
   const uint32_t nSlices = kv_slice_count();
   const uint64_t kvBytes = uint64_t(nSlices) * sn.pos * kvElemBytes_;
   const uint64_t snapSlice = uint64_t(sn.pos) * kvElemBytes_;
@@ -1285,6 +1342,8 @@ bool Model::save_snapshot(uint32_t slot, const std::filesystem::path &path) {
   hdr.nSlices = nSlices;
   hdr.logitsCount = uint32_t(sn.logits.size());
   hdr.hiddenCount = uint32_t(sn.lastHidden.size());
+  hdr.layout = snap_layout();
+  hdr.scaleBytes = scaleBytes;
   out.write(reinterpret_cast<const char *>(&hdr), sizeof(hdr));
 
   constexpr std::size_t kChunk = 16u << 20;
@@ -1319,7 +1378,8 @@ bool Model::save_snapshot(uint32_t slot, const std::filesystem::path &path) {
     uint64_t rawBytes = uint64_t(qsaLayers_) * sn.pos * 256u;
     uint64_t poolBytes = uint64_t(qsaLayers_) * (sn.pos / 4u) * 256u;
     if (sn.qsaRawK.size < rawBytes || !write_buf(sn.qsaRawK, rawBytes) ||
-        (poolBytes > 0 && (sn.qsaPooledK.size < poolBytes || !write_buf(sn.qsaPooledK, poolBytes)))) {
+        (poolBytes > 0 && (sn.qsaPooledK.size < poolBytes || !write_buf(sn.qsaPooledK, poolBytes))) ||
+        (scaleBytes > 0 && !write_buf(sn.kvScale, scaleBytes))) {
       out.close();
       std::filesystem::remove(tmp, ec);
       return false;
@@ -1350,8 +1410,6 @@ bool Model::save_snapshot(uint32_t slot, const std::filesystem::path &path) {
 }
 
 bool Model::load_snapshot(uint32_t slot, const std::filesystem::path &path) {
-  if (kv8_ || gdnTorder_) // see save_snapshot
-    return false;
   std::ifstream in(path, std::ios::binary);
   if (!in)
     return false;
@@ -1370,7 +1428,9 @@ bool Model::load_snapshot(uint32_t slot, const std::filesystem::path &path) {
   const uint64_t qsaRawBytes = (isQwen4_ && qsaLayers_ > 0) ? (uint64_t(qsaLayers_) * hdr.pos * 256u) : 0ull;
   const uint64_t qsaPoolBytes = (isQwen4_ && qsaLayers_ > 0) ? (uint64_t(qsaLayers_) * (hdr.pos / 4u) * 256u) : 0ull;
   const uint64_t pleRingBytes = (isQwen4_ && qsaLayers_ > 0) ? sizeof(int32_t) * 2u : 0ull;
-  if (hdr.modelSize != ck_.file_size() || hdr.stateBytes != state_.size ||
+  const uint64_t scaleBytes = (isQwen4_ && qsaLayers_ > 0) ? snap_scale_bytes(hdr.pos) : 0ull;
+  if (hdr.layout != snap_layout() || hdr.scaleBytes != scaleBytes ||
+      hdr.modelSize != ck_.file_size() || hdr.stateBytes != state_.size ||
       hdr.nSlices != nSlices || hdr.pos == 0 || hdr.pos >= opt_.capacity ||
       hdr.kvBytes != uint64_t(nSlices) * hdr.pos * kvElemBytes_ ||
       (hdr.logitsCount != 0 && hdr.logitsCount != c.vocab) ||
@@ -1379,7 +1439,7 @@ bool Model::load_snapshot(uint32_t slot, const std::filesystem::path &path) {
 
   std::error_code ec;
   uint64_t expectedSize = sizeof(hdr) + hdr.stateBytes + hdr.kvBytes + dsBytes +
-                          qsaRawBytes + qsaPoolBytes + pleRingBytes +
+                          qsaRawBytes + qsaPoolBytes + scaleBytes + pleRingBytes +
                           uint64_t(hdr.logitsCount) * 4 + uint64_t(hdr.hiddenCount) * 4;
   if (std::filesystem::file_size(path, ec) != expectedSize || ec)
     return false;
@@ -1403,8 +1463,11 @@ bool Model::load_snapshot(uint32_t slot, const std::filesystem::path &path) {
   }
   if (qsaPoolBytes > 0 && sn.qsaPooledK.size < qsaPoolBytes) {
     gpu_.free(sn.qsaPooledK);
-    gpu_.free(sn.kvScale);
     sn.qsaPooledK = gpu_.alloc(qsaPoolBytes, "snapshot qsa pooled");
+  }
+  if (scaleBytes > 0 && sn.kvScale.size < scaleBytes) {
+    gpu_.free(sn.kvScale);
+    sn.kvScale = gpu_.alloc(scaleBytes, "snapshot kv scales");
   }
 
   constexpr std::size_t kChunk = 16u << 20;
@@ -1430,6 +1493,8 @@ bool Model::load_snapshot(uint32_t slot, const std::filesystem::path &path) {
     return false;
   if (qsaPoolBytes > 0 && !read_buf(sn.qsaPooledK, qsaPoolBytes))
     return false;
+  if (scaleBytes > 0 && !read_buf(sn.kvScale, scaleBytes))
+    return false;
   if (pleRingBytes > 0) {
     in.read(reinterpret_cast<char *>(sn.pleTokenRing), std::streamsize(pleRingBytes));
     if (!in)
@@ -1449,7 +1514,15 @@ bool Model::load_snapshot(uint32_t slot, const std::filesystem::path &path) {
       return false;
   }
   sn.pos = hdr.pos;
+  sn.kvLo = 0;
+  sn.kvHi = hdr.pos;
+  sn.poolLo = 0;
+  sn.poolHi = hdr.pos / 4u;
   sn.hasKv = true;
+  sn.hasState = true;
+  sn.mropeActive = false;
+  sn.ropeDelta = 0;
+  sn.ropeCoords.clear();
   sn.logits = std::move(logits);
   sn.lastHidden = std::move(lastHidden);
   sn.valid = true;

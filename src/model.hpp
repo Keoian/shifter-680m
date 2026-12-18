@@ -62,11 +62,14 @@ public:
   const sq::Checkpoint &checkpoint() const { return ck_; }
   uint32_t position() const { return pos_; }
   uint32_t capacity() const { return opt_.capacity; }
-  void reset();
+  // keepKv: the position and state start over, the KV cache stays as it is (no zeroing,
+  // no giving pages back), so a conversation set aside past the new one's reach survives.
+  void reset(bool keepKv = false);
   // Prefix reuse: save / restore the recurrent state and position (and the
   // logits of the last step) in a GPU-side slot. When saveKv is true, also
   // saves kv_[0..pos) so the snapshot survives unrelated resets/overwrites.
-  void snapshot(uint32_t slot, bool saveKv = false);
+  void snapshot(uint32_t slot, bool saveKv = false, uint32_t kvFrom = 0, uint32_t kvTo = UINT32_MAX,
+                bool saveState = true);
   bool save_snapshot(uint32_t slot, const std::filesystem::path &path);
   bool load_snapshot(uint32_t slot, const std::filesystem::path &path);
   void free_snapshot(uint32_t slot);
@@ -235,7 +238,7 @@ private:
   void qwen4_init(const std::filesystem::path &spv);
   void qwen4_upload_weights();
   void qwen4_alloc_batch();
-  void qwen4_reset();
+  void qwen4_reset(bool keepKv = false);
   void qwen4_ensure_qsa(uint32_t needPositions);
   void qwen4_gdn_rec(const void *recSPush); // a RecSPush (qwen4.cpp)
   void qwen4_hc_mix(const std::string &prefix, bool hasInject, uint64_t xn, uint32_t T,
@@ -529,9 +532,12 @@ private:
     vk::Buffer dsparkKv;
     vk::Buffer qsaRawK;
     vk::Buffer qsaPooledK;
-    vk::Buffer kvScale;   // the 8-bit cache's scales of [0, pos)
+    vk::Buffer kvScale;   // the 8-bit cache's scales of [kvLo, kvHi)
     uint32_t pos = 0;
+    uint32_t kvLo = 0, kvHi = 0;     // the positions whose KV it holds (all of [0, pos) by default)
+    uint32_t poolLo = 0, poolHi = 0; // the pooled-key rows it holds
     bool hasKv = false;
+    bool hasState = true;  // false: the KV of a range only (restore leaves the position alone)
     int32_t pleTokenRing[2] = {-1, -1};
     bool mropeActive = false;
     int32_t ropeDelta = 0;
@@ -544,6 +550,8 @@ private:
   uint32_t snap_kv_per(uint32_t nSlices, uint64_t sliceBytes) const;
   void snap_kv_reserve(Snapshot &sn, uint32_t nSlices, uint64_t sliceBytes);
   static const vk::Buffer &snap_kv_buf(const Snapshot &sn, uint32_t i) { return i == 0 ? sn.kv : sn.kvMore[i - 1]; }
+  uint32_t snap_layout() const;                // disk snapshots: the kSnap* layout bits
+  uint64_t snap_scale_bytes(uint32_t pos) const; // disk snapshots: the 8-bit cache's scales of [0, pos)
   std::vector<Snapshot> snapshots_;
  public:
   std::vector<float> lastMixer_; // layer_once: attention/GDN output
