@@ -278,15 +278,54 @@ run-qwen4-8081.bat
 ```
 
 The server listens on `http://127.0.0.1:8081/v1` (OpenAI-compatible, streaming, tool calls,
-pictures; model name `qwen4-35b-a3b`). With a key on one line in `api-key.txt` beside the
-script (it is not tracked by git), it serves the network and requires that key. A browser
-opening `http://<host>:8081/` gets a chat page.
+pictures; model name `qwen4-35b-a3b`), and also speaks Anthropic's Messages API
+(`/v1/messages`, `/v1/messages/count_tokens`) for Claude Code. With a key on one line in
+`api-key.txt` beside the script (it is not tracked by git), it serves the network and requires
+that key. A browser opening `http://<host>:8081/` gets a chat page.
 
 The start script sets the measured best: 393,216 tokens of context, prefill chunks of 2,048,
 four drafts a step, four CPU threads for experts (at most 3 a layer), the KV cache with 8-bit keys and 4-bit values, the
 6-bit delta net, sparse attention mode 2, pictures capped at 1080p of area. Everything else
 the engine turns on by itself under AMD's driver; each has an `=0` switch, listed in the
 script and in the lab notebook.
+
+## Claude Code on the local model
+
+`tools\win\claude-shifter.ps1` starts Claude Code on this server (and the server first, if it
+is not running). It passes the server's key and `tools\win\claude-code-shifter.json`, which
+points every model name at `qwen4-35b-a3b`, sets the 393,216-token context (Claude Code
+compacts at 373,216), starts in auto mode and leaves your own Claude Code settings and login
+alone. Start it by path, for example from a shortcut to
+`wt.exe powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "& '...\claude-shifter.ps1'"`.
+
+- **Auto mode's safety check runs on the same model.** Through a custom API address Claude
+  Code's check normally runs on Anthropic's servers; `CLAUDE_CODE_AUTO_MODE_SERVER=0` makes it
+  use Claude Code's built-in two-stage classifier instead, sent to this server. Claude Code
+  says that built-in check ends by **16 February 2027**; after that it needs Anthropic's
+  server-side check, which a local model cannot give.
+- **Prompt caches.** Claude Code's system prompt and tools (21-24K tokens, different for each
+  folder because it includes the folder's memory index) and the classifier's prompt (31K) are
+  cached on the card and saved to disk, so they are read once, not once a session:
+  - **Reading the classifier's prompt cold takes about 55 s.** Claude Code gives a check 60 s,
+    so the first check ever (or after a Claude Code update) can time out once; the action is
+    refused, Claude retries, and the retry takes 2-5 s.
+- **Side requests don't cost the conversation.** The engine keeps one conversation in its
+  cache. Before a side request (a safety check, a session title) overwrites it, the server
+  sets the conversation aside: it copies out only the positions the side request will reach
+  past the cached system prompt, and copies them back for the next turn (0.02-0.07 s). Greedy
+  answers continuing a conversation are identical with and without a side request in between.
+- **Turned off for speed:** prompt suggestions, away and progress summaries (each would keep
+  the card busy after every turn), and Claude Code's artifact and design tools (they need the
+  claude.ai login this replaces, and their definitions alone are 17K tokens). Session titles
+  stay on.
+
+Measured on this laptop:
+
+| | Before | Now |
+|---|---|---|
+| Turn after a checked action, 86,658-token conversation | about 100 s (62K tokens read again) | 0.4 s (17 tokens) |
+| A checked action (both stages), prompts cached | 8 + 11 s | 1.5-1.7 + 3-5 s |
+| First turn of a session in a folder seen before | 47 s | 4-5 s |
 
 ## Limits
 
@@ -299,7 +338,9 @@ script and in the lab notebook.
 - **Heat.** Without good cooling the CPU drops to about 1 GHz under load and the card cuts
   its own power; reading slowed by up to a third in a 40-minute soak (the CPU switch
   recovers part of the writing speed).
-- Conversation snapshots stay in memory with the 8-bit KV cache (no snapshot files).
+- **One conversation at a time in the cache.** Side requests are set aside and brought back,
+  but two long conversations taking turns (say, two Claude Code sessions at once) read each
+  other's text again.
 
 ## Acknowledgments & License
 

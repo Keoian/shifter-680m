@@ -30,6 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools"))
 import sqref  # noqa: E402  (GGUF + embedded resources)
+import anthropic_api  # noqa: E402  (POST /v1/messages for Anthropic clients such as Claude Code)
 from compaction import (  # noqa: E402
     CompactionConfig,
     CompactionManager,
@@ -52,8 +53,10 @@ DEFAULT_IMAGE_MAX_TOKENS = 4096
 
 
 PIN_SLOTS = 2          # full KV+state slots in GPU VRAM for reusable system+tools prefixes
-MAX_DISK_PINS = 4      # max persistent prefix caches kept on disk
-PIN_MIN_TOKENS = 256   # ignore tiny background prompts (e.g. title generation)
+# SHIFTER_MAX_DISK_PINS / SHIFTER_PIN_MIN_TOKENS override these two (run-qwen4-8081.bat: 8 and 4096,
+# so Claude Code's prompt and its safety check's survive small prompts and restarts).
+MAX_DISK_PINS = int(os.environ.get("SHIFTER_MAX_DISK_PINS", "4"))      # max persistent prefix caches kept on disk
+PIN_MIN_TOKENS = int(os.environ.get("SHIFTER_PIN_MIN_TOKENS", "256"))  # ignore tiny background prompts (e.g. title generation)
 PIN_MAX_TOKENS = 32768 # cap pinned KV VRAM (~640 MiB max per slot)
 ACTIVE_SYS_SLOT = PIN_SLOTS + 0
 ACTIVE_QUERY_SLOT = PIN_SLOTS + 1
@@ -61,6 +64,32 @@ ACTIVE_SPLIT_SLOT = PIN_SLOTS + 2
 EPHEMERAL_SAVE_SLOT = PIN_SLOTS + 3
 CAND_SLOT = PIN_SLOTS + 4
 FG_SAVE_SLOT = PIN_SLOTS + 5
+# Setting a conversation aside (Engine._aside_begin): while a side request runs (Claude
+# Code's safety check, a title, a subagent), the conversation it interrupts keeps its KV
+# cache past the side request's reach; the engine saves only the positions between the
+# conversation's pinned start and that reach, and its state. The next request that
+# continues the conversation copies them back instead of reading it all again.
+# On with SHIFTER_ASIDE=1 (run-qwen4-8081.bat sets it).
+ASIDE_ENABLED = os.environ.get("SHIFTER_ASIDE", "0") == "1"
+ASIDE_SLOT = PIN_SLOTS + 6
+ASIDE_EXT_SLOTS = tuple(PIN_SLOTS + 7 + i for i in range(4))  # wider reaches of later side requests
+ASIDE_MIN_TOKENS = 2048       # not worth it below this many tokens past the pinned start
+ASIDE_MAX_POSITIONS = 65536   # saved positions at most (about 0.8 GB with the 8-bit cache)
+ASIDE_GEN = 4096              # the room given to a side request's answer
+
+
+def common_prefix_len(a, b):
+    n = min(len(a), len(b))
+    lo = 0
+    while lo < n:
+        hi = min(n, lo + 4096)
+        if a[lo:hi] == b[lo:hi]:
+            lo = hi
+            continue
+        for i in range(lo, hi):
+            if a[i] != b[i]:
+                return i
+    return n
 BG_MAX_SESSIONS = 8    # conversational sessions tracked for background compaction
 DEFAULT_CACHE_DIR = os.path.join(os.path.expanduser("~"), ".cache", "shifter-780m")
 
@@ -174,6 +203,8 @@ class Engine:
         self.fg_saved_tokens = None
         self.fg_waiting = 0
         self._fg_wait_lock = threading.Lock()
+        self.aside = None    # the conversation set aside (see ASIDE_SLOT), or None
+        self._written = 0    # how far side requests have written since it was set aside
         if self.cache_dir:
             self._load_disk_cache()
 
@@ -304,7 +335,134 @@ class Engine:
         for slot in range(PIN_SLOTS):
             if slot not in self.pinned:
                 return slot
-        return min(self.pinned, key=lambda s: self.pinned[s]["last_used"])
+        keep = self.aside["pin"] if self.aside else None  # the start of the conversation set aside
+        cands = [s for s in self.pinned if s != keep] or list(self.pinned)
+        return min(cands, key=lambda s: self.pinned[s]["last_used"])
+
+    # ----- setting a conversation aside (see ASIDE_SLOT) -----
+    def _pinned_prefix_of(self, toks):
+        best_slot, best_n = None, 0
+        for slot, rec in self.pinned.items():
+            n = len(rec["tokens"])
+            if best_n < n <= len(toks) and toks[:n] == rec["tokens"]:
+                best_slot, best_n = slot, n
+        return best_slot, best_n
+
+    def _aside_drop(self, why):
+        a, self.aside = self.aside, None
+        if a is None:
+            return
+        for slot in a["exts"]:
+            self.call(op="free_snapshot", slot=slot)
+        sys.stderr.write(f"cache: dropped the conversation set aside ({why})\n")
+
+    def _aside_note(self, reach):
+        """A request wrote KV up to `reach`: past what was saved, the set-aside conversation is lost."""
+        a = self.aside
+        if a is None:
+            return
+        self._written = max(self._written, reach)
+        if a["saved_hi"] < a["n"] and self._written > a["saved_hi"]:
+            self._aside_drop(f"a side request wrote to {self._written}, past the {a['saved_hi']} saved")
+
+    def _aside_match(self, prompt):
+        a = self.aside
+        best = 0
+        n = len(a["tokens"])
+        if len(prompt) > n and prompt[:n] == a["tokens"]:
+            best = n
+        for toks in a["active"].values():
+            m = len(toks)
+            if best < m < len(prompt) and prompt[:m] == toks:
+                best = m
+        return best
+
+    def _match_len(self, prompt):
+        """The longest cached start of `prompt` without the conversation set aside."""
+        best = 0
+        if self.tokens and len(prompt) > len(self.tokens) and prompt[:len(self.tokens)] == self.tokens:
+            best = len(self.tokens)
+        for toks in list(self.active.values()) + [rec["tokens"] for rec in self.pinned.values()]:
+            if best < len(toks) < len(prompt) and prompt[:len(toks)] == toks:
+                best = len(toks)
+        return best
+
+    def _aside_restore(self):
+        a = self.aside
+        t0 = time.time()
+        if a["pin"] is not None:
+            rec = self.pinned.get(a["pin"])
+            if rec is None or rec["key"] != a["pin_key"]:
+                self._aside_drop("its pinned start was replaced")
+                return False
+            self.call(op="restore", slot=a["pin"])
+        self.call(op="restore", slot=ASIDE_SLOT)
+        for slot in a["exts"]:
+            self.call(op="restore", slot=slot)
+        self.tokens = a["tokens"]
+        self.active = a["active"]
+        self.aside = None
+        for slot in a["exts"]:
+            self.call(op="free_snapshot", slot=slot)
+        sys.stderr.write(f"cache: restored the conversation set aside ({len(self.tokens)} tokens, "
+                         f"{a['saved_hi'] - a['p']} positions copied back, {time.time() - t0:.2f} s)\n")
+        return True
+
+    def _aside_begin(self, prompt, gen_limit):
+        """Before a request that does not continue the live conversation: set that conversation
+        aside, or save more of it when this request reaches further than the earlier ones."""
+        if not ASIDE_ENABLED:
+            return
+        need = len(prompt) + min(int(gen_limit), ASIDE_GEN) + self.spec_k + 2
+        a = self.aside
+        if a is not None:
+            if a["saved_hi"] >= a["n"] or need <= a["saved_hi"]:
+                return
+            new_hi = min(a["n"], need)
+            if len(a["exts"]) >= len(ASIDE_EXT_SLOTS) or new_hi - a["p"] > ASIDE_MAX_POSITIONS:
+                self._aside_drop(f"this request reaches {need}: too far to keep it")
+                return
+            slot = ASIDE_EXT_SLOTS[len(a["exts"])]
+            self.call(op="snapshot", slot=slot, kv=True, state=False, **{"from": a["saved_hi"], "to": new_hi})
+            a["exts"].append(slot)
+            a["saved_hi"] = new_hi
+            return
+        toks = self.tokens
+        n = len(toks)
+        if n == 0 or (len(prompt) > n and prompt[:n] == toks):
+            return
+        pin, p = self._pinned_prefix_of(toks)
+        if n - p < ASIDE_MIN_TOKENS:
+            return  # cheap to read again
+        if common_prefix_len(prompt, toks) > p + 64:
+            return  # the same conversation, changed or continued: no side request
+        hi = max(p, min(n, need))  # positions under p come back from the pinned start
+        if hi - p > ASIDE_MAX_POSITIONS:
+            return
+        t0 = time.time()
+        res = self.call(op="snapshot", slot=ASIDE_SLOT, kv=True, **{"from": p, "to": hi})
+        if res.get("pos") != n:
+            return
+        self.aside = {"tokens": list(toks), "active": dict(self.active), "pin": pin,
+                      "pin_key": self.pinned[pin]["key"] if pin is not None else None,
+                      "p": p, "n": n, "saved_hi": hi, "exts": []}
+        self.active = {}
+        self._written = 0
+        sys.stderr.write(f"cache: set aside a conversation of {n} tokens ({hi - p} positions saved, "
+                         f"{time.time() - t0:.2f} s)\n")
+
+    def _aside_before(self, prompt, gen_limit):
+        """At the start of every request: bring the conversation set aside back if this continues
+        it, else set the live one aside (or keep the one set aside safe)."""
+        if self.aside is not None:
+            self._aside_note(len(self.tokens) + self.spec_k + 2)  # the reach of the last request
+        if self.aside is not None:
+            am = self._aside_match(prompt)
+            if am and am > self._match_len(prompt):
+                self._aside_restore()
+            elif not am and common_prefix_len(prompt, self.aside["tokens"]) > self.aside["p"] + 64:
+                self._aside_drop("the conversation went on without it")
+        self._aside_begin(prompt, gen_limit)
 
     def _write_meta(self, meta_path, tokens, updated):
         tmp = meta_path + ".tmp"
@@ -431,7 +589,8 @@ class Engine:
             return self.call(op="feed", ids=ids, images=imgs)
         return self.call(op="feed", ids=ids)
 
-    def prepare(self, prompt, split=None, sys_split=None, query_split=None, progress_cb=None, images=None):
+    def prepare(self, prompt, split=None, sys_split=None, query_split=None, progress_cb=None, images=None,
+                gen_limit=ASIDE_GEN):
         """Bring the engine to the state after `prompt`; return tokens prefilled.
 
         Uses four cache tiers:
@@ -445,6 +604,8 @@ class Engine:
         self.fg_saved_tokens = None
         if len(prompt) >= self.capacity:
             raise ValueError(f"prompt of {len(prompt)} tokens exceeds capacity {self.capacity}")
+        self._aside_before(prompt, gen_limit)
+        keep_kv = self.aside is not None  # a reset must not clear what is set aside
         if split is None or not 0 < split <= len(prompt):
             split = len(prompt)
 
@@ -488,7 +649,7 @@ class Engine:
                 self.last_cache = f"disk@{done}"
             else:
                 self.disk_pins.pop(best_ref, None)
-                self.call(op="reset")
+                self.call(op="reset", keep_kv=keep_kv)
                 done = 0
                 self.active = {}
                 self.last_cache = "miss"
@@ -508,7 +669,7 @@ class Engine:
             self.active = {}
             self.last_cache = f"pinned@{done}"
         else:
-            self.call(op="reset")
+            self.call(op="reset", keep_kv=keep_kv)
             done = 0
             self.active = {}
             self.last_cache = "miss"
@@ -521,12 +682,14 @@ class Engine:
         if sys_split and done < sys_split < len(prompt) and not crosses_image(sys_split):
             if PIN_MIN_TOKENS <= sys_split <= PIN_MAX_TOKENS:
                 checkpoints[sys_split] = "pin"
-            elif sys_split >= 64:
+            elif sys_split >= 64 and not keep_kv:
                 checkpoints[sys_split] = "active_sys"
-        if (query_split and done < query_split < len(prompt)
+        # While a conversation is set aside its state snapshots keep the active slots.
+        if (query_split and done < query_split < len(prompt) and not keep_kv
                 and query_split not in checkpoints and not crosses_image(query_split)):
             checkpoints[query_split] = "active_query"
-        if done < split <= len(prompt) and split not in checkpoints and not crosses_image(split):
+        if (done < split <= len(prompt) and split not in checkpoints and not keep_kv
+                and not crosses_image(split)):
             checkpoints[split] = "active_split"
 
         fed = 0
@@ -574,16 +737,18 @@ class Engine:
         self.fg_saved_tokens = None
         if len(prompt) >= self.capacity:
             raise ValueError(f"prompt of {len(prompt)} tokens exceeds capacity {self.capacity}")
+        self._aside_before(prompt, max_tokens)
         saved_live = False
         saved_tokens = self.tokens
         saved_active = self.active
         self.last_spec = (0, 0, 0)
         self.last_cached_tokens = 0
-        if 0 < len(self.tokens) <= PIN_MAX_TOKENS:
+        emitted_n = 0
+        if self.aside is None and 0 < len(self.tokens) <= PIN_MAX_TOKENS:
             self.call(op="snapshot", slot=EPHEMERAL_SAVE_SLOT, kv=True)
             saved_live = True
         try:
-            self.call(op="reset")
+            self.call(op="reset", keep_kv=self.aside is not None)
             self.last_cache = "ephemeral"
             completed = False
             self._start_progress(len(prompt), 0, self.last_cache, progress_cb=progress_cb)
@@ -604,16 +769,19 @@ class Engine:
                     self.last_spec = (rounds, accepted, drafted)
                     for tok, c in zip(toks, cons):
                         emitted += 1
+                        emitted_n = emitted
                         yield tok
                         if not c:
                             return
             else:
                 for _ in range(max_tokens):
                     msg = self.call(op="next")
+                    emitted_n += 1
                     yield msg["tok"]
                     if not msg["consumed"]:
                         break
         finally:
+            self._aside_note(len(prompt) + emitted_n + self.spec_k + 2)
             if saved_live:
                 self.call(op="restore", slot=EPHEMERAL_SAVE_SLOT)
                 self.tokens = saved_tokens
@@ -1690,7 +1858,8 @@ class Model:
                 t1 = None
             else:
                 fed = e.prepare(prompt_ids, split=split, sys_split=sys_split,
-                                query_split=query_split, progress_cb=on_progress, images=images)
+                                query_split=query_split, progress_cb=on_progress, images=images,
+                                gen_limit=limit)
                 t1 = time.time()
                 gen = e.generate(limit, self.sampling(body), allow_spec=not stops)
             out, text, finish = [], "", "length"
@@ -1818,15 +1987,15 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/chat" or (path == "" and "text/html" in (self.headers.get("Accept") or "")):
             self.send_chat_page()
             return
-        if self.path.rstrip("/") not in ("/health", "") and not self.authorized():
+        if path not in ("/health", "") and not self.authorized():
             return
-        if self.path.rstrip("/") == "/v1/models":
+        if path == "/v1/models" or path.startswith("/v1/models/"):
             # max_model_len (as vLLM gives it): the longest conversation the
             # server takes, its --capacity, so a client can size its own limit.
-            self.send_json(200, {"object": "list", "data": [
-                {"id": self.model.name, "object": "model", "owned_by": "local",
-                 "max_model_len": self.model.engine.capacity}]})
-        elif self.path.rstrip("/") in ("/health", ""):
+            # The same list carries Anthropic's fields (type, display_name).
+            lst = anthropic_api.models_list(self.model.name, self.model.engine.capacity)
+            self.send_json(200, lst if path == "/v1/models" else lst["data"][0])
+        elif path in ("/health", ""):
             self.send_json(200, {"status": "ok"})
         else:
             self.send_json(404, {"error": {"message": "not found"}})
@@ -1837,9 +2006,18 @@ class Handler(BaseHTTPRequestHandler):
         try:
             n = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(n) or b"{}")
-            if self.path.rstrip("/") == "/v1/chat/completions":
+            path = self.path.split("?", 1)[0].rstrip("/")
+            if path == "/v1/messages":
+                self.anthropic_messages(body)
+                return
+            if path == "/v1/messages/count_tokens":
+                oa = anthropic_api.to_openai(dict(body, stream=False))
+                _, ids, _, _ = self.model.prepare_chat(oa, ephemeral=True)
+                self.send_json(200, {"input_tokens": len(ids)})
+                return
+            if path == "/v1/chat/completions":
                 self.chat(body)
-            elif self.path.rstrip("/") == "/v1/completions":
+            elif path == "/v1/completions":
                 self.completion(body)
             else:
                 self.send_json(404, {"error": {"message": "not found"}})
@@ -1847,6 +2025,44 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
         except Exception as e:  # engine failure
             self.send_json(500, {"error": {"message": str(e), "type": "server_error"}})
+
+    # Anthropic's Messages API: the request is translated to the chat body below, run through
+    # the same code, and its output translated back (anthropic_api.Converter stands in for the
+    # four writers while it runs). SHIFTER_ANTHROPIC_LOG=<file> appends each request, for
+    # seeing what a client sends.
+    def anthropic_messages(self, body):
+        log = os.environ.get("SHIFTER_ANTHROPIC_LOG")
+        if log:
+            try:
+                with open(log, "a", encoding="utf-8") as f:
+                    f.write(json.dumps({"t": time.time(), "headers": {k: v for k, v in self.headers.items()
+                                        if k.lower().startswith("anthropic")}, "body": body}, ensure_ascii=False) + "\n")
+            except OSError:
+                pass
+        conv = anthropic_api.Converter(self, body.get("model") or self.model.name,
+                                       type(self).send_json.__get__(self))
+        self.prompt_tokens_hint = 0
+        self.start_stream, self.sse, self.end_stream, self.send_json = (
+            conv.start_stream, conv.sse, conv.end_stream, conv.send_json)
+        try:
+            self.chat(anthropic_api.to_openai(body))
+            if conv.started and not conv.finished:
+                conv.fail(500, "the response ended early")
+        except (ValueError, KeyError, TypeError) as e:
+            conv.fail(400, str(e))
+        except Exception as e:  # engine failure
+            conv.fail(500, str(e))
+        finally:
+            for k in ("start_stream", "sse", "end_stream", "send_json"):
+                self.__dict__.pop(k, None)
+            if conv.log["error"]:
+                sys.stderr.write("anthropic: %s\n" % conv.log["error"])
+            if log:
+                try:
+                    with open(log, "a", encoding="utf-8") as f:
+                        f.write(json.dumps({"t": time.time(), "response": conv.log}, ensure_ascii=False) + "\n")
+                except OSError:
+                    pass
 
     def sse(self, obj):
         data = ("data: " + json.dumps(obj, ensure_ascii=False) + "\n\n").encode()
@@ -1897,6 +2113,7 @@ class Handler(BaseHTTPRequestHandler):
     def _chat_locked(self, body, ephemeral):
         m = self.model
         prompt, ids, images, prep_ctx = m.prepare_chat(body, ephemeral=ephemeral)
+        self.prompt_tokens_hint = len(ids)  # the Anthropic adapter reports it before the first token
         comp_ctx = (prep_ctx[2], prep_ctx[3])
         thinking = prompt.endswith(("<think>\n", "<think>"))
         cid, created = "chatcmpl-" + uuid.uuid4().hex, int(time.time())

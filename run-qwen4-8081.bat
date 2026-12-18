@@ -29,13 +29,20 @@ rem The delta net's weights rotated and stored in 6 bits instead of 8: same codi
 rem 240 MiB less to read a step and as much more VRAM for experts. 0 keeps 8 bits.
 if "%ENGINE_DENSE6%"=="" set "ENGINE_DENSE6=1"
 rem The attention cache in 8 bits a value instead of 16: same perplexity and coding test, half the VRAM
-rem for long contexts (+12% writing at 65K). Conversation snapshots stay in memory, not on disk. 0 keeps 16 bits.
+rem for long contexts (+12% writing at 65K). Prompt caches on disk keep its scales (format 2). 0 keeps 16 bits.
 if "%ENGINE_KV8%"=="" set "ENGINE_KV8=1"
 rem With it, the values in 4 bits (a half-float scale for each 32): the cache 17% smaller (3,102 MiB at
 rem 262,144 positions instead of about 3,740), which raises the context limit from 327,680 to 393,216.
 rem WikiText-2 7.607 against 7.648, the 65K text within noise through both paths, coding test 88 of 96
 rem and 23 of 24, sparse attention +2%. 0 keeps the values in 8 bits.
 if "%ENGINE_KV4V%"=="" set "ENGINE_KV4V=1"
+rem Prompt caches for Claude Code (tools\win\claude-shifter.ps1): while a side request runs (auto
+rem mode's safety check, a title), the conversation it interrupts is set aside and copied back
+rem after, instead of being read again (SHIFTER_ASIDE); prompts of 4,096 tokens and up are cached
+rem (smaller ones are quick to read), and up to 8 of them are kept on disk across restarts.
+if "%SHIFTER_ASIDE%"=="" set "SHIFTER_ASIDE=1"
+if "%SHIFTER_PIN_MIN_TOKENS%"=="" set "SHIFTER_PIN_MIN_TOKENS=4096"
+if "%SHIFTER_MAX_DISK_PINS%"=="" set "SHIFTER_MAX_DISK_PINS=8"
 rem Sparse attention: 2 = a pool's four scores summed over 8 lanes each and one softmax rescale a pool
 rem (attention -23% on a 27K read, which reads at 658 tok/s instead of 578-619; -17% a writing round);
 rem 1 = the rescale alone, 0 = once a position. Perplexity over a 65K text within noise for all three.
