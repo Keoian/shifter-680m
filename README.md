@@ -103,7 +103,8 @@ Measured with prompts that nearly fill each capacity (Chrome and VS Code closed)
 
 | Cache | Capacity | Result | Reading | Writing | Lowest RAM free |
 |---|---|---|---:|---:|---:|
-| **8-bit keys, 4-bit values (the default)** | **393,216** | works | 318 tok/s (392,704 tokens in 20.6 min) | 24.3 tok/s | not measured |
+| **8-bit keys, 4-bit values (the default)** | **393,216** | works | 318 tok/s (392,704 tokens in 20.6 min) | 24.3 tok/s | – |
+| 8-bit keys, 4-bit values | 393,216, then a 1080p picture at 387K tokens | works: right answer, first token after 52 s | 424 tok/s for the 385K turn (server) | – | 10.3 GB |
 | 8-bit keys, 4-bit values | 425,984 | out of card memory partway through reading | – | – | – |
 | 8-bit keys and values | 327,680 | works | 406 tok/s (327,168 tokens in 13.4 min) | 21.4 tok/s | 13.4 GB |
 | 8-bit keys and values | 327,680, then a 1080p picture at 321K tokens | works: right answer, first token after 44 s | 435 tok/s for the 319K turn | – | 10.9 GB |
@@ -111,8 +112,7 @@ Measured with prompts that nearly fill each capacity (Chrome and VS Code closed)
 | 8-bit keys and values | 393,216 | out of card memory partway through reading | – | – | 13.3 GB |
 
 A picture late in a long conversation gets buffers of its own, mostly in host memory once the
-card is full, so it is slower (44 s instead of about 11) but works. That was tested with 8-bit
-values at 327,680; with the default cache at 393,216 it takes the same path but has not been run. Near the top, card memory is
+card is full, so it is slower (44–52 s instead of about 11) but works: tested at both ceilings. Near the top, card memory is
 fully used: another program taking card memory at that moment can make such a request fail.
 
 ## Quality
