@@ -8,12 +8,14 @@ cd /d "%~dp0"
 if "%SHIFTER_MODEL%"=="" set "SHIFTER_MODEL=C:\git\ai\shifter-data\models\qwen4-exl3-3.17bpw"
 if "%SHIFTER_ENGRAM%"=="" set "SHIFTER_ENGRAM=C:\git\ai\PolyStrata-data\models\qwen4-35b-a3b-UD-Q3_K_XL\Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf"
 if "%SHIFTER_PROFILE%"=="" set "SHIFTER_PROFILE=C:\git\ai\PolyStrata-data\packs\qwen4-35b-a3b-ud-q3_k_xl\expert-profile.txt"
-rem Context capacity: 262,144 (the 8-bit cache makes it fit; it was 131,072). It costs nothing until it
-rem is used (writing at 6K: 66.9 tok/s against 67.1 at 131,072). As it fills, the KV cache takes VRAM
-rem from the experts and then from the prefill buffers: a 245K prompt reads at 486 tok/s (8.4 minutes)
-rem and writes at 24.6 tok/s. Over a 262K text every 16K block past 131K scores better with the whole
-rem context than without the first half.
-if "%SHIFTER_CAPACITY%"=="" set "SHIFTER_CAPACITY=262144"
+rem Context capacity: 327,680, the largest measured to work on this card (360,448 runs out of VRAM
+rem partway through reading). It costs nothing until it is used: the same experts start on the card as
+rem at 131,072. As it fills, the 8-bit KV cache (about 14.6 KB a token) takes VRAM from the experts and
+rem then from the prefill buffers: a 245K prompt reads at about 500 tok/s and writes at about 23 tok/s;
+rem 327,168 tokens read at 406 tok/s (13.4 minutes) and write at 21.4 tok/s, and a picture after a
+rem 319K-token turn was answered after 44 s. Near the top, VRAM is fully used: another program taking
+rem VRAM then can make such a request fail. The model itself is native to 1M tokens.
+if "%SHIFTER_CAPACITY%"=="" set "SHIFTER_CAPACITY=327680"
 rem Prefill chunk: 2048 reads fastest; the engine halves it by itself when the KV cache needs the VRAM.
 if "%SHIFTER_CHUNK%"=="" set "SHIFTER_CHUNK=2048"
 if "%SHIFTER_PORT%"=="" set "SHIFTER_PORT=8081"

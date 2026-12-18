@@ -3,7 +3,7 @@
 **Qwen4-35B-A3B on an 8 GB, 50 W laptop GPU, on Windows.** This repository ports
 Shifter's pure-Vulkan inference engine to **Windows** and tunes it for the **AMD Radeon Pro
 5500M** (RDNA1, `gfx1012`, 8 GB, in the 2019 16-inch MacBook Pro), with an OpenAI-compatible
-server, pictures, a 262K-token context and a chat page.
+server, pictures, a 327,680-token context and a chat page.
 
 It is a fork of [`milkboyinchina/shifter-680m`](https://github.com/milkboyinchina/shifter-680m)
 (RDNA2, Linux), itself a fork of [`busterwood/shifter-780m`](https://github.com/busterwood/shifter-780m)
@@ -55,7 +55,7 @@ laptop for every column:
 | Writing, 61K | 18.5 | **33.5** | 19.5 | 9.0 |
 | First token, 1K / 6K (14 Dec) | 4.4 / 22.0 s | **1.9 / 10.5 s** | 7.3 / 29.1 s | 13.3 / 115 s |
 | First token, 27K / 61K (14 Dec) | 93 / 230 s | **44 / 105 s** | 121 / 282 s | 938 / 3,559 s |
-| Largest context | 81,920 | **262,144** | 262,144 | 16K as configured |
+| Largest context | 81,920 | **327,680** | 262,144 | 16K as configured |
 
 This repository's speed rows are from 15 December (61K from 14 December). llama.cpp ran with
 its own default offloading, not tuned; PolyStrata is a tuned engine for the same model.
@@ -82,15 +82,33 @@ the writing speed: +13–16% with the pad under continuous load, up to +25% with
 
 - **Reading** slows slowly with context: attention grows with it while the experts and the
   delta net don't. A 6K prompt reads at ~730 tok/s, 245K at ~500.
-- **Writing** slows more: the 8-bit KV cache needs about 10 KB a token (10 attention layers;
-  2.7 GB at 262K), and that memory comes from the experts held on the card, so more expert
-  reads cross the bus. At the longest contexts (a 245K prompt) the reading pass's own
+- **Writing** slows more: the 8-bit KV cache needs about 14.6 KiB a token (10 attention
+  layers, with the sparse attention's index keys; 3.7 GiB at 262K, 4.6 GiB at 327K), and that
+  memory comes from the experts held on the card, so more expert reads cross the bus. At the longest contexts (a 245K prompt) the reading pass's own
   buffers are given up too.
 - **The text matters for writing.** The draft head guesses chat answers less well (2.9–3.3
   tokens a round) than document continuations (4.0), so the server writes 51–58 tok/s at 6K
   where the command line writes 71.
 - **Pictures:** the first token of a 1024×768 picture's answer after 4.2 s, of a 1920×1080
   picture after 10.9 s.
+
+### The context ceiling
+
+The model is native to 1,048,576 tokens; this card's 8 GB sets the limit. As the context grows
+the engine gives the KV cache, in turn, smaller reading chunks (1,024, then 512 tokens), the
+second expert stage, the layer-major store and stage, and every expert arena on the card.
+Measured with prompts that nearly fill each capacity (Chrome and VS Code closed):
+
+| Capacity | Result | Reading | Writing | Lowest RAM free |
+|---|---|---:|---:|---:|
+| 327,680 (the default) | works | 406 tok/s (327,168 tokens in 13.4 min) | 21.4 tok/s | 13.4 GB |
+| 327,680, then a 1080p picture at 321K tokens | works: right answer, first token after 44 s | 435 tok/s for the 319K turn | – | 10.9 GB |
+| 360,448 | out of card memory partway through reading | – | – | 13.4 GB |
+| 393,216 | out of card memory partway through reading | – | – | 13.3 GB |
+
+A picture late in a long conversation gets buffers of its own, mostly in host memory once the
+card is full, so it is slower (44 s instead of about 11) but works. Near the top, card memory is
+fully used: another program taking card memory at that moment can make such a request fail.
 - About 12.8 GB of RAM stays free while serving with pictures on.
 
 ## Quality
@@ -187,7 +205,7 @@ The biggest items; [the history](docs/RADEON_PRO_5500M_HISTORY.md) has all of th
 - **Sparse attention** rewritten in steps: pipelined, scores over 8 lanes, two pools a
   barrier, half-precision and then 8-bit query × key products: 11.85 → 7.83 s of attention
   on a 27K read.
-- **8-bit KV cache**: +12% writing at 65K, and room for 262K.
+- **8-bit KV cache**: +12% writing at 65K, and room for contexts past 262K.
 - **6-bit rotated delta-net weights**, faster projection kernels, a faster output head and
   delta-net recurrence, and the fence polled instead of slept on (+6%).
 - **The picture encoder in card memory only while pictures come**, borrowing the reading
@@ -251,7 +269,7 @@ pictures; model name `qwen4-35b-a3b`). With a key on one line in `api-key.txt` b
 script (it is not tracked by git), it serves the network and requires that key. A browser
 opening `http://<host>:8081/` gets a chat page.
 
-The start script sets the measured best: 262,144 tokens of context, prefill chunks of 2,048,
+The start script sets the measured best: 327,680 tokens of context, prefill chunks of 2,048,
 four drafts a step, four CPU threads for experts (at most 3 a layer), the 8-bit KV cache, the
 6-bit delta net, sparse attention mode 2, pictures capped at 1080p of area. Everything else
 the engine turns on by itself under AMD's driver; each has an `=0` switch, listed in the
@@ -260,6 +278,7 @@ script and in the lab notebook.
 ## Limits
 
 - **One GPU.** With several cards, `ENGINE_GPU_DEVICE` picks the first whose name matches.
+- **327,680 tokens of context** at most on an 8 GB card (see [the context ceiling](#the-context-ceiling)); set `SHIFTER_CAPACITY` lower for more margin.
 - **Never more than 2 GiB in one buffer** on this driver: a larger one is created without
   error and its first write hangs the card until a cold boot. The engine refuses them.
 - **AMD's own driver.** Under other Vulkan drivers (Mesa's RADV on Linux) most of the
