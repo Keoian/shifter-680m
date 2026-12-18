@@ -6,6 +6,7 @@
 // Input layout (projection rows): q [0,4096) k [4096,4608) gate [4608,8704) v [8704,9216).
 #include "common.glsl"
 #include "kv8.glsl"
+#extension GL_KHR_shader_subgroup_clustered : require
 layout(constant_id = 20) const uint KV8 = 0; // 1: the cache in 8 bits (kv8.glsl)
 layout(local_size_x = 256) in;
 layout(push_constant, scalar) uniform P {
@@ -35,6 +36,21 @@ void store8(uint64_t cache, uint64_t scales, uint kvh, uint pos, uint d, float v
   if (d == 0u) KvScale(scales + (uint64_t(kvh) * p.capacity + pos) * 4u).v[0] = s;
 }
 
+// KVV4: a value row of a KV head in 4 bits, a half-float scale for each 32 values (one cluster of
+// 32 lanes each): the value of largest magnitude, with its sign, is -8 times the scale.
+void store4v(uint64_t cache, uint64_t scales, uint kvh, uint pos, uint d, float v) {
+  float hv = float(float16_t(v));
+  float mx = subgroupClusteredMax(abs(hv), 32u);
+  float cand = abs(hv) == mx ? hv : 0.0;
+  float hi = subgroupClusteredMax(cand, 32u), lo = subgroupClusteredMin(cand, 32u);
+  float big = -lo > hi ? lo : hi;
+  float dd = float(float16_t(big / -8.0));
+  int q = dd != 0.0 ? clamp(int(round(hv / dd)) + 8, 0, 15) : 8;
+  int qn = subgroupShuffleXor(q, 1u);
+  if ((d & 1u) == 0u) I8(cache + uint64_t(pos) * 256u + kvh * 128u).v[d >> 1u] = int8_t(q | (qn << 4));
+  if ((d & 31u) == 0u) KvF16(scales + (uint64_t(kvh) * p.capacity + pos) * 16u).v[d >> 5u] = float16_t(dd);
+}
+
 void main() {
   uint h = gl_WorkGroupID.x, d = gl_LocalInvocationID.x, t = gl_WorkGroupID.y;
   uint pos = p.pos0 + t;
@@ -43,7 +59,8 @@ void main() {
   if (h >= p.nh + p.nkv) {
     uint vh = h - p.nh - p.nkv;
     float v = x.v[vOff + vh * 256 + d];
-    if (KV8 != 0u) store8(p.vcache, p.vscale, vh, pos, d, v);
+    if (KV8 != 0u && KVV4 != 0u) store4v(p.vcache, p.vscale, vh, pos, d, v);
+    else if (KV8 != 0u) store8(p.vcache, p.vscale, vh, pos, d, v);
     else F16(p.vcache + (uint64_t(vh) * p.capacity + pos) * 512).v[d] = float16_t(v);
     return;
   }

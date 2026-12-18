@@ -118,7 +118,7 @@ void main() {
   barrier();
 
   uint count = min(CHUNK, p.n - chunk * CHUNK);
-  uint64_t vB = p.vcache + uint64_t(kvh) * p.capacity * CELL, vSc = p.vscale + uint64_t(kvh) * p.capacity * 4u;
+  uint64_t vB = KVV4 != 0u ? p.vcache + uint64_t(kvh) * 128u : p.vcache + uint64_t(kvh) * p.capacity * CELL, vSc = KVV4 != 0u ? p.vscale + uint64_t(kvh) * p.capacity * 16u : p.vscale + uint64_t(kvh) * p.capacity * 4u;
   F16V2 V = F16V2(p.vcache + (uint64_t(kvh) * p.capacity + chunk * CHUNK) * 512);
   uint dp = t & 127u, hf = t >> 7;
   uint i0 = hf * (CHUNK / 2), i1 = min(count, i0 + CHUNK / 2);
@@ -129,7 +129,7 @@ void main() {
     f16vec2 v[8];
     [[unroll]] for (uint k = 0; k < 8; ++k) {
       uint row = chunk * CHUNK + i + k;
-      v[k] = KV8 != 0u ? kv8_2(vB, row, dp, kv8_scale(vSc, row)) : V.v[(i + k) * 128 + dp];
+      v[k] = KV8 != 0u ? vq2(vB, row, dp, vSc) : V.v[(i + k) * 128 + dp];
     }
     [[unroll]] for (uint h = 0; h < G; ++h) {
       vec2 oh = o[h];
@@ -142,7 +142,7 @@ void main() {
     }
   }
   for (; i < i1; ++i) {
-    f16vec2 v = KV8 != 0u ? kv8_2(vB, chunk * CHUNK + i, dp, kv8_scale(vSc, chunk * CHUNK + i)) : V.v[i * 128 + dp];
+    f16vec2 v = KV8 != 0u ? vq2(vB, chunk * CHUNK + i, dp, vSc) : V.v[i * 128 + dp];
     [[unroll]] for (uint h = 0; h < G; ++h) {
       float w = pr[h][i];
       o[h].x = fma(w, float(v.x), o[h].x);

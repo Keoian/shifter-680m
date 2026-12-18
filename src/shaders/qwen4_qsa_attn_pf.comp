@@ -213,8 +213,8 @@ void main() {
 
   const uint CELL = KV8 != 0u ? 256u : 512u;
   uint64_t kBase = p.kcache + uint64_t(kvh) * p.capacity * CELL;
-  uint64_t vBase = p.vcache + uint64_t(kvh) * p.capacity * CELL;
-  uint64_t kSc = p.kscale + uint64_t(kvh) * p.capacity * 4u, vSc = p.vscale + uint64_t(kvh) * p.capacity * 4u;
+  uint64_t vBase = KVV4 != 0u ? p.vcache + uint64_t(kvh) * 128u : p.vcache + uint64_t(kvh) * p.capacity * CELL;
+  uint64_t kSc = p.kscale + uint64_t(kvh) * p.capacity * 4u, vSc = KVV4 != 0u ? p.vscale + uint64_t(kvh) * p.capacity * 16u : p.vscale + uint64_t(kvh) * p.capacity * 4u;
   U32 SEL = U32(p.selPools + uint64_t(t) * p.topK * 4u);
 
   uint pStart = (DECODE_SPLIT != 0u) ? (chunk * 32u) : 0u;
@@ -233,7 +233,7 @@ void main() {
         if (h < bCnt) {
           uint cellRow = sPools[h] * 4u + cIdxP; uint64_t cellOff = uint64_t(cellRow) * CELL;
           uvec2 kp = kload(kBase, kSc, cellRow, tiP);
-          uvec2 vp = KV8 != 0u ? kv8_4(vBase, cellRow, tiP, kv8_scale(vSc, cellRow)) : V2U(vBase + cellOff).v[tiP];
+          uvec2 vp = KV8 != 0u ? vq4(vBase, cellRow, tiP, vSc) : V2U(vBase + cellOff).v[tiP];
           uint c = 4u * h + cIdxP;
           kstore(0u, c, tiP, kp);
           vstore(0u, c, tiP, vp);
@@ -248,7 +248,7 @@ void main() {
           if (bi + 2u + h < bCnt) { // the next pair, stored after this pair's sums
             uint cellRow = sPools[bi + 2u + h] * 4u + cIdxP; uint64_t cellOff = uint64_t(cellRow) * CELL;
             nkp[h] = kload(kBase, kSc, cellRow, tiP);
-            nvp[h] = KV8 != 0u ? kv8_4(vBase, cellRow, tiP, kv8_scale(vSc, cellRow)) : V2U(vBase + cellOff).v[tiP];
+            nvp[h] = KV8 != 0u ? vq4(vBase, cellRow, tiP, vSc) : V2U(vBase + cellOff).v[tiP];
           }
         }
         barrier(); // set `set` is complete and nobody still reads the other set
@@ -272,7 +272,7 @@ void main() {
     {
       uint cellRow = sPools[0] * 4u + cIdxP; uint64_t cellOff = uint64_t(cellRow) * CELL;
       uvec2 kp = kload(kBase, kSc, cellRow, tiP);
-      uvec2 vp = KV8 != 0u ? kv8_4(vBase, cellRow, tiP, kv8_scale(vSc, cellRow)) : V2U(vBase + cellOff).v[tiP];
+      uvec2 vp = KV8 != 0u ? vq4(vBase, cellRow, tiP, vSc) : V2U(vBase + cellOff).v[tiP];
       kstore(0u, cIdxP, tiP, kp);
       vstore(0u, cIdxP, tiP, vp);
     }
@@ -284,7 +284,7 @@ void main() {
       if (more) { // ask for the next pool now; it is stored after this pool's sums
         uint cellRow = sPools[bi + 1u] * 4u + cIdxP; uint64_t cellOff = uint64_t(cellRow) * CELL;
         nkp = kload(kBase, kSc, cellRow, tiP);
-        nvp = KV8 != 0u ? kv8_4(vBase, cellRow, tiP, kv8_scale(vSc, cellRow)) : V2U(vBase + cellOff).v[tiP];
+        nvp = KV8 != 0u ? vq4(vBase, cellRow, tiP, vSc) : V2U(vBase + cellOff).v[tiP];
       }
       barrier(); // set `set` is complete and nobody still reads the other set
 
@@ -384,7 +384,7 @@ void main() {
     if (cIdxP < tail) {
       uint cellRow = cell0 + cIdxP; uint64_t cellOff = uint64_t(cellRow) * CELL;
       uvec2 kp = KV8 != 0u ? kv8_4(kBase, cellRow, tiP, kv8_scale(kSc, cellRow)) : V2U(kBase + cellOff).v[tiP];
-      uvec2 vp = KV8 != 0u ? kv8_4(vBase, cellRow, tiP, kv8_scale(vSc, cellRow)) : V2U(vBase + cellOff).v[tiP];
+      uvec2 vp = KV8 != 0u ? vq4(vBase, cellRow, tiP, vSc) : V2U(vBase + cellOff).v[tiP];
       if (tiP < 32u) { sK[0][cIdxP][tiP].xy = kp; sV[0][cIdxP][tiP].xy = vp; }
       else { sK[0][cIdxP][tiP - 32u].zw = kp; sV[0][cIdxP][tiP - 32u].zw = vp; }
     }

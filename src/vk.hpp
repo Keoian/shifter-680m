@@ -139,6 +139,7 @@ public:
   void wait_event(VkEvent e);
   // The attention cache in 8 bits (kv8.glsl): before the pipelines that read it are made.
   void set_kv8(bool on) { kv8_ = on; }
+  void set_v4(bool on) { v4_ = on; }
   // What a polling wait() does between two looks at the fence (a piece of work of
   // some 20 us, true if there was one); see set_spin. Empty: nothing.
   void set_spin_work(std::function<bool()> f) { spinWork_ = std::move(f); }
@@ -192,6 +193,7 @@ private:
   bool dotAccSat_ = false; // set spec constant 31 (DOT_ACCSAT) on every pipeline
   bool skipIdleTiles_ = false; // set spec constant 30 (SKIP_IDLE) on every pipeline
   bool kv8_ = false;           // set spec constant 20 (KV8, kv8.glsl) on every pipeline
+  bool v4_ = false;            // set spec constant 21 (V4, kv8.glsl: values in 4 bits) on every pipeline
   PFN_vkGetPipelineExecutablePropertiesKHR getExecProps_ = nullptr;
   PFN_vkGetPipelineExecutableStatisticsKHR getExecStats_ = nullptr;
   PFN_vkGetPipelineExecutableInternalRepresentationsKHR getExecIRs_ = nullptr;

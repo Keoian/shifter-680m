@@ -819,7 +819,7 @@ uint32_t Model::kv_slice_count() const {
   uint32_t attnLayers = 0;
   for (bool full : c.fullAttention)
     attnLayers += full;
-  return (attnLayers + (mtpEnabled_ ? 1u : 0u)) * 2 * c.kvHeads;
+  return (attnLayers + (mtpEnabled_ ? 1u : 0u)) * (c.kvHeads + kv_v_slices());
 }
 
 void Model::embed_token(uint32_t token, float *dst) const {
@@ -1087,7 +1087,9 @@ void Model::snapshot(uint32_t slot, bool saveKv) {
         gpu_.free(sn.qsaPooledK);
         sn.qsaPooledK = gpu_.alloc(pNeed, "snapshot qsa pooled");
       }
-      const uint64_t sNeed = kv8_ ? uint64_t(qsaLayers_) * 2 * ck_.config().kvHeads * pos_ * 4 : 0;
+      uint64_t sNeed = 0;
+      if (kv8_)
+        for (const KvScaleRow &r : kv_scale_rows()) sNeed += uint64_t(pos_) * r.bpp;
       if (sNeed && sn.kvScale.size < sNeed) {
         gpu_.free(sn.kvScale);
         sn.kvScale = gpu_.alloc(sNeed, "snapshot kv scales");
@@ -1115,9 +1117,13 @@ void Model::snapshot(uint32_t slot, bool saveKv) {
         if (poolBytes > 0)
           gpu_.copy(qsaPooledK_, uint64_t(l) * poolStride, sn.qsaPooledK, uint64_t(l) * poolBytes, poolBytes);
       }
-      if (kv8_) // the 8-bit cache's scales: a row of `capacity` floats a (layer, K/V, KV head)
-        for (uint32_t r = 0; r < qsaLayers_ * 2 * ck_.config().kvHeads; ++r)
-          gpu_.copy(kvScale_, uint64_t(r) * opt_.capacity * 4, sn.kvScale, uint64_t(r) * pos_ * 4, uint64_t(pos_) * 4);
+      if (kv8_) { // the 8-bit cache's scales: a row a (layer, K/V, KV head), packed to pos_ positions
+        uint64_t at = 0;
+        for (const KvScaleRow &r : kv_scale_rows()) {
+          gpu_.copy(kvScale_, r.off, sn.kvScale, at, uint64_t(pos_) * r.bpp);
+          at += uint64_t(pos_) * r.bpp;
+        }
+      }
     }
   }
   if (mtpEnabled_ && !isInkling_ && pos_ > 0) {
@@ -1176,9 +1182,13 @@ bool Model::restore(uint32_t slot) {
         if (poolBytes > 0)
           gpu_.copy(sn.qsaPooledK, uint64_t(l) * poolBytes, qsaPooledK_, uint64_t(l) * poolStride, poolBytes);
       }
-      if (kv8_ && sn.kvScale.buffer)
-        for (uint32_t r = 0; r < qsaLayers_ * 2 * ck_.config().kvHeads; ++r)
-          gpu_.copy(sn.kvScale, uint64_t(r) * sn.pos * 4, kvScale_, uint64_t(r) * opt_.capacity * 4, uint64_t(sn.pos) * 4);
+      if (kv8_ && sn.kvScale.buffer) {
+        uint64_t at = 0;
+        for (const KvScaleRow &r : kv_scale_rows()) {
+          gpu_.copy(sn.kvScale, at, kvScale_, r.off, uint64_t(sn.pos) * r.bpp);
+          at += uint64_t(sn.pos) * r.bpp;
+        }
+      }
     }
   }
   if (!dspark_ && mtpEnabled_ && !isInkling_ && sn.lastHidden.size() == hidElems)

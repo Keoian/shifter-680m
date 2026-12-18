@@ -87,8 +87,8 @@ void main() {
   uint qStride8 = p.nh * 32u;
   F16V8 Q8 = F16V8(p.qh + (uint64_t(tok0) * p.nh + hSafe) * 512u);
   const uint CELL = KV8 != 0u ? 256u : 512u;
-  uint64_t kB = p.kcache + uint64_t(kvh) * p.capacity * CELL, vB = p.vcache + uint64_t(kvh) * p.capacity * CELL;
-  uint64_t kSc = p.kscale + uint64_t(kvh) * p.capacity * 4u, vSc = p.vscale + uint64_t(kvh) * p.capacity * 4u;
+  uint64_t kB = p.kcache + uint64_t(kvh) * p.capacity * CELL, vB = KVV4 != 0u ? p.vcache + uint64_t(kvh) * 128u : p.vcache + uint64_t(kvh) * p.capacity * CELL;
+  uint64_t kSc = p.kscale + uint64_t(kvh) * p.capacity * 4u, vSc = KVV4 != 0u ? p.vscale + uint64_t(kvh) * p.capacity * 16u : p.vscale + uint64_t(kvh) * p.capacity * 4u;
   F16V8 K8 = F16V8(kB);
   F16V8 V8 = F16V8(vB);
 
@@ -144,10 +144,10 @@ void main() {
     }
 
     // Prefetch V block into registers while softmax runs (q/rk registers now dead).
-    H8 vr0 = (KV8 != 0u ? h8_of(kv8_8(vB, min(kbBase +  0u + sg, maxRow), lane, kv8_scale(vSc, min(kbBase +  0u + sg, maxRow)))) : V8.v[min(kbBase +  0u + sg, maxRow) * 32u + lane]);
-    H8 vr1 = (KV8 != 0u ? h8_of(kv8_8(vB, min(kbBase + 16u + sg, maxRow), lane, kv8_scale(vSc, min(kbBase + 16u + sg, maxRow)))) : V8.v[min(kbBase + 16u + sg, maxRow) * 32u + lane]);
-    H8 vr2 = (KV8 != 0u ? h8_of(kv8_8(vB, min(kbBase + 32u + sg, maxRow), lane, kv8_scale(vSc, min(kbBase + 32u + sg, maxRow)))) : V8.v[min(kbBase + 32u + sg, maxRow) * 32u + lane]);
-    H8 vr3 = (KV8 != 0u ? h8_of(kv8_8(vB, min(kbBase + 48u + sg, maxRow), lane, kv8_scale(vSc, min(kbBase + 48u + sg, maxRow)))) : V8.v[min(kbBase + 48u + sg, maxRow) * 32u + lane]);
+    H8 vr0 = (KV8 != 0u ? h8_of(vq8(vB, min(kbBase +  0u + sg, maxRow), lane, vSc)) : V8.v[min(kbBase +  0u + sg, maxRow) * 32u + lane]);
+    H8 vr1 = (KV8 != 0u ? h8_of(vq8(vB, min(kbBase + 16u + sg, maxRow), lane, vSc)) : V8.v[min(kbBase + 16u + sg, maxRow) * 32u + lane]);
+    H8 vr2 = (KV8 != 0u ? h8_of(vq8(vB, min(kbBase + 32u + sg, maxRow), lane, vSc)) : V8.v[min(kbBase + 32u + sg, maxRow) * 32u + lane]);
+    H8 vr3 = (KV8 != 0u ? h8_of(vq8(vB, min(kbBase + 48u + sg, maxRow), lane, vSc)) : V8.v[min(kbBase + 48u + sg, maxRow) * 32u + lane]);
 
     // 2. Online log2-domain softmax (16-lane half-wave reductions).
     // Manually unrolled per query row (QI = 0..3) with inline wave-uniform O

@@ -181,6 +181,12 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
       std::fprintf(stderr, "qwen4: ENGINE_KV8 needs the pipelined sparse attention and no cooperative matrices; off\n");
     gpu_.set_kv8(kv8_);
     if (kv8_) kvElemBytes_ = 256;
+    // ENGINE_KV4V=1: the values in 4 bits (kv8.glsl KVV4), with KV8 only. Opt-in while measured.
+    const char *v4e = std::getenv("ENGINE_KV4V");
+    kv4v_ = kv8_ && v4e && v4e[0] == '1' && c.kvHeads % 2 == 0;
+    if (v4e && v4e[0] == '1' && !kv4v_)
+      std::fprintf(stderr, "qwen4: ENGINE_KV4V needs ENGINE_KV8=1 and an even number of KV heads; off\n");
+    gpu_.set_v4(kv4v_);
   }
   // Discrete GPU: the prefill scratch scales with the chunk (2.5 GiB at 4,096
   // tokens, past the 2 GiB a buffer may have on AMD's Windows driver), and
@@ -658,7 +664,7 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
                  "qwen4: %u layers (%u GDN + %u QSA%s), resident %.2f GiB, state %.1f MiB, kv %.1f MiB (%u pos%s)\n",
                  c.layers, gdnLayers, attnLayers, mtpEnabled_ ? " + MTP" : "",
                  gpu_.allocated() / 1073741824.0, state_.size / 1048576.0,
-                 (uint64_t(qsaLayers_) * c.kvHeads * opt_.capacity * kvElemBytes_ * 2 + kvScale_.size + qsaRawK_.size + qsaPooledK_.size) / 1048576.0, opt_.capacity,
+                 (uint64_t(qsaLayers_) * kv_layer_bytes() + kvScale_.size + qsaRawK_.size + qsaPooledK_.size) / 1048576.0, opt_.capacity,
                  kv_sparse() ? (kvLayer_.empty() ? ", sparse paged" : ", sparse paged, one buffer a layer") : "");
 }
 
@@ -666,11 +672,11 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
 void Model::qwen4_alloc_kv() {
   const auto &c = ck_.config();
   // Attention KV cache (sparse virtual paged when supported)
-  uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * kvElemBytes_ * 2;
+  uint64_t kvBytes = kv_layer_bytes();
   uint64_t kvTotalBytes = uint64_t(qsaLayers_) * kvBytes;
   uint64_t sliceStride = uint64_t(opt_.capacity) * kvElemBytes_;
   if (kv8_ && !kvScale_.buffer) { // kept across qwen4_trim_kv; VRAM, before the experts take it
-    const uint64_t sb = uint64_t(qsaLayers_) * 2 * c.kvHeads * opt_.capacity * 4;
+    const uint64_t sb = uint64_t(qsaLayers_) * c.kvHeads * opt_.capacity * (kv4v_ ? 20u : 8u);
     kvScale_ = gpu_.alloc_local(sb, "kv cache scales", 0);
     if (!kvScale_.buffer) kvScale_ = gpu_.alloc(sb, "kv cache scales");
   }
@@ -735,7 +741,22 @@ void Model::qwen4_alloc_kv() {
 uint64_t Model::kv_scale_addr(uint32_t layer, bool v) const {
   if (!kv8_) return 0;
   const auto &c = ck_.config();
+  if (kv4v_) // a layer: the K scales (4 bytes a head and position), then the V ones (16)
+    return kvScale_.address + uint64_t(layer) * c.kvHeads * opt_.capacity * 20 + (v ? uint64_t(c.kvHeads) * opt_.capacity * 4 : 0);
   return kvScale_.address + (uint64_t(layer) * 2 + (v ? 1 : 0)) * c.kvHeads * opt_.capacity * 4;
+}
+
+std::vector<Model::KvScaleRow> Model::kv_scale_rows() const {
+  std::vector<KvScaleRow> rows;
+  if (!kv8_) return rows;
+  const auto &c = ck_.config();
+  const uint64_t cap = opt_.capacity;
+  for (uint32_t l = 0; l < qsaLayers_; ++l) {
+    const uint64_t k0 = kv_scale_addr(l, false) - kvScale_.address, v0 = kv_scale_addr(l, true) - kvScale_.address;
+    for (uint32_t h = 0; h < c.kvHeads; ++h) rows.push_back({k0 + h * cap * 4, 4u});
+    for (uint32_t h = 0; h < c.kvHeads; ++h) rows.push_back({v0 + h * cap * (kv4v_ ? 16u : 4u), kv4v_ ? 16u : 4u});
+  }
+  return rows;
 }
 
 // After a long context: give the KV cache's pages back (a reset zero-filled
@@ -2346,7 +2367,7 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
 
   const uint32_t QW = (2 * c.heads + 2 * c.kvHeads) * 256;
   const uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * kvElemBytes_;
-  const uint64_t kc = kv_layer_addr(attnIdx, 2 * kvBytes), vc = kc + kvBytes;
+  const uint64_t kc = kv_layer_addr(attnIdx, kv_layer_bytes()), vc = kc + kvBytes;
   const uint64_t ks = kv_scale_addr(attnIdx, false), vs = kv_scale_addr(attnIdx, true);
   const uint64_t rawK = qsaRawK_.address + uint64_t(attnIdx) * uint64_t(opt_.capacity) * 256u;
   const uint64_t pooledK = qsaPooledK_.address + uint64_t(attnIdx) * uint64_t(opt_.capacity / 4u) * 256u;
@@ -3423,7 +3444,7 @@ void Model::qwen4_mtp_kv(uint64_t embAddr, uint64_t hidAddr, uint32_t T, uint32_
   gpu_.barrier();
 
   const uint64_t kvBytes = uint64_t(c.kvHeads) * opt_.capacity * kvElemBytes_;
-  const uint64_t kc = kv_layer_addr(mtpKvLayer_, 2 * kvBytes), vc = kc + kvBytes;
+  const uint64_t kc = kv_layer_addr(mtpKvLayer_, kv_layer_bytes()), vc = kc + kvBytes;
   const uint64_t ks = kv_scale_addr(mtpKvLayer_, false), vs = kv_scale_addr(mtpKvLayer_, true);
   const uint64_t rawK = qsaRawK_.address + uint64_t(mtpKvLayer_) * uint64_t(opt_.capacity) * 256u;
   const uint64_t pooledK = qsaPooledK_.address + uint64_t(mtpKvLayer_) * uint64_t(opt_.capacity / 4u) * 256u;

@@ -35,3 +35,45 @@ f16vec2 kv8_2(uint64_t base, uint row, uint i, float s) {
   return f16vec2(vec2(float(bitfieldExtract(w, o, 8)), float(bitfieldExtract(w, o + 8, 8))) * s);
 }
 float kv8_scale(uint64_t scales, uint row) { return KvScale(scales).v[row]; }
+
+// KVV4 (ENGINE_KV4V, with KV8): the values in 4 bits. Both KV heads' values of a position share
+// one 256-byte row (head h's 256 values in bytes [128 h, 128 h + 128), value d in the nibble of
+// byte d / 2, the low one first), so a kernel's value base is the cache + 128 h and rows are
+// 256 bytes apart as in KV8. Each 32 values have a half-float scale d (q4_0's rule: the value of
+// largest magnitude is -8 d), the row's eight at scales + (h capacity + row) 16; a value is
+// (nibble - 8) d. The loaders give the same packed halves as the KV8 ones.
+layout(constant_id = 21) const uint KVV4 = 0;
+layout(buffer_reference, scalar, buffer_reference_align = 2) buffer KvF16 { float16_t v[]; };
+float v4_scale(uint64_t scales, uint row, uint blk) { return float(KvF16(scales + uint64_t(row) * 16u).v[blk]); }
+vec4 v4_f4(uint w, float s) {
+  return vec4(float(int(w & 15u) - 8), float(int((w >> 4) & 15u) - 8), float(int((w >> 8) & 15u) - 8),
+              float(int((w >> 12) & 15u) - 8)) * s;
+}
+uvec4 v4_8(uint64_t base, uint row, uint i, uint64_t scales) {
+  uint w = KvW1(base + uint64_t(row) * 256u).v[i];
+  float s = v4_scale(scales, row, i >> 2u);
+  vec4 a = v4_f4(w, s), b = v4_f4(w >> 16u, s);
+  return uvec4(packHalf2x16(a.xy), packHalf2x16(a.zw), packHalf2x16(b.xy), packHalf2x16(b.zw));
+}
+uvec2 v4_4(uint64_t base, uint row, uint i, uint64_t scales) {
+  uint w = KvW1(base + uint64_t(row) * 256u).v[i >> 1u] >> ((i & 1u) * 16u);
+  vec4 a = v4_f4(w, v4_scale(scales, row, i >> 3u));
+  return uvec2(packHalf2x16(a.xy), packHalf2x16(a.zw));
+}
+f16vec2 v4_2(uint64_t base, uint row, uint i, uint64_t scales) {
+  uint w = KvW1(base + uint64_t(row) * 256u).v[i >> 2u] >> ((i & 3u) * 8u);
+  float s = v4_scale(scales, row, i >> 4u);
+  return f16vec2(vec2(float(int(w & 15u) - 8), float(int((w >> 4) & 15u) - 8)) * s);
+}
+// A value load in the 8-bit cache, 4-bit values or not: `base` and `scales` as the kernel set
+// them for its KV head (KVV4: cache + 128 h and scales + h capacity 16; else cache + h capacity
+// 256 and scales + h capacity 4).
+uvec4 vq8(uint64_t base, uint row, uint i, uint64_t scales) {
+  return KVV4 != 0u ? v4_8(base, row, i, scales) : kv8_8(base, row, i, kv8_scale(scales, row));
+}
+uvec2 vq4(uint64_t base, uint row, uint i, uint64_t scales) {
+  return KVV4 != 0u ? v4_4(base, row, i, scales) : kv8_4(base, row, i, kv8_scale(scales, row));
+}
+f16vec2 vq2(uint64_t base, uint row, uint i, uint64_t scales) {
+  return KVV4 != 0u ? v4_2(base, row, i, scales) : kv8_2(base, row, i, kv8_scale(scales, row));
+}

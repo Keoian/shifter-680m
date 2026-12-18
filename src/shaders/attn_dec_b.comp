@@ -73,8 +73,8 @@ void main() {
   barrier(); // Barrier #1: Q is ready in QP.
 
   const uint CELL = KV8 != 0u ? 256u : 512u;
-  uint64_t kB = p.kcache + uint64_t(kvh) * p.capacity * CELL, vB = p.vcache + uint64_t(kvh) * p.capacity * CELL;
-  uint64_t kSc = p.kscale + uint64_t(kvh) * p.capacity * 4u, vSc = p.vscale + uint64_t(kvh) * p.capacity * 4u;
+  uint64_t kB = p.kcache + uint64_t(kvh) * p.capacity * CELL, vB = KVV4 != 0u ? p.vcache + uint64_t(kvh) * 128u : p.vcache + uint64_t(kvh) * p.capacity * CELL;
+  uint64_t kSc = p.kscale + uint64_t(kvh) * p.capacity * 4u, vSc = KVV4 != 0u ? p.vscale + uint64_t(kvh) * p.capacity * 16u : p.vscale + uint64_t(kvh) * p.capacity * 4u;
   V4 K = V4(kB);
   V4 V = V4(vB);
 
@@ -193,8 +193,8 @@ void main() {
   }
 
   uint vCol = sg * 4u + lc;
-  uvec4 nv0 = (KV8 != 0u ? kv8_8(vB, min(chunkBase + lr, maxRow), vCol, kv8_scale(vSc, min(chunkBase + lr, maxRow))) : V.v[min(chunkBase + lr, maxRow) * 32u + vCol]);
-  uvec4 nv1 = (KV8 != 0u ? kv8_8(vB, min(chunkBase + 8u + lr, maxRow), vCol, kv8_scale(vSc, min(chunkBase + 8u + lr, maxRow))) : V.v[min(chunkBase + 8u + lr, maxRow) * 32u + vCol]);
+  uvec4 nv0 = (KV8 != 0u ? vq8(vB, min(chunkBase + lr, maxRow), vCol, vSc) : V.v[min(chunkBase + lr, maxRow) * 32u + vCol]);
+  uvec4 nv1 = (KV8 != 0u ? vq8(vB, min(chunkBase + 8u + lr, maxRow), vCol, vSc) : V.v[min(chunkBase + 8u + lr, maxRow) * 32u + vCol]);
 
   for (uint kb = 0; kb < nkb; ++kb) {
     KVw[sg][lr * KS + lc] = nv0;
@@ -204,8 +204,8 @@ void main() {
 
     if (kb + 1u < nkb) {
       uint nb = chunkBase + (kb + 1u) * 16u;
-      nv0 = (KV8 != 0u ? kv8_8(vB, min(nb + lr, maxRow), vCol, kv8_scale(vSc, min(nb + lr, maxRow))) : V.v[min(nb + lr, maxRow) * 32u + vCol]);
-      nv1 = (KV8 != 0u ? kv8_8(vB, min(nb + 8u + lr, maxRow), vCol, kv8_scale(vSc, min(nb + 8u + lr, maxRow))) : V.v[min(nb + 8u + lr, maxRow) * 32u + vCol]);
+      nv0 = (KV8 != 0u ? vq8(vB, min(nb + lr, maxRow), vCol, vSc) : V.v[min(nb + lr, maxRow) * 32u + vCol]);
+      nv1 = (KV8 != 0u ? vq8(vB, min(nb + 8u + lr, maxRow), vCol, vSc) : V.v[min(nb + 8u + lr, maxRow) * 32u + vCol]);
     }
 
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> av0, av1;

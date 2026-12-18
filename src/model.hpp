@@ -476,7 +476,17 @@ private:
   uint32_t kvElemBytes_ = 512;
   // ENGINE_KV8=1 (Qwen4): the attention cache in 8 bits, a float scale a row in kvScale_ (kv8.glsl)
   bool kv8_ = false;
+  // ENGINE_KV4V=1 (with KV8): the values in 4 bits, both KV heads' in one slice (kv8.glsl KVV4),
+  // so a layer has kvHeads + kvHeads / 2 slices; their scales 16 bytes a (head, position).
+  bool kv4v_ = false;
   vk::Buffer kvScale_;
+  uint32_t kv_v_slices() const { return kv4v_ ? ck_.config().kvHeads / 2 : ck_.config().kvHeads; }
+  uint64_t kv_layer_bytes() const {
+    return uint64_t(ck_.config().kvHeads + kv_v_slices()) * opt_.capacity * kvElemBytes_;
+  }
+  // The scale array's rows in order: where each starts (for `capacity` positions) and its bytes a position.
+  struct KvScaleRow { uint64_t off; uint32_t bpp; };
+  std::vector<KvScaleRow> kv_scale_rows() const;
   uint64_t kv_scale_addr(uint32_t layer, bool v) const;
   bool mtpEnabled_ = false;
   uint32_t mtpKvLayer_ = 0;
