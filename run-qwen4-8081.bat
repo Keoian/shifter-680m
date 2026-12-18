@@ -8,14 +8,14 @@ cd /d "%~dp0"
 if "%SHIFTER_MODEL%"=="" set "SHIFTER_MODEL=C:\git\ai\shifter-data\models\qwen4-exl3-3.17bpw"
 if "%SHIFTER_ENGRAM%"=="" set "SHIFTER_ENGRAM=C:\git\ai\PolyStrata-data\models\qwen4-35b-a3b-UD-Q3_K_XL\Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf"
 if "%SHIFTER_PROFILE%"=="" set "SHIFTER_PROFILE=C:\git\ai\PolyStrata-data\packs\qwen4-35b-a3b-ud-q3_k_xl\expert-profile.txt"
-rem Context capacity: 327,680, the largest measured to work on this card (360,448 runs out of VRAM
-rem partway through reading). It costs nothing until it is used: the same experts start on the card as
-rem at 131,072. As it fills, the 8-bit KV cache (about 14.6 KB a token) takes VRAM from the experts and
-rem then from the prefill buffers: a 245K prompt reads at about 500 tok/s and writes at about 23 tok/s;
-rem 327,168 tokens read at 406 tok/s (13.4 minutes) and write at 21.4 tok/s, and a picture after a
-rem 319K-token turn was answered after 44 s. Near the top, VRAM is fully used: another program taking
-rem VRAM then can make such a request fail. The model itself is native to 1M tokens.
-if "%SHIFTER_CAPACITY%"=="" set "SHIFTER_CAPACITY=327680"
+rem Context capacity: 393,216, the largest measured to work on this card with 4-bit values (below;
+rem 425,984 runs out of VRAM partway through reading; with 8-bit values the limit is 327,680). It costs
+rem nothing until it is used. As it fills, the KV cache (about 12.1 KiB a token) takes VRAM from the
+rem experts and then from the prefill buffers: a 245K prompt reads at about 500 tok/s and writes at about
+rem 23 tok/s; 392,704 tokens read at 318 tok/s (20.6 minutes) and write at 24.3 tok/s. With 8-bit values,
+rem a picture after a 319K-token turn was answered after 44 s. Near the top, VRAM is fully used: another
+rem program taking VRAM then can make such a request fail. The model itself is native to 1M tokens.
+if "%SHIFTER_CAPACITY%"=="" set "SHIFTER_CAPACITY=393216"
 rem Prefill chunk: 2048 reads fastest; the engine halves it by itself when the KV cache needs the VRAM.
 if "%SHIFTER_CHUNK%"=="" set "SHIFTER_CHUNK=2048"
 if "%SHIFTER_PORT%"=="" set "SHIFTER_PORT=8081"
@@ -31,6 +31,11 @@ if "%ENGINE_DENSE6%"=="" set "ENGINE_DENSE6=1"
 rem The attention cache in 8 bits a value instead of 16: same perplexity and coding test, half the VRAM
 rem for long contexts (+12% writing at 65K). Conversation snapshots stay in memory, not on disk. 0 keeps 16 bits.
 if "%ENGINE_KV8%"=="" set "ENGINE_KV8=1"
+rem With it, the values in 4 bits (a half-float scale for each 32): the cache 17% smaller (3,102 MiB at
+rem 262,144 positions instead of about 3,740), which raises the context limit from 327,680 to 393,216.
+rem WikiText-2 7.607 against 7.648, the 65K text within noise through both paths, coding test 88 of 96
+rem and 23 of 24, sparse attention +2%. 0 keeps the values in 8 bits.
+if "%ENGINE_KV4V%"=="" set "ENGINE_KV4V=1"
 rem Sparse attention: 2 = a pool's four scores summed over 8 lanes each and one softmax rescale a pool
 rem (attention -23% on a 27K read, which reads at 658 tok/s instead of 578-619; -17% a writing round);
 rem 1 = the rescale alone, 0 = once a position. Perplexity over a 65K text within noise for all three.
