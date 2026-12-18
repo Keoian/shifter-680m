@@ -8,9 +8,13 @@ Branch `radeon-pro-5500m`, published as this repository's `main`. Begun 2026-12-
 **The short version** (the machine, the results, what worked, what did not and why):
 [RADEON_PRO_5500M_HISTORY.md](RADEON_PRO_5500M_HISTORY.md). This file is the lab notebook behind it.
 
-**Status.** The server on port 8081 runs this build, with four CPU threads computing experts
-that are not in VRAM and the delta net's weights in 6 bits. Earlier versions of this report said more than once that nothing was left to tune;
-each time something was. Section 6 lists what was tried and did not pay.
+**Status (17 December).** The server on port 8081 runs this build: 393,216 tokens of context,
+the KV cache with 8-bit keys and 4-bit values, four CPU threads computing experts that are not
+in VRAM (their share chosen by measured round time when the CPU throttles), the delta net's
+weights in 6 bits, the Q8_0 picture encoder in VRAM only while pictures come, and a chat page
+at `/`. Section 1's tables are from 14-15 December; the README has the current figures. Earlier
+versions of this report said more than once that nothing was left to tune; each time something
+was. Section 6 lists what was tried and did not pay.
 
 ## 1. Numbers
 
@@ -91,11 +95,13 @@ C:\git\ai\shifter-680m\run-qwen4-8081.bat
 `run-qwen4-8081-cpu6.bat` is the same with six CPU threads on the experts instead of four (about 3%
 faster writing, two more cores busy while it writes).
 
-`http://127.0.0.1:8081/v1`, OpenAI-compatible, streaming, tool calls, model name
-`qwen4-35b-a3b`. Loopback only unless a key is on one line in `api-key.txt` beside the
-script. It runs `serve.py` with `--capacity 131072 --chunk 2048 --spec-k 4 --mtp-vocab 65536
---mmproj none` and `ENGINE_GPU_DEVICE=Radeon`. PolyStrata is untouched:
-`C:\git\ai\PolyStrata\run-qwen4-35b-a3b-ud-q3_k_xl.bat` (it is still the one for 262K).
+`http://127.0.0.1:8081/v1`, OpenAI-compatible, streaming, tool calls, pictures, model name
+`qwen4-35b-a3b`, and a chat page at `http://127.0.0.1:8081/`. Loopback only unless a key is on
+one line in `api-key.txt` beside the script. It runs `serve.py` with `--capacity 393216 --chunk
+2048 --spec-k 4 --mtp-vocab 65536 --mmproj <the Q8_0 encoder> --image-max-tokens 2040` and
+`ENGINE_GPU_DEVICE=Radeon ENGINE_CPU_EXPERTS=4 ENGINE_CPU_MAX=3 ENGINE_DENSE6=1 ENGINE_KV8=1
+ENGINE_KV4V=1 ENGINE_QSA_BATCH_SOFTMAX=2`; each can be overridden from the environment.
+PolyStrata is untouched: `C:\git\ai\PolyStrata\run-qwen4-35b-a3b-ud-q3_k_xl.bat`.
 
 Build: `build-win.bat all` with `CLANGXX` set to PolyStrata's ROCm clang++ (no dependency
 tracking: `all` after a header change), shaders with `sh src/shaders/build.sh build/spv`.
@@ -699,6 +705,78 @@ Ruled out by arithmetic:
   not have run, under 2% of a round.
 
 - Vision is untested (`--mmproj none`).
+
+### 16-17 December: accuracy against Unsloth, the context ceiling, 4-bit values
+
+**WikiText-2 against Unsloth's GGUF in llama.cpp.** `wiki.test.raw`, the first 100 chunks of
+512 tokens, the second half of each scored (the setup of bartowski's published tables).
+llama.cpp b12974, compiled here from source for the CPU (`C:\git\ai\llama.cpp-src` is that
+tag; the `llama.cpp-b12974-vulkan` folder is a downloaded release and was not run); PolyStrata's
+own llama.cpp copy (`69f201a`) cannot load the file (it expects `blk.0.hc_attn_down.weight`, the
+file has the newer `_down_inject` layout). `llama-tokenize` gives exactly the engine's 297,193
+tokens. Both read the n-gram table inside Unsloth's UD-Q3_K_XL file (IQ4_NL).
+
+| | perplexity |
+|---|---:|
+| llama.cpp, UD-Q3_K_XL | 7.1841 +/- 0.1166 |
+| shifter, 8-bit keys and 4-bit values (the default since) | 7.6073 |
+| shifter, 8-bit keys and values | 7.6480 |
+| shifter, the cache in 16 bits, `ENGINE_DENSE6=0`, `ENGINE_MOE_SMALL=0` | 7.6085 |
+| shifter, all 580 chunks (8-bit values) | 7.6187 |
+| shifter without the n-gram table | 38.33 |
+| bartowski's BF16 GGUF (published, llama.cpp b12969, context not stated) | 7.5358 +/- 0.1271 |
+
+The same llama.cpp build gives 3.5427 on the 24-chunk document text where the December release
+gave 3.5354, so the builds agree. Unsloth's file carries more bits where it matters: its experts
+are IQ3_S (12.9B parameters), Q4_K (11.5B) and IQ4_XS (8.6B), about 4.0 bits; the dense weights
+Q8_0; the output head Q6_K; 19.4 GB of weights against 15 GB. How much of the 6% is bits and how
+much the engines is open (a llama.cpp run of a file with 3-bit experts, such as UD-IQ3_XXS,
+would tell). Unsloth's 3-bit file beating bartowski's BF16 means files of different uploaders
+differ by more than their quantization; their tables are not mixed here.
+
+**The context ceiling** (the model is native to 1,048,576). Prompts that nearly fill each
+capacity, 128 tokens written, `build/ceiling.sh` and `ceiling2.sh` (text: llama.cpp's own
+sources, 576,581 tokens). As the context grows the engine gives the KV cache the chunk (1,024,
+then 512), the second expert stage, the layer-major store and stage, and every expert arena; at
+the end 0% of expert reads come from VRAM. The cache reservations the engine prints: 5,610 MiB
+for 393,216 positions with 8-bit values (14.6 KiB a token), 4,653 MiB with 4-bit values (12.1).
+
+| cache | capacity | result |
+|---|---|---|
+| 8/8 | 327,680 | 327,168 tokens read at 406 tok/s (806 s), written at 21.4 tok/s; RAM >= 13.4 GB |
+| 8/8 | 360,448 | `kv slab failed: VkResult -2` partway through reading |
+| 8/8 | 393,216 | `qsa rawK slab failed: VkResult -2` partway through reading |
+| 8/4 | 393,216 | 392,704 tokens read at 318 tok/s (1,237 s), written at 24.3 tok/s |
+| 8/4 | 425,984 | `kv slab failed: VkResult -2` partway through reading |
+
+The engine stops cleanly; `vkdiag` was healthy after each. A picture after a near-full turn
+(`build/visceil.sh`, `visceil384.sh`): 8/8 at 327,680, a 319,038-token turn (734 s) then a
+1080p picture at 321,125 tokens, first token after 44 s; 8/4 at 393,216, a 385,038-token turn
+(908 s) then the picture at 387,125, after 52 s; both answers right. The encoder then gets
+buffers of its own (1,363 MiB, mostly host memory once VRAM is full). RAM free at least 10.9
+and 10.3 GB (Chrome and VS Code closed).
+
+**8-bit keys, 4-bit values** (`ENGINE_KV4V=1`, on in the start script since 17 December).
+Both KV heads' values of a position share one 256-byte row, so a layer has 3 slices instead of
+4 and the page-commit and snapshot code keep equal slices; a half-float scale for each 32 values
+(q4_0's rule) in the scale array, which is reserved at full capacity (about 90 MB more than 8/8
+at 327,680). `attn_prep` writes them; the four attention kernels read them through `vq8`,
+`vq4`, `vq2` in `kv8.glsl`. Results against 8/8: the cache 3,102 MiB at 262,144 positions
+against about 3,740; snapshot restore exact (0 of 248,320 logits); WikiText-2 7.6073 against
+7.6480; the 65K text through the reading path 1.4002 against 1.3995 (+0.0004 +/- 0.0006 nats a
+token), through the writing path 1.4015 against 1.4008 (+0.0006 +/- 0.0006); coding test 88 of
+96 sampled and 23 of 24 greedy. Speed: reading the same at 6K and 27K; at 65K the sparse
+attention's GPU time is +2% (18.1 against 17.7 s), the GPU stages sum to the same, and a
+verify step is the same within noise (77.4 against 76.8 ms a round, alternating). The writing
+path over the 65K text took 1,279 s against 1,334 (one run each). The finer scales are the
+likely reason 4-bit values score better on WikiText: one scale for 256 values lets one large
+value coarsen the rest of the row.
+
+Lesson: two alternating runs at 65K first showed reading 9-13% slower with 4-bit values (580/556
+against 638/635 tok/s); timed with `--timing`, the GPU stages were the same and the wall times
+reversed (644 against 622). A long read's wall time also holds the n-gram table's SSD reads,
+which depend on what the page cache kept from the run before (the ceiling runs had read much of
+it); compare GPU stage times, not wall times, for such reads.
 
 ## 7. Things to know
 

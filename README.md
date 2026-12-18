@@ -34,9 +34,14 @@ and the original 780M README as [`README.upstream-780m.md`](README.upstream-780m
 | 98K (14 Dec build) | 418 | 21.5 |
 | 126K (14 Dec build) | 443 | 22.1 |
 | 245K | ~502 | ~23 |
+| 327K (8-bit values) | 406 | 21.4 |
+| 384K (4-bit values) | 318 | 24.3 |
 
 The 98K and 126K rows are from an older build, on a text that repeats itself (which flatters
-writing); every row since then reads faster. Reading 126K tokens took 284 s on that build.
+writing); every row since then reads faster. Reading 126K tokens took 284 s on that build. The
+rows up to 245K were measured with 8-bit keys and values; with the default 4-bit values the same
+reads and writes measured the same within noise at 6K, 27K and 65K (sparse attention +2% GPU
+time at 65K). Through the server a 385K-token turn read at 424 tok/s.
 
 ### Through the server (chat answers)
 

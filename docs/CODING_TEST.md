@@ -71,6 +71,8 @@ the engine work.
 | 15 Dec | the same | greedy | 22 of 24 | 45.1 | `calc`, `flatten` |
 | 15 Dec | live server with all of that day's changes (cf9e713) | sampled x4 | 90 of 96 | 49.1 | `calc`, `csv`, `flatten`, `queens` |
 | 15 Dec | the same | greedy | 23 of 24 | 46.5 | `flatten` |
+| 17 Dec | 8-bit keys, 4-bit values in the KV cache (kept) | sampled x4 | 88 of 96 | 46.6 | `calc`, `flatten`, `queens`, `semver`, `toposort` |
+| 17 Dec | the same | greedy | 23 of 24 | 45.6 | `flatten` |
 
 What the runs showed:
 
@@ -79,8 +81,8 @@ What the runs showed:
 - **PolyStrata on the same model** scored 23 and then 21 of 24 on two runs hours apart: the
   spread of one greedy run is about two tasks.
 - **No engine change measurably cost coding ability.** Sampled scores stayed between 82 and
-  90 of 96 across every build. The last build scored the best: 90 of 96 sampled and 23 of 24
-  greedy.
+  90 of 96 across every build. The 15 December build scored the best (90 of 96 sampled, 23 of
+  24 greedy); with 4-bit values in the KV cache, 88 of 96 and 23 of 24.
 - **The delta net in 6 bits** (84 of 96 against 86 with 8 bits) and **the 8-bit KV cache**
   (84 of 96) were both kept: within the noise of ±4.
 - **Five drafts a step** scored 22 instead of 23, failing `calc` as well; that was one of the
@@ -88,36 +90,36 @@ What the runs showed:
 
 ## Which tasks are hard
 
-Pass rate of each task over all 768 sampled answers above (temperature 0.7), hardest first:
+Pass rate of each task over all 864 sampled answers above (temperature 0.7), hardest first:
 
 | Task | Passed (sampled) | Rate | Failures in all runs, by error |
 |---|---:|---:|---|
-| `flatten` | 7 of 32 | 22% | AssertionError (41) |
-| `calc` | 16 of 32 | 50% | AssertionError (17), UnboundLocalError (3) |
-| `queens` | 16 of 32 | 50% | AssertionError (15), TypeError (6) |
-| `toposort` | 25 of 32 | 78% | TypeError (6), AssertionError (1) |
-| `semver` | 26 of 32 | 81% | ValueError (7) |
-| `brackets` | 27 of 32 | 84% | AssertionError (8) |
-| `csv` | 27 of 32 | 84% | AssertionError (5) |
-| `bisect` | 30 of 32 | 94% | AssertionError (3) |
-| `wrap` | 30 of 32 | 94% | AssertionError (2) |
-| `perms` | 31 of 32 | 97% | IndexError (2) |
-| `weekday` | 31 of 32 | 97% | AssertionError (1) |
-| `base` | 32 of 32 | 100% |  |
-| `bigmul` | 32 of 32 | 100% | AssertionError (1) |
-| `dijkstra` | 32 of 32 | 100% |  |
-| `edit` | 32 of 32 | 100% |  |
-| `json_pointer` | 32 of 32 | 100% |  |
-| `lcs` | 32 of 32 | 100% |  |
-| `lru` | 32 of 32 | 100% | TypeError (1) |
-| `merge_intervals` | 32 of 32 | 100% |  |
-| `rate` | 32 of 32 | 100% |  |
-| `rle` | 32 of 32 | 100% |  |
-| `roman` | 32 of 32 | 100% |  |
-| `spiral` | 32 of 32 | 100% |  |
-| `trie` | 32 of 32 | 100% |  |
+| `flatten` | 9 of 36 | 25% | AssertionError (44) |
+| `calc` | 18 of 36 | 50% | AssertionError (18), UnboundLocalError (3) |
+| `queens` | 19 of 36 | 53% | AssertionError (16), TypeError (6) |
+| `semver` | 28 of 36 | 78% | ValueError (9) |
+| `toposort` | 28 of 36 | 78% | TypeError (7), AssertionError (1) |
+| `brackets` | 31 of 36 | 86% | AssertionError (8) |
+| `csv` | 31 of 36 | 86% | AssertionError (5) |
+| `bisect` | 34 of 36 | 94% | AssertionError (3) |
+| `wrap` | 34 of 36 | 94% | AssertionError (2) |
+| `perms` | 35 of 36 | 97% | IndexError (2) |
+| `weekday` | 35 of 36 | 97% | AssertionError (1) |
+| `base` | 36 of 36 | 100% |  |
+| `bigmul` | 36 of 36 | 100% | AssertionError (1) |
+| `dijkstra` | 36 of 36 | 100% |  |
+| `edit` | 36 of 36 | 100% |  |
+| `json_pointer` | 36 of 36 | 100% |  |
+| `lcs` | 36 of 36 | 100% |  |
+| `lru` | 36 of 36 | 100% | TypeError (1) |
+| `merge_intervals` | 36 of 36 | 100% |  |
+| `rate` | 36 of 36 | 100% |  |
+| `rle` | 36 of 36 | 100% |  |
+| `roman` | 36 of 36 | 100% |  |
+| `spiral` | 36 of 36 | 100% |  |
+| `trie` | 36 of 36 | 100% |  |
 
-- **`flatten`** failed every greedy run, PolyStrata's included, and passes about a fifth of
+- **`flatten`** failed every greedy run, PolyStrata's included, and passes about a quarter of
   sampled answers (always on a failed assert): a limit of the model on this task, not of the
   engine.
 - **`queens`, `calc` and `semver`** fail some of the time. A greedy run's score moves by one

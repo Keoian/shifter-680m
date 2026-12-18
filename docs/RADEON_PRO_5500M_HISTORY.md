@@ -71,7 +71,7 @@ Fixed prompts (a document plus "summarize"), 300-token answers, greedy decoding:
 | Writing, 6K | 22.4 | **51–52** | 24.2 | 11.8 |
 | Writing, 27K | 19.9 | **38–44** | 24.0 | 11.2 |
 | Writing, 61K | 18.5 | **33.5** | 19.5 | 9.0 |
-| Largest context | 81,920 | **262,144** | 262,144 | 16K as configured |
+| Largest context | 81,920 | **393,216** | 262,144 | 16K as configured |
 
 The server numbers are from the morning of 15 December. Reading has gained about another 5% since (half-precision and 8-bit attention products, few-token experts, the two pool-scorer rewrites).
 
@@ -89,7 +89,7 @@ The server writes slower than the command line (about 51–58 against 71 tok/s a
 ### Quality
 
 - **Perplexity** stayed within noise of the 16-bit-cache, 8-bit-weight baseline through every change: 3.610 on 24 × 512 tokens, and 1.4002 ± noise over a 65K-token text.
-- **Coding test** on the live server: 90 of 96 sampled answers (temperature 0.7) and 23 of 24 greedy, up from 86 and 22 before the last day's changes. The tasks, the grading and every run are in [`CODING_TEST.md`](CODING_TEST.md).
+- **Coding test** on the live server: 90 of 96 sampled answers (temperature 0.7) and 23 of 24 greedy, up from 86 and 22 before the last day's changes; with 4-bit values in the cache (the default since 17 December) 88 of 96 and 23 of 24. The tasks, the grading and every run are in [`CODING_TEST.md`](CODING_TEST.md).
 - **Pictures:** the printed text, its colours and the shapes in a test picture read back correctly at 1024×768 and 1080p.
 - **Against Unsloth's GGUF in llama.cpp** (WikiText-2, the first 100 chunks of 512 tokens, identical tokens, the same n-gram table): llama.cpp b12974 with UD-Q3_K_XL scores 7.184 ± 0.117, shifter 7.607 with the live settings (4-bit values), 7.648 with 8-bit values and 7.609 with the cache in 16 bits and its approximations off. Unsloth's file has about a third more bits where it matters (experts at about 4.0 bits against 3, an output head at 6.5 bits against 4); how much of the 6% is bits and how much the engines is not yet separated. Details in the README.
 
@@ -184,6 +184,7 @@ The method mattered as much as the changes:
 - **The KV cache grows pass by pass while reading:** a 126K prompt 403 → 284 s.
 - **Card memory follows the context.** The KV cache takes guest arenas first, then expert arenas, then the prefill buffers; a reset gives them back. Before this, one long conversation slowed every later one until a restart.
 - **262,144 tokens verified useful:** over a 262K text, every 16K block past 131K scored better with the whole context than with only its second half.
+- **The ceiling, measured** (17 December). The model is native to 1M tokens; the card's 8 GB sets the limit. With 8-bit keys and values 327,680 works (read at 406 tok/s, written at 21.4) and 360,448 runs out of card memory partway through reading; with **4-bit values** (the cache 17% smaller, 12.1 KiB a token) **393,216 works** (read at 318 tok/s, written at 24.3) and 425,984 does not. By then the cache has taken the reading buffers and every expert arena on the card. A picture arriving at either ceiling is still answered correctly, in 44–52 s, its encoder in buffers of its own.
 
 ### Heat
 
@@ -265,6 +266,9 @@ The method mattered as much as the changes:
 - **The bus is 6.85 GB/s** however it's driven: copying experts in is always a guess about what comes next, and follow-up chat turns run at 73–76% of that floor.
 - **A thread that sleeps on the GPU fence wakes on a slowed core.** Polling it is worth 6% while writing.
 - **Heat:** without the pad, the GPU hits 98–99 °C within a minute and then holds about 82 °C by cutting its own power. The CPU drops to about 1 GHz whenever the GPU works, even with the pad under sustained load. Hot writing rounds take either about 70 or about 115 ms, a card power state the driver won't report.
+- **Wall time can mislead on long reads.** At 65K, two alternating runs first showed 4-bit values reading 9–13% slower; per-stage GPU timing showed the same GPU time, and the next pair reversed. A long read also waits on the n-gram table's SSD reads, which depend on what the page cache kept from the run before. Compare GPU stage times.
+- **Finer scales can beat more bits.** 4-bit values with a scale for each 32 scored better on WikiText-2 (7.607) than 8-bit values with one scale for 256 (7.648): one large value coarsens the whole row.
+- **Published quantization tables don't mix across uploaders.** On WikiText-2, Unsloth's 3-bit GGUF (7.184) beats bartowski's BF16 file (7.536) under the same llama.cpp version, so the files differ by more than their bits.
 - **Estimates were wrong twice:**
   - CPU experts were first ruled out on an estimate of 10 ms per expert; measured, it was 0.41 ms, and the idea became the +8–10% win;
   - "depth 6 is no better" was never measured, because the engine silently capped the depth at 4.
@@ -291,10 +295,13 @@ The method mattered as much as the changes:
 ## 10. Next steps
 
 Kept in issue #1 on the fork:
-- 8-bit values in attention's local memory;
+- a llama.cpp run with an Unsloth file of about our size (3-bit experts, such as UD-IQ3_XXS) on the same WikiText chunks, to split the 6% gap between bits and engines;
+- finer scales for the 8-bit keys too (one per 32 values, as the 4-bit values have);
+- the value scales reserved as the cache grows instead of at full capacity (about 90 MB at short context);
+- the sparse attention's index keys, kept in 16 bits (about 3.4 KiB a token);
+- the values kept compressed (4-bit) in attention's local memory instead of expanded to halves;
 - investigating the card's two hot-state speeds;
 - a fresh profile;
-- a 4-bit value cache, which would give about 22% of the cache's card memory back to experts at long context;
 - adaptive draft depth;
 - half-precision products in dense attention;
 - more CPU expert threads when the CPU is idle;
