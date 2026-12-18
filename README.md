@@ -298,6 +298,11 @@ compacts at 373,216), starts in auto mode and leaves your own Claude Code settin
 alone. Start it by path, for example from a shortcut to
 `wt.exe powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "& '...\claude-shifter.ps1'"`.
 
+- **A frozen copy of Claude Code.** The launcher runs
+  `%USERPROFILE%\.local\share\shifter\claude-code\claude.exe` (a copy of 2.1.353 from
+  Claude Code's own `versions` folder) with auto-update off in its sessions, while the normal
+  `claude` keeps updating. Each version changes Claude Code's prompts, which this server then
+  has to read again, so the copy is moved on by hand (`SHIFTER_CLAUDE_EXE` points elsewhere).
 - **Auto mode's safety check runs on the same model.** Through a custom API address Claude
   Code's check normally runs on Anthropic's servers; `CLAUDE_CODE_AUTO_MODE_SERVER=0` makes it
   use Claude Code's built-in two-stage classifier instead, sent to this server. Claude Code
@@ -307,8 +312,9 @@ alone. Start it by path, for example from a shortcut to
   folder because it includes the folder's memory index) and the classifier's prompt (31K) are
   cached on the card and saved to disk, so they are read once, not once a session:
   - **Reading the classifier's prompt cold takes about 55 s.** Claude Code gives a check 60 s,
-    so the first check ever (or after a Claude Code update) can time out once; the action is
-    refused, Claude retries, and the retry takes 2-5 s.
+    so the first check with a new prompt (a first run, or a new frozen version) can time out
+    once: the action is refused, Claude retries, and the retry takes 2-7 s. Freezing the copy
+    did not move the end date: it is written into the build.
 - **Side requests don't cost the conversation.** The engine keeps one conversation in its
   cache. Before a side request (a safety check, a session title) overwrites it, the server
   sets the conversation aside: it copies out only the positions the side request will reach

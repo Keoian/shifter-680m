@@ -7,6 +7,13 @@
 # check runs on the same model (Claude Code's built-in check, CLAUDE_CODE_AUTO_MODE_SERVER=0).
 # Your normal Claude Code settings and login are untouched. Extra arguments go to claude.
 #
+# It runs a frozen copy of Claude Code, %USERPROFILE%\.local\share\shifter\claude-code\claude.exe
+# (SHIFTER_CLAUDE_EXE overrides it), with auto-update off in these sessions, while your normal
+# claude keeps updating. A new version changes Claude Code's prompts, and this server then reads
+# them again (about 40 s for the system prompt, 55 s for the safety check's); to move to one,
+# copy it there from %USERPROFILE%\.local\share\claude\versions\<version> and note it in VERSION.txt.
+# Without the copy it falls back to claude on PATH.
+#
 # Start it by path (powershell -Command "& '...\claude-shifter.ps1'"), not with -File.
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -40,4 +47,11 @@ if (Test-Path $keyFile) {
   $env:ANTHROPIC_AUTH_TOKEN = 'local'  # loopback-only server: any value
 }
 
-& claude --settings (Join-Path $here 'claude-code-shifter.json') @args
+$claudeExe = $env:SHIFTER_CLAUDE_EXE
+if (-not $claudeExe) { $claudeExe = Join-Path $env:USERPROFILE '.local\share\shifter\claude-code\claude.exe' }
+if (-not (Test-Path $claudeExe)) {
+  Write-Host "No frozen Claude Code at $claudeExe; using claude on PATH (it updates itself)." -ForegroundColor Yellow
+  $claudeExe = 'claude'
+}
+
+& $claudeExe --settings (Join-Path $here 'claude-code-shifter.json') @args
