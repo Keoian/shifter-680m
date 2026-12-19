@@ -291,18 +291,37 @@ script and in the lab notebook.
 
 ## Claude Code on the local model
 
-`tools\win\claude-shifter.ps1` starts Claude Code on this server (and the server first, if it
-is not running). It passes the server's key and `tools\win\claude-code-shifter.json`, which
-points every model name at `qwen4-35b-a3b`, sets the 393,216-token context (Claude Code
-compacts at 373,216), starts in auto mode and leaves your own Claude Code settings and login
-alone. Start it by path, for example from a shortcut to
-`wt.exe powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "& '...\claude-shifter.ps1'"`.
+Claude Code can use this server directly. Run it with the server's key in `ANTHROPIC_AUTH_TOKEN`
+and a settings file such as this one (`claude --settings <file>`); your own Claude Code settings and
+login are left alone:
 
-- **A frozen copy of Claude Code.** The launcher runs
-  `%USERPROFILE%\.local\share\shifter\claude-code\claude.exe` (a copy of 2.1.353 from
-  Claude Code's own `versions` folder) with auto-update off in its sessions, while the normal
-  `claude` keeps updating. Each version changes Claude Code's prompts, which this server then
-  has to read again, so the copy is moved on by hand (`SHIFTER_CLAUDE_EXE` points elsewhere).
+```json
+{
+  "model": "qwen4-35b-a3b",
+  "permissions": {"defaultMode": "auto"},
+  "env": {
+    "ANTHROPIC_BASE_URL": "http://127.0.0.1:8081",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "qwen4-35b-a3b",
+    "CLAUDE_CODE_SUBAGENT_MODEL": "qwen4-35b-a3b",
+    "CLAUDE_CODE_AUTO_MODE_MODEL": "qwen4-35b-a3b",
+    "CLAUDE_CODE_AUTO_MODE_SERVER": "0",
+    "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "393216",
+    "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
+    "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION": "false",
+    "CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES": "1",
+    "CLAUDE_CODE_ENABLE_AWAY_SUMMARY": "0",
+    "CLAUDE_CODE_DISABLE_ARTIFACT": "1",
+    "CLAUDE_CODE_ENABLE_DESIGN_SYNC": "0"
+  }
+}
+```
+
+Claude Code then compacts at 373,216 tokens. The author's own launchers (which also start the
+server and route some models to other machines) are kept in a separate project.
+
+- **Pin Claude Code's version.** Each version changes Claude Code's prompts, which this server
+  then has to read again. Running a fixed copy (from Claude Code's own `versions` folder, with
+  `DISABLE_AUTOUPDATER=1` in those sessions) keeps the cached prompts valid.
 - **Auto mode's safety check runs on the same model.** Through a custom API address Claude
   Code's check normally runs on Anthropic's servers; `CLAUDE_CODE_AUTO_MODE_SERVER=0` makes it
   use Claude Code's built-in two-stage classifier instead, sent to this server. Claude Code
